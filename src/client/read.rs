@@ -125,7 +125,38 @@ pub struct ThreadHistory {
 /// A delete-for-me tombstone: `(messageId, only copies from this author)`.
 pub(super) type Tombstone = (String, Option<String>);
 
-/// Selects items by `(messageId, timestamp)` before any decryption.
+#[derive(Default)]
+struct ReadDirectoryCache {
+    leaves: HashMap<String, Option<Vec<crate::store::MemberDeviceKey>>>,
+    transport_keys: HashMap<String, Vec<crate::store::ChatDeviceKey>>,
+}
+
+impl ReadDirectoryCache {
+    async fn member_leaves(
+        &mut self,
+        directory: &dyn crate::store::MailboxDirectory,
+        thread_id: &str,
+        did: &str,
+    ) -> Result<Option<&[crate::store::MemberDeviceKey]>> {
+        if !self.leaves.contains_key(did) {
+            let fetched = directory.member_device_keys(thread_id, did).await?;
+            self.leaves.insert(did.to_owned(), fetched);
+        }
+        Ok(self.leaves.get(did).and_then(|v| v.as_deref()))
+    }
+
+    async fn device_keys(
+        &mut self,
+        directory: &dyn crate::store::MailboxDirectory,
+        did: &str,
+    ) -> Result<&[crate::store::ChatDeviceKey]> {
+        if !self.transport_keys.contains_key(did) {
+            let fetched = directory.device_transport_keys(did).await?;
+            self.transport_keys.insert(did.to_owned(), fetched);
+        }
+        Ok(self.transport_keys.get(did).map_or(&[], Vec::as_slice))
+    }
+}
 pub(super) type Keep<'a> = &'a (dyn Fn(&str, u64) -> bool + Sync);
 
 #[allow(clippy::large_enum_variant)]
@@ -317,13 +348,12 @@ impl Labyrinth {
         receipts_required: bool,
     ) -> Result<()> {
         batches.sort_by_key(|b| b.order.map(|o| o.labyrinth_seq));
+        let mut dir_cache = ReadDirectoryCache::default();
         let mut roster_membership = HashMap::new();
         let mut leaves_tracked = false;
         if !batches.is_empty() {
-            match self
-                .b
-                .directory
-                .member_device_keys(thread_id, &self.did)
+            match dir_cache
+                .member_leaves(self.b.directory.as_ref(), thread_id, &self.did)
                 .await?
             {
                 Some(own_leaves) => {
@@ -346,10 +376,8 @@ impl Labyrinth {
                 let is_member = if let Some(is_member) = roster_membership.get(&b.author) {
                     *is_member
                 } else {
-                    let is_member = self
-                        .b
-                        .directory
-                        .member_device_keys(thread_id, &b.author)
+                    let is_member = dir_cache
+                        .member_leaves(self.b.directory.as_ref(), thread_id, &b.author)
                         .await?
                         .is_some_and(|leaves| !leaves.is_empty());
                     roster_membership.insert(b.author.clone(), is_member);
@@ -384,7 +412,7 @@ impl Labyrinth {
             }
             let author = Some(b.author.clone());
             let items = if b.value.thread_id == thread_id {
-                b.value.entries()
+                b.value.into_entries()
             } else {
                 Err(Error::Malformed("batch filed under another thread"))
             };
@@ -466,6 +494,7 @@ impl Labyrinth {
                         &s,
                         at,
                         receipts_required,
+                        &mut dir_cache,
                         &mut missing_meks,
                         &mut author_mek_misses,
                         &mut h.quarantined,
@@ -704,6 +733,7 @@ impl Labyrinth {
         at: VouchAt,
         receipts_required: bool,
     ) -> Result<OpenedSealed> {
+        let mut dir_cache = ReadDirectoryCache::default();
         let mut missing_meks = HashSet::new();
         let mut author_mek_misses = HashMap::new();
         let mut quarantined = Vec::new();
@@ -713,6 +743,7 @@ impl Labyrinth {
             s,
             at,
             receipts_required,
+            &mut dir_cache,
             &mut missing_meks,
             &mut author_mek_misses,
             &mut quarantined,
@@ -728,6 +759,7 @@ impl Labyrinth {
         s: &SealedMessage,
         at: VouchAt,
         receipts_required: bool,
+        dir_cache: &mut ReadDirectoryCache,
         missing_meks: &mut HashSet<[u8; 12]>,
         author_mek_misses: &mut HashMap<String, usize>,
         quarantined: &mut Vec<AuthorQuarantine>,
@@ -739,22 +771,25 @@ impl Labyrinth {
 
             let issued_ms = u64::try_from(archived.signed.payload.issued_at_ms)
                 .map_err(|_| Error::Malformed("negative receipt issuedAtMs"))?;
-            let leaves = self
-                .b
-                .directory
-                .member_device_keys(thread_id, author)
-                .await?
-                .ok_or(Error::DirectoryIncomplete {
-                    pds_present: true,
-                    ds_present: false,
-                })?;
             let receipt_at = VouchAt::Server(ServerOrder {
                 labyrinth_seq: archived.signed.payload.seq,
                 chat_seq: Some(archived.signed.payload.seq),
                 received_at_ms: issued_ms,
             });
-            let author_keys = self.b.directory.device_transport_keys(author).await?;
-            verify_sender_device(s, &keys_valid_for(&author_keys, Some(&leaves), receipt_at))?;
+            {
+                let leaves = dir_cache
+                    .member_leaves(self.b.directory.as_ref(), thread_id, author)
+                    .await?
+                    .ok_or(Error::DirectoryIncomplete {
+                        pds_present: true,
+                        ds_present: false,
+                    })?
+                    .to_vec();
+                let author_keys = dir_cache
+                    .device_keys(self.b.directory.as_ref(), author)
+                    .await?;
+                verify_sender_device(s, &keys_valid_for(author_keys, Some(&leaves), receipt_at))?;
+            }
             let mek = self
                 .mek_for_bounded(
                     thread_id,
@@ -774,7 +809,12 @@ impl Labyrinth {
             )
             .map_err(|_| Error::ReceiptCommitmentMismatch)?;
             let verified_sender = self
-                .verify_original_sender_attestation(thread_id, &s.message_id, archived)
+                .verify_original_sender_attestation_cached(
+                    thread_id,
+                    &s.message_id,
+                    archived,
+                    dir_cache,
+                )
                 .await?;
             if verified_sender != sender {
                 return Err(Error::BadSignature);
@@ -812,6 +852,23 @@ impl Labyrinth {
         message_id: &str,
         archived: &ArchivedReceipt,
     ) -> Result<String> {
+        let mut dir_cache = ReadDirectoryCache::default();
+        self.verify_original_sender_attestation_cached(
+            thread_id,
+            message_id,
+            archived,
+            &mut dir_cache,
+        )
+        .await
+    }
+
+    async fn verify_original_sender_attestation_cached(
+        &self,
+        thread_id: &str,
+        message_id: &str,
+        archived: &ArchivedReceipt,
+        dir_cache: &mut ReadDirectoryCache,
+    ) -> Result<String> {
         let (sender_did, sender_device_id) = archived
             .signed
             .payload
@@ -828,15 +885,14 @@ impl Labyrinth {
             &archived.signed.payload.archive_commitment,
         )?;
 
-        let leaves = self
-            .b
-            .directory
-            .member_device_keys(thread_id, sender_did)
+        let leaves = dir_cache
+            .member_leaves(self.b.directory.as_ref(), thread_id, sender_did)
             .await?
             .ok_or(Error::DirectoryIncomplete {
                 pds_present: true,
                 ds_present: false,
-            })?;
+            })?
+            .to_vec();
         let issued_ms = u64::try_from(archived.signed.payload.issued_at_ms)
             .map_err(|_| Error::Malformed("negative receipt issuedAtMs"))?;
         let at = VouchAt::Server(ServerOrder {
@@ -844,8 +900,10 @@ impl Labyrinth {
             chat_seq: Some(archived.signed.payload.seq),
             received_at_ms: issued_ms,
         });
-        let account_keys = self.b.directory.device_transport_keys(sender_did).await?;
-        if !keys_valid_for(&account_keys, Some(&leaves), at)
+        let account_keys = dir_cache
+            .device_keys(self.b.directory.as_ref(), sender_did)
+            .await?;
+        if !keys_valid_for(account_keys, Some(&leaves), at)
             .contains(&attestation.sender_transport_public_key)
         {
             return Err(Error::BadSignature);

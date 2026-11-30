@@ -44,10 +44,11 @@ pub fn encrypt(suite: Suite, key: &[u8; 32], aad: &[u8], pt: &[u8]) -> crate::Re
             Ok(frame(suite, &nonce, &ct))
         }
         Suite::DndkGcm => {
-            let mut nonce = [0u8; dndk_gcm::NONCE_LEN];
-            crate::encoding::random(&mut nonce)?;
-            let ct = dndk_gcm::encrypt_with_nonce(key, &nonce, aad, pt)?;
-            Ok(frame(suite, &nonce, &ct))
+            let mut out = Vec::with_capacity(
+                1 + dndk_gcm::NONCE_LEN + pt.len() + dndk_gcm::TAG_LEN + dndk_gcm::KC_LEN,
+            );
+            seal_into(&mut out, key, aad, pt)?;
+            Ok(out)
         }
     }
 }
@@ -63,6 +64,22 @@ fn frame(suite: Suite, nonce: &[u8], ct: &[u8]) -> Vec<u8> {
 /// Encrypt with the v1.1 default suite ([`Suite::DndkGcm`]).
 pub fn seal(key: &[u8; 32], aad: &[u8], pt: &[u8]) -> crate::Result<Vec<u8>> {
     encrypt(Suite::DndkGcm, key, aad, pt)
+}
+
+/// Append a v1.1 [`Suite::DndkGcm`] framed ciphertext directly into `out`
+/// (`0x02 || nonce(24) || ct || tag(16) || kc(32)`) without intermediate allocations.
+pub(crate) fn seal_into(
+    out: &mut Vec<u8>,
+    key: &[u8; 32],
+    aad: &[u8],
+    pt: &[u8],
+) -> crate::Result<()> {
+    let mut nonce = [0u8; dndk_gcm::NONCE_LEN];
+    crate::encoding::random(&mut nonce)?;
+    out.reserve(1 + dndk_gcm::NONCE_LEN + pt.len() + dndk_gcm::TAG_LEN + dndk_gcm::KC_LEN);
+    out.push(Suite::DndkGcm as u8);
+    out.extend_from_slice(&nonce);
+    dndk_gcm::encrypt_into(out, key, &nonce, aad, pt)
 }
 
 /// Decrypt any supported suite, dispatching on the first byte.

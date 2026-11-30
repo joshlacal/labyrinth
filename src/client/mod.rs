@@ -114,9 +114,15 @@ pub struct Backends {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CachedReceiptKey {
+    pub(super) sec1: Vec<u8>,
+    pub(super) verifying_key: p256::ecdsa::VerifyingKey,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ReceiptTrust {
     authority: String,
-    keys: BTreeMap<String, Vec<u8>>,
+    keys: BTreeMap<String, CachedReceiptKey>,
 }
 
 /// One enrolled device of one account.
@@ -133,6 +139,9 @@ pub struct Labyrinth {
     pending_directory_publication: Option<u64>,
     /// Epoch secrets this device holds, by sequence number.
     epochs: BTreeMap<u64, EpochSecret>,
+    /// Cached derived mailbox keypairs per `(epoch_seq, root)` so repeated MEK
+    /// mint/open operations reuse pre-expanded ML-KEM-768 and X25519 keys.
+    mailbox_keys_cache: HashMap<u64, ([u8; 32], MailboxKeys)>,
     /// Newest epoch this device has reached.
     latest: u64,
     /// Verified copy of my own record for epoch `latest` ([CB-43]). Every
@@ -265,6 +274,7 @@ impl Labyrinth {
             shares: None,
             pending_directory_publication: None,
             epochs,
+            mailbox_keys_cache: HashMap::new(),
             latest,
             own_latest: None,
             own_attester_checked: false,
@@ -555,9 +565,11 @@ impl Labyrinth {
             if trust.authority != authority {
                 return Err(Error::ReceiptCommitmentMismatch);
             }
-            if let Some(public_key) = trust.keys.get(&receipt.key_id) {
-                return labyrinth_protocol::verify_sequencer_receipt_sec1(
-                    public_key, authority, receipt,
+            if let Some(cached) = trust.keys.get(&receipt.key_id) {
+                return labyrinth_protocol::verify_sequencer_receipt(
+                    &cached.verifying_key,
+                    authority,
+                    receipt,
                 )
                 .map_err(|_| Error::ReceiptCommitmentMismatch);
             }
@@ -569,7 +581,9 @@ impl Labyrinth {
             .await?
             .filter(|key| key.did == authority)
             .ok_or(Error::ReceiptCommitmentMismatch)?;
-        labyrinth_protocol::verify_sequencer_receipt_sec1(&key.public_key_sec1, authority, receipt)
+        let verifying_key = p256::ecdsa::VerifyingKey::from_sec1_bytes(&key.public_key_sec1)
+            .map_err(|_| Error::ReceiptCommitmentMismatch)?;
+        labyrinth_protocol::verify_sequencer_receipt(&verifying_key, authority, receipt)
             .map_err(|_| Error::ReceiptCommitmentMismatch)?;
 
         let created = !self.receipt_trust.contains_key(thread_id);
@@ -580,7 +594,13 @@ impl Labyrinth {
                 keys: BTreeMap::new(),
             })
             .keys
-            .insert(receipt.key_id.clone(), key.public_key_sec1);
+            .insert(
+                receipt.key_id.clone(),
+                CachedReceiptKey {
+                    sec1: key.public_key_sec1,
+                    verifying_key,
+                },
+            );
         if let Err(error) = self.checkpoint_state() {
             if created {
                 self.receipt_trust.remove(thread_id);
@@ -634,7 +654,7 @@ impl Labyrinth {
     /// The result holds secret keys: use it only inside the process, and
     /// never serialize it or pass it across an FFI boundary.
     pub async fn mailbox_keys_for(&mut self, seq: u64) -> Result<MailboxKeys> {
-        Ok(self.epoch_secret(seq).await?.mailbox_keys())
+        Ok(self.my_keys(seq).await?.1)
     }
 
     /// `(seq, epoch head, keys)` for up to `max_epochs` recent epochs ending
@@ -799,7 +819,14 @@ impl Labyrinth {
     /// My epoch `seq` (backward-chained if needed) and its mailbox keys.
     async fn my_keys(&mut self, seq: u64) -> Result<(EpochSecret, crate::mailbox::MailboxKeys)> {
         let e = self.epoch_secret(seq).await?;
+        if let Some((cached_root, cached_keys)) = self.mailbox_keys_cache.get(&seq)
+            && cached_root == e.root()
+        {
+            return Ok((e, cached_keys.clone()));
+        }
         let keys = e.mailbox_keys();
+        self.mailbox_keys_cache
+            .insert(seq, (*e.root(), keys.clone()));
         Ok((e, keys))
     }
 }

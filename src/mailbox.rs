@@ -7,15 +7,17 @@ use labyrinth_protocol::epoch_chain::{
 use subtle::ConstantTimeEq as _;
 
 use crate::device::DevicePublic;
-use crate::encoding::{kdf32, minos_salt};
+use crate::encoding::{MINOS_SALT, fmt_u64_stack, kdf32};
 use crate::hpke::X25519Public;
 use crate::hpke::hawk::{
-    HawkAuthPublic, HawkAuthSecret, HawkEncPublic, HawkEncSecret, hawk_derive_auth, hawk_derive_enc,
+    HAWK_ENC_PUBLIC_LEN, HawkAuthPublic, HawkAuthSecret, HawkEncPublic, HawkEncSecret,
+    hawk_derive_auth, hawk_derive_enc,
 };
 use crate::sign::{TransportSigner, XSigningKey, XVerifyingKey, verify_transport};
 use crate::{Error, Result};
 
 /// The three v1.1 mailbox keypairs of one epoch, derived from its root key.
+#[derive(Clone)]
 pub struct MailboxKeys {
     pub auth_secret: HawkAuthSecret,
     pub auth_public: HawkAuthPublic,
@@ -28,13 +30,18 @@ pub struct MailboxKeys {
 impl MailboxKeys {
     /// Derive the mailbox keypairs for epoch `seq` from its root key (p.27).
     pub fn derive(epoch_root: &[u8; 32], seq: u64) -> Self {
-        let salt = minos_salt();
-        let label = |kind: &str| {
-            format!("minos.kdf.export_root_key.{kind}_keypair:epoch_number={seq}").into_bytes()
+        let mut seq_buf = [0u8; 20];
+        let seq_str = fmt_u64_stack(seq, &mut seq_buf);
+        let kdf_label = |prefix: &[u8]| -> [u8; 32] {
+            let mut info = [0u8; 96];
+            let len = prefix.len() + seq_str.len();
+            info[..prefix.len()].copy_from_slice(prefix);
+            info[prefix.len()..len].copy_from_slice(seq_str);
+            kdf32(epoch_root, Some(&MINOS_SALT), &info[..len])
         };
-        let auth_seed = kdf32(epoch_root, Some(&salt), &label("auth"));
-        let enc_seed = kdf32(epoch_root, Some(&salt), &label("encryption"));
-        let sig_priv = kdf32(epoch_root, Some(&salt), &label("signing"));
+        let auth_seed = kdf_label(b"minos.kdf.export_root_key.auth_keypair:epoch_number=");
+        let enc_seed = kdf_label(b"minos.kdf.export_root_key.encryption_keypair:epoch_number=");
+        let sig_priv = kdf_label(b"minos.kdf.export_root_key.signing_keypair:epoch_number=");
         let (auth_secret, auth_public) = hawk_derive_auth(&auth_seed);
         let (enc_secret, enc_public) = hawk_derive_enc(&enc_seed);
         let sig_secret = XSigningKey::from_bytes(sig_priv);
@@ -56,6 +63,14 @@ impl MailboxKeys {
             enc: self.enc_public.clone(),
             sig: self.sig_public,
         }
+    }
+
+    /// Compare public halves without cloning the 1,184-byte ML-KEM encapsulation key.
+    #[inline]
+    pub(crate) fn matches_public(&self, other: &MailboxPublicKeys) -> bool {
+        self.auth_public == other.auth
+            && self.sig_public == other.sig
+            && self.enc_public == other.enc
     }
 }
 
@@ -81,6 +96,20 @@ pub fn epoch_head(
     prev_head: Option<&[u8; 32]>,
     did: &str,
 ) -> [u8; 32] {
+    if keys.enc.mlkem.len() == HAWK_ENC_PUBLIC_LEN - 32 {
+        let mut enc_bytes = [0u8; HAWK_ENC_PUBLIC_LEN];
+        enc_bytes[..32].copy_from_slice(&keys.enc.x25519.0);
+        enc_bytes[32..].copy_from_slice(&keys.enc.mlkem);
+        return compute_epoch_head(
+            seq,
+            &keys.auth.0,
+            &enc_bytes,
+            &keys.sig.0,
+            members_hash,
+            prev_head,
+            did,
+        );
+    }
     compute_epoch_head(
         seq,
         &keys.auth.0,
@@ -96,12 +125,40 @@ const SELF_SIG_PREFIX: &[u8] = b"minos.unstructured_signature.epoch_self:";
 const PREV_SIG_PREFIX: &[u8] = b"minos.unstructured_signature.epoch_prev:";
 const ATTEST_PREFIX: &str = "catbird.labyrinth.epoch_head_attest:";
 
-fn prefixed(prefix: &[u8], head: &[u8; 32]) -> Vec<u8> {
-    [prefix, head.as_slice()].concat()
+#[inline]
+fn prefixed_self(head: &[u8; 32]) -> [u8; SELF_SIG_PREFIX.len() + 32] {
+    let mut out = [0u8; SELF_SIG_PREFIX.len() + 32];
+    out[..SELF_SIG_PREFIX.len()].copy_from_slice(SELF_SIG_PREFIX);
+    out[SELF_SIG_PREFIX.len()..].copy_from_slice(head);
+    out
 }
 
-fn attest_message(did: &str, head: &[u8; 32]) -> Vec<u8> {
-    [format!("{ATTEST_PREFIX}{did}:").as_bytes(), head.as_slice()].concat()
+#[inline]
+fn prefixed_prev(head: &[u8; 32]) -> [u8; PREV_SIG_PREFIX.len() + 32] {
+    let mut out = [0u8; PREV_SIG_PREFIX.len() + 32];
+    out[..PREV_SIG_PREFIX.len()].copy_from_slice(PREV_SIG_PREFIX);
+    out[PREV_SIG_PREFIX.len()..].copy_from_slice(head);
+    out
+}
+
+fn with_attest_message<R>(did: &str, head: &[u8; 32], f: impl FnOnce(&[u8]) -> R) -> R {
+    let total = ATTEST_PREFIX.len() + did.len() + 1 + 32;
+    if total <= 512 {
+        let mut buf = [0u8; 512];
+        let p = ATTEST_PREFIX.len();
+        buf[..p].copy_from_slice(ATTEST_PREFIX.as_bytes());
+        buf[p..p + did.len()].copy_from_slice(did.as_bytes());
+        buf[p + did.len()] = b':';
+        buf[p + did.len() + 1..total].copy_from_slice(head);
+        f(&buf[..total])
+    } else {
+        let mut v = Vec::with_capacity(total);
+        v.extend_from_slice(ATTEST_PREFIX.as_bytes());
+        v.extend_from_slice(did.as_bytes());
+        v.push(b':');
+        v.extend_from_slice(head);
+        f(&v)
+    }
 }
 
 /// [CB-18] binding of an epoch head to a chat device transport key.
@@ -141,13 +198,13 @@ impl EpochPublic {
         }
         let public = keys.public();
         let head = epoch_head(seq, &public, &members_hash, prev_head.as_ref(), did);
-        let self_sig = keys.sig_secret.sign(&prefixed(SELF_SIG_PREFIX, &head))?;
+        let self_sig = keys.sig_secret.sign(&prefixed_self(&head))?;
         let prev_sig = prev_sig_key
-            .map(|k| k.sign(&prefixed(PREV_SIG_PREFIX, &head)))
+            .map(|k| k.sign(&prefixed_prev(&head)))
             .transpose()?;
         let attestation = TransportAttestation {
             transport_public_key: transport.transport_public_key(),
-            sig: transport.sign_transport(&attest_message(did, &head)),
+            sig: with_attest_message(did, &head, |msg| transport.sign_transport(msg)),
         };
         Ok(Self {
             seq,
@@ -177,12 +234,14 @@ impl EpochPublic {
         }
         self.keys
             .sig
-            .verify(&prefixed(SELF_SIG_PREFIX, &self.head), &self.self_sig)?;
-        verify_transport(
-            &self.attestation.transport_public_key,
-            &attest_message(did, &self.head),
-            &self.attestation.sig,
-        )?;
+            .verify(&prefixed_self(&self.head), &self.self_sig)?;
+        with_attest_message(did, &self.head, |msg| {
+            verify_transport(
+                &self.attestation.transport_public_key,
+                msg,
+                &self.attestation.sig,
+            )
+        })?;
         if self.seq == 0 {
             if self.prev_head.is_some() || self.prev_sig.is_some() {
                 return Err(Error::Malformed("epoch 0 has a predecessor"));
@@ -222,7 +281,7 @@ impl EpochPublic {
         if prev_seq.checked_add(1) != Some(self.seq) || Some(*prev_head) != self.prev_head {
             return Err(Error::Malformed("epoch chain broken"));
         }
-        prev_sig_key.verify(&prefixed(PREV_SIG_PREFIX, &self.head), &prev_sig)
+        prev_sig_key.verify(&prefixed_prev(&self.head), &prev_sig)
     }
 
     /// Convert to [`labyrinth_protocol::epoch_chain::EpochPublicHeader`].
@@ -317,14 +376,11 @@ mod tests {
             members_hash: mh,
             prev_head: None,
             head,
-            self_sig: k1
-                .sig_secret
-                .sign(&prefixed(SELF_SIG_PREFIX, &head))
-                .unwrap(),
+            self_sig: k1.sig_secret.sign(&prefixed_self(&head)).unwrap(),
             prev_sig: Some([0u8; 64]),
             attestation: TransportAttestation {
                 transport_public_key: t.transport_public_key(),
-                sig: t.sign_transport(&attest_message(did, &head)),
+                sig: with_attest_message(did, &head, |m| t.sign_transport(m)),
             },
         };
         assert!(forged.verify(did, None).is_err());

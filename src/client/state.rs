@@ -255,9 +255,9 @@ impl Labyrinth {
             w.str(thread)?;
             w.str(&trust.authority)?;
             w.u32(trust.keys.len())?;
-            for (key_id, public_key) in &trust.keys {
+            for (key_id, key) in &trust.keys {
                 w.str(key_id)?;
-                w.blob(public_key)?;
+                w.blob(&key.sec1)?;
             }
         }
         let writer_floors = self.merged_writer_floors()?;
@@ -395,9 +395,18 @@ impl Labyrinth {
                 labyrinth_protocol::receipt_key_generation(&authority, &key_id)
                     .map_err(|_| Error::Malformed("state receipt verification method"))?;
                 let public_key = r.blob()?;
-                p256::ecdsa::VerifyingKey::from_sec1_bytes(&public_key)
+                let verifying_key = p256::ecdsa::VerifyingKey::from_sec1_bytes(&public_key)
                     .map_err(|_| Error::Malformed("state receipt public key"))?;
-                if keys.insert(key_id, public_key).is_some() {
+                if keys
+                    .insert(
+                        key_id,
+                        super::CachedReceiptKey {
+                            sec1: public_key,
+                            verifying_key,
+                        },
+                    )
+                    .is_some()
+                {
                     return Err(Error::Malformed("duplicate state receipt method"));
                 }
             }

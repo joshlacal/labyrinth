@@ -7,7 +7,7 @@
 use zeroize::Zeroizing;
 
 use super::{Mek, MekProvenance, mek_id, roster_hash};
-use crate::encoding::hex;
+use crate::encoding::{hex_to_slice, push_hex};
 use crate::hpke::X25519Public;
 use crate::hpke::hawk::{
     HawkAuthPublic, HawkAuthSecret, hawk_auth_keygen, hawk_decrypt, hawk_encrypt,
@@ -60,46 +60,113 @@ impl MekRecord {
     }
 }
 
-fn aad(
+fn with_aad<R>(
     sender: &MekSender,
     mek_id: &[u8; 12],
     recip: &[u8; 32],
     roster: &[u8; 32],
     thread: &str,
-) -> Vec<u8> {
-    let (label, sender_field) = match sender {
+    f: impl FnOnce(&[u8]) -> R,
+) -> R {
+    let (label, sender_key, sender_bytes): (&[u8], &[u8], &[u8; 32]) = match sender {
         MekSender::Labyrinth {
             sender_epoch_head, ..
         } => (
-            "minos.hpke.mek_distribution_from_minos_v2:",
-            format!("sender_epoch={}", hex(sender_epoch_head)),
+            b"minos.hpke.mek_distribution_from_minos_v2:mek_id=",
+            b";sender_epoch=",
+            sender_epoch_head,
         ),
         MekSender::Transport { transport_pub, .. } => (
-            "minos.hpke.mek_distribution_from_transport_v2:",
-            format!("sender_transport_pubkey={}", hex(transport_pub)),
+            b"minos.hpke.mek_distribution_from_transport_v2:mek_id=",
+            b";sender_transport_pubkey=",
+            transport_pub,
         ),
     };
-    format!(
-        "{label}mek_id={};recipient_epoch={};recipient_roster_hash={};{sender_field};thread_id={}",
-        hex(mek_id),
-        hex(recip),
-        hex(roster),
-        hex(thread.as_bytes()),
-    )
-    .into_bytes()
+    const M1: &[u8] = b";recipient_epoch=";
+    const M2: &[u8] = b";recipient_roster_hash=";
+    const M3: &[u8] = b";thread_id=";
+    let total = label.len()
+        + 24
+        + M1.len()
+        + 64
+        + M2.len()
+        + 64
+        + sender_key.len()
+        + 64
+        + M3.len()
+        + thread.len() * 2;
+    if total <= 512 {
+        let mut buf = [0u8; 512];
+        let mut off = 0;
+        buf[off..off + label.len()].copy_from_slice(label);
+        off += label.len();
+        hex_to_slice(mek_id, &mut buf[off..off + 24]);
+        off += 24;
+        buf[off..off + M1.len()].copy_from_slice(M1);
+        off += M1.len();
+        hex_to_slice(recip, &mut buf[off..off + 64]);
+        off += 64;
+        buf[off..off + M2.len()].copy_from_slice(M2);
+        off += M2.len();
+        hex_to_slice(roster, &mut buf[off..off + 64]);
+        off += 64;
+        buf[off..off + sender_key.len()].copy_from_slice(sender_key);
+        off += sender_key.len();
+        hex_to_slice(sender_bytes, &mut buf[off..off + 64]);
+        off += 64;
+        buf[off..off + M3.len()].copy_from_slice(M3);
+        off += M3.len();
+        hex_to_slice(thread.as_bytes(), &mut buf[off..off + thread.len() * 2]);
+        f(&buf[..total])
+    } else {
+        let mut buf = Vec::with_capacity(total);
+        buf.extend_from_slice(label);
+        push_hex(&mut buf, mek_id);
+        buf.extend_from_slice(M1);
+        push_hex(&mut buf, recip);
+        buf.extend_from_slice(M2);
+        push_hex(&mut buf, roster);
+        buf.extend_from_slice(sender_key);
+        push_hex(&mut buf, sender_bytes);
+        buf.extend_from_slice(M3);
+        push_hex(&mut buf, thread.as_bytes());
+        f(&buf)
+    }
 }
 
-fn ephemeral_auth_message(eph: &[u8; 32], mek_id: &[u8; 12]) -> Vec<u8> {
-    format!(
-        "minos.structured_signature.mek_distribution.ephemeral_auth:k={};mek_id={}",
-        hex(eph),
-        hex(mek_id)
-    )
-    .into_bytes()
+fn ephemeral_auth_message(eph: &[u8; 32], mek_id: &[u8; 12]) -> [u8; 157] {
+    const P: &[u8] = b"minos.structured_signature.mek_distribution.ephemeral_auth:k=";
+    const M: &[u8] = b";mek_id=";
+    let mut out = [0u8; P.len() + 64 + M.len() + 24];
+    let mut off = 0;
+    out[off..off + P.len()].copy_from_slice(P);
+    off += P.len();
+    hex_to_slice(eph, &mut out[off..off + 64]);
+    off += 64;
+    out[off..off + M.len()].copy_from_slice(M);
+    off += M.len();
+    hex_to_slice(mek_id, &mut out[off..off + 24]);
+    out
 }
 
 /// Rejects duplicate DIDs or heads, which would make the roster ambiguous.
-fn check_unique<'a>(entries: impl Iterator<Item = (&'a str, &'a [u8; 32])>) -> Result<()> {
+fn check_unique<'a, I>(entries: I) -> Result<()>
+where
+    I: ExactSizeIterator<Item = (&'a str, &'a [u8; 32])>,
+{
+    let n = entries.len();
+    if n <= 32 {
+        let mut pairs: [(&str, &[u8; 32]); 32] = [("", &[0u8; 32]); 32];
+        for (i, item) in entries.enumerate() {
+            for prev in &pairs[..i] {
+                if prev.0 == item.0 || prev.1 == item.1 {
+                    return Err(Error::Malformed("duplicate MEK recipient"));
+                }
+            }
+            pairs[i] = item;
+        }
+        return Ok(());
+    }
     let mut seen_dids = std::collections::BTreeSet::new();
     let mut seen_heads = std::collections::BTreeSet::new();
     for (did, head) in entries {
@@ -116,9 +183,19 @@ fn check_recipients(mek: &Mek, recipients: &[(String, EpochPublic)]) -> Result<(
     for (did, epoch) in recipients {
         epoch.verify(did, None)?;
     }
-    let heads: Vec<[u8; 32]> = recipients.iter().map(|(_, e)| e.head).collect();
-    if roster_hash(&heads) != *mek.roster_hash() {
-        return Err(Error::RosterMismatch);
+    if recipients.len() <= 32 {
+        let mut heads = [[0u8; 32]; 32];
+        for (i, (_, e)) in recipients.iter().enumerate() {
+            heads[i] = e.head;
+        }
+        if roster_hash(&heads[..recipients.len()]) != *mek.roster_hash() {
+            return Err(Error::RosterMismatch);
+        }
+    } else {
+        let heads: Vec<[u8; 32]> = recipients.iter().map(|(_, e)| e.head).collect();
+        if roster_hash(&heads) != *mek.roster_hash() {
+            return Err(Error::RosterMismatch);
+        }
     }
     Ok(())
 }
@@ -133,11 +210,18 @@ fn seal_all(
     let recipients = recipients
         .iter()
         .map(|(did, epoch)| {
-            let a = aad(&sender, mek.id(), &epoch.head, mek.roster_hash(), thread_id);
+            let ciphertext = with_aad(
+                &sender,
+                mek.id(),
+                &epoch.head,
+                mek.roster_hash(),
+                thread_id,
+                |a| hawk_encrypt(&epoch.keys.enc, auth.0, auth.1, a, mek.secret()),
+            )?;
             Ok(MekRecipient {
                 did: did.clone(),
                 recipient_epoch_head: epoch.head,
-                ciphertext: hawk_encrypt(&epoch.keys.enc, auth.0, auth.1, &a, mek.secret())?,
+                ciphertext,
             })
         })
         .collect::<Result<_>>()?;
@@ -161,7 +245,7 @@ pub fn distribute_labyrinth(
     sender_keys: &MailboxKeys,
     recipients: &[(String, EpochPublic)],
 ) -> Result<MekRecord> {
-    if sender_keys.public() != sender_epoch.keys {
+    if !sender_keys.matches_public(&sender_epoch.keys) {
         return Err(Error::Malformed("sender keys do not match sender epoch"));
     }
     check_recipients(mek, recipients)?;
@@ -227,7 +311,16 @@ pub fn open(
             .iter()
             .map(|x| (x.did.as_str(), &x.recipient_epoch_head)),
     )?;
-    if roster_hash(&r.recipient_heads()) != r.roster_hash {
+    let roster_ok = if r.recipients.len() <= 32 {
+        let mut heads = [[0u8; 32]; 32];
+        for (i, x) in r.recipients.iter().enumerate() {
+            heads[i] = x.recipient_epoch_head;
+        }
+        roster_hash(&heads[..r.recipients.len()]) == r.roster_hash
+    } else {
+        roster_hash(&r.recipient_heads()) == r.roster_hash
+    };
+    if !roster_ok {
         return Err(Error::RosterMismatch);
     }
     let mine = r
@@ -239,23 +332,25 @@ pub fn open(
         return Err(Error::WrongEpoch);
     }
     my_epoch.verify(my_did, None)?;
-    if my_keys.public() != my_epoch.keys {
+    if !my_keys.matches_public(&my_epoch.keys) {
         return Err(Error::Malformed("mailbox keys do not match my epoch"));
     }
     let (auth_pub, provenance) = sender_auth(r, sender_epoch)?;
-    let a = aad(
+    let pt = Zeroizing::new(with_aad(
         &r.sender,
         &r.mek_id,
         &mine.recipient_epoch_head,
         &r.roster_hash,
         &r.thread_id,
-    );
-    let pt = Zeroizing::new(hawk_decrypt(
-        &my_keys.enc_public,
-        &my_keys.enc_secret,
-        &auth_pub,
-        &a,
-        &mine.ciphertext,
+        |a| {
+            hawk_decrypt(
+                &my_keys.enc_public,
+                &my_keys.enc_secret,
+                &auth_pub,
+                a,
+                &mine.ciphertext,
+            )
+        },
     )?);
     let secret: [u8; 32] = pt
         .as_slice()

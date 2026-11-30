@@ -9,9 +9,10 @@
 
 pub mod distribute;
 
+use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
-use crate::encoding::{hex, kdf, minos_salt, random, sha256};
+use crate::encoding::{MINOS_SALT, hex, hex_to_slice, kdf, random};
 
 pub use distribute::{
     MekRecipient, MekRecord, MekSender, distribute_labyrinth, distribute_transport, open,
@@ -19,24 +20,41 @@ pub use distribute::{
 
 /// `sha256("mek_recipient_list:" || hex(head_0) || hex(head_1) || …)` with the
 /// hex strings sorted ascending (SPEC §7.3). Input order does not matter.
+///
+/// Because lowercase ASCII hex is strictly monotone on nibble values `0..16`,
+/// sorting `[u8; 32]` directly yields the exact same order as sorting `hex(h)`.
 pub fn roster_hash(heads: &[[u8; 32]]) -> [u8; 32] {
-    let mut hexes: Vec<String> = heads.iter().map(|h| hex(h)).collect();
-    hexes.sort_unstable();
-    let mut buf = b"mek_recipient_list:".to_vec();
-    for h in &hexes {
-        buf.extend_from_slice(h.as_bytes());
+    let mut hasher = Sha256::new();
+    hasher.update(b"mek_recipient_list:");
+    let mut hex_buf = [0u8; 64];
+    if heads.len() <= 32 {
+        let mut stack_heads = [[0u8; 32]; 32];
+        let slice = &mut stack_heads[..heads.len()];
+        slice.copy_from_slice(heads);
+        slice.sort_unstable();
+        for h in slice {
+            hex_to_slice(h, &mut hex_buf);
+            hasher.update(hex_buf);
+        }
+    } else {
+        let mut sorted = heads.to_vec();
+        sorted.sort_unstable();
+        for h in &sorted {
+            hex_to_slice(h, &mut hex_buf);
+            hasher.update(hex_buf);
+        }
     }
-    sha256(&buf)
+    hasher.finalize().into()
 }
 
 /// `kdf(mek, MINOS_SALT, "minos.kdf.mek.mek_id:recipient_roster_hash=" || hex(rosterHash), 12)`.
 pub fn mek_id(secret: &[u8; 32], roster_hash: &[u8; 32]) -> [u8; 12] {
-    let info = format!(
-        "minos.kdf.mek.mek_id:recipient_roster_hash={}",
-        hex(roster_hash)
-    );
+    const PREFIX: &[u8] = b"minos.kdf.mek.mek_id:recipient_roster_hash=";
+    let mut info = [0u8; PREFIX.len() + 64];
+    info[..PREFIX.len()].copy_from_slice(PREFIX);
+    hex_to_slice(roster_hash, &mut info[PREFIX.len()..]);
     let mut id = [0u8; 12];
-    kdf(secret, Some(&minos_salt()), info.as_bytes(), &mut id);
+    kdf(secret, Some(&MINOS_SALT), &info, &mut id);
     id
 }
 
@@ -153,6 +171,7 @@ impl Mek {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encoding::sha256;
 
     #[test]
     fn roster_hash_is_order_independent_and_matches_formula() {

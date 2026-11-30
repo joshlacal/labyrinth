@@ -1,13 +1,23 @@
 //! `I13` blinded `archive_commitment` (`HMAC-SHA256`) and ES256 sequencer receipts
 //! (`b"catbird-mls-sequencer-receipt-v2\0"`, `{SERVICE_DID}#mls-receipt-N`).
 
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::OnceLock;
+
 use hmac::{Hmac, Mac as _};
-use p256::ecdsa::{
-    Signature, SigningKey, VerifyingKey,
-    signature::{Signer as _, Verifier as _},
+use p256::{
+    AffinePoint, ProjectivePoint, Scalar, U256,
+    ecdsa::{Signature, SigningKey, VerifyingKey, signature::Signer as _},
+    elliptic_curve::{
+        Group as _,
+        group::Curve as _,
+        ops::{Invert as _, Reduce},
+        point::AffineCoordinates as _,
+    },
 };
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq as _;
 
 use crate::{
@@ -112,6 +122,29 @@ impl SequencerReceiptPayload {
         out.extend_from_slice(&self.issued_at_ms.to_be_bytes());
         out
     }
+
+    /// SHA-256 digest of [`Self::canonical_signing_bytes`] computed without heap allocation.
+    fn signing_digest(&self, key_id: &str) -> p256::FieldBytes {
+        #[inline(always)]
+        fn hash_len_prefixed(h: &mut Sha256, bytes: &[u8]) {
+            let len = u32::try_from(bytes.len()).expect("transcript field fits in u32");
+            h.update(len.to_be_bytes());
+            h.update(bytes);
+        }
+        let mut h = Sha256::new();
+        h.update(RECEIPT_DOMAIN_V2);
+        hash_len_prefixed(&mut h, self.sequencer_did.as_bytes());
+        hash_len_prefixed(&mut h, key_id.as_bytes());
+        hash_len_prefixed(&mut h, self.conversation_id.as_bytes());
+        hash_len_prefixed(&mut h, &self.group_id);
+        h.update(self.epoch.to_be_bytes());
+        hash_len_prefixed(&mut h, self.sender_device_did_url.as_bytes());
+        hash_len_prefixed(&mut h, self.entry_id.as_bytes());
+        h.update(self.archive_commitment);
+        h.update(self.seq.to_be_bytes());
+        h.update(self.issued_at_ms.to_be_bytes());
+        h.finalize()
+    }
 }
 
 /// Signed v2 ES256 sequencer receipt (`I13`).
@@ -199,10 +232,156 @@ pub fn sign_sequencer_receipt(
     })
 }
 
-/// Verify a `SignedSequencerReceipt` against `expected_sequencer_did` and the
-/// exact P-256 verification method named by `receipt.key_id`.
-pub fn verify_sequencer_receipt(
-    pk: &VerifyingKey,
+const P256_CACHE_LEN: usize = 8;
+
+type CombTable = [AffinePoint; 256];
+
+struct P256TableCache {
+    entries: [Option<([u8; 33], Rc<CombTable>)>; P256_CACHE_LEN],
+    next: usize,
+}
+
+impl P256TableCache {
+    const fn new() -> Self {
+        Self {
+            entries: [None, None, None, None, None, None, None, None],
+            next: 0,
+        }
+    }
+}
+
+std::thread_local! {
+    static P256_Q_CACHE: RefCell<P256TableCache> = const { RefCell::new(P256TableCache::new()) };
+}
+
+fn build_comb_table(base: ProjectivePoint) -> Box<CombTable> {
+    let mut powers = [ProjectivePoint::IDENTITY; 8];
+    powers[0] = base;
+    for k in 1..8 {
+        let mut p = powers[k - 1];
+        for _ in 0..32 {
+            p = p.double();
+        }
+        powers[k] = p;
+    }
+    let mut proj = vec![ProjectivePoint::IDENTITY; 256];
+    for (bit, power) in powers.iter().enumerate() {
+        let step = 1usize << bit;
+        for j in 0..step {
+            proj[step + j] = proj[j] + power;
+        }
+    }
+    let mut aff = Box::new([AffinePoint::IDENTITY; 256]);
+    ProjectivePoint::batch_normalize(&proj, &mut *aff);
+    aff
+}
+
+#[inline]
+fn g_comb_table() -> &'static CombTable {
+    static G_TABLE: OnceLock<Box<CombTable>> = OnceLock::new();
+    G_TABLE.get_or_init(|| build_comb_table(ProjectivePoint::GENERATOR))
+}
+
+fn cached_q_table(sec1_compressed: &[u8; 33], pk: Option<&VerifyingKey>) -> Result<Rc<CombTable>> {
+    if let Some(hit) = P256_Q_CACHE.with(|c| {
+        c.borrow()
+            .entries
+            .iter()
+            .flatten()
+            .find(|(k, _)| k == sec1_compressed)
+            .map(|(_, tbl)| Rc::clone(tbl))
+    }) {
+        return Ok(hit);
+    }
+    let owned_pk;
+    let vk = match pk {
+        Some(vk) => vk,
+        None => {
+            owned_pk = VerifyingKey::from_sec1_bytes(sec1_compressed)
+                .map_err(|_| ProtocolError::BadReceiptSignature)?;
+            &owned_pk
+        }
+    };
+    let tbl: Rc<CombTable> = Rc::from(*build_comb_table(ProjectivePoint::from(vk.as_affine())));
+    P256_Q_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        let idx = cache.next;
+        cache.entries[idx] = Some((*sec1_compressed, Rc::clone(&tbl)));
+        cache.next = (idx + 1) % P256_CACHE_LEN;
+    });
+    Ok(tbl)
+}
+
+#[inline(always)]
+fn comb_index(bytes: &[u8; 32], byte_in_word: usize, bit_in_byte: usize) -> usize {
+    debug_assert!(byte_in_word < 4 && bit_in_byte < 8);
+    let b0 = ((bytes[31 - byte_in_word] >> bit_in_byte) & 1) as usize;
+    let b1 = ((bytes[27 - byte_in_word] >> bit_in_byte) & 1) as usize;
+    let b2 = ((bytes[23 - byte_in_word] >> bit_in_byte) & 1) as usize;
+    let b3 = ((bytes[19 - byte_in_word] >> bit_in_byte) & 1) as usize;
+    let b4 = ((bytes[15 - byte_in_word] >> bit_in_byte) & 1) as usize;
+    let b5 = ((bytes[11 - byte_in_word] >> bit_in_byte) & 1) as usize;
+    let b6 = ((bytes[7 - byte_in_word] >> bit_in_byte) & 1) as usize;
+    let b7 = ((bytes[3 - byte_in_word] >> bit_in_byte) & 1) as usize;
+    b0 | (b1 << 1) | (b2 << 2) | (b3 << 3) | (b4 << 4) | (b5 << 5) | (b6 << 6) | (b7 << 7)
+}
+
+fn verify_es256_prehashed_comb(
+    q_table: &CombTable,
+    digest: &p256::FieldBytes,
+    sig_bytes: &[u8; ES256_SIG_LEN],
+) -> Result<()> {
+    let sig = Signature::from_slice(sig_bytes).map_err(|_| ProtocolError::BadReceiptSignature)?;
+    let normalized = sig.normalize_s().unwrap_or(sig);
+    let (r, s) = normalized.split_scalars();
+    let s_inv: Scalar =
+        Option::from(s.as_ref().invert_vartime()).ok_or(ProtocolError::BadReceiptSignature)?;
+    let z = <Scalar as Reduce<U256>>::reduce_bytes(digest);
+    let u1 = z * s_inv;
+    let u2 = (*r.as_ref()) * s_inv;
+    let u1_bytes: [u8; 32] = u1.to_bytes().into();
+    let u2_bytes: [u8; 32] = u2.to_bytes().into();
+    let g_table = g_comb_table();
+
+    let mut acc = ProjectivePoint::IDENTITY;
+    let mut started = false;
+    for tooth in (0..32usize).rev() {
+        if started {
+            acc = acc.double();
+        }
+        let byte_in_word = tooth >> 3;
+        let bit_in_byte = tooth & 7;
+        let ig = comb_index(&u1_bytes, byte_in_word, bit_in_byte);
+        if ig != 0 {
+            if started {
+                acc += g_table[ig];
+            } else {
+                acc = ProjectivePoint::from(g_table[ig]);
+                started = true;
+            }
+        }
+        let iq = comb_index(&u2_bytes, byte_in_word, bit_in_byte);
+        if iq != 0 {
+            if started {
+                acc += q_table[iq];
+            } else {
+                acc = ProjectivePoint::from(q_table[iq]);
+                started = true;
+            }
+        }
+    }
+    if !started || bool::from(acc.to_affine().is_identity()) {
+        return Err(ProtocolError::BadReceiptSignature);
+    }
+    let x_reduced = <Scalar as Reduce<U256>>::reduce_bytes(&acc.to_affine().x());
+    if x_reduced == *r.as_ref() {
+        Ok(())
+    } else {
+        Err(ProtocolError::BadReceiptSignature)
+    }
+}
+
+fn validate_receipt_envelope(
     expected_sequencer_did: &str,
     receipt: &SignedSequencerReceipt,
 ) -> Result<()> {
@@ -214,12 +393,25 @@ pub fn verify_sequencer_receipt(
         });
     }
     receipt_key_generation(expected_sequencer_did, &receipt.key_id)?;
-    let sig = Signature::from_slice(&receipt.signature)
+    Ok(())
+}
+
+/// Verify a `SignedSequencerReceipt` against `expected_sequencer_did` and the
+/// exact P-256 verification method named by `receipt.key_id`.
+pub fn verify_sequencer_receipt(
+    pk: &VerifyingKey,
+    expected_sequencer_did: &str,
+    receipt: &SignedSequencerReceipt,
+) -> Result<()> {
+    validate_receipt_envelope(expected_sequencer_did, receipt)?;
+    let encoded = pk.to_encoded_point(true);
+    let sec1: &[u8; 33] = encoded
+        .as_bytes()
+        .try_into()
         .map_err(|_| ProtocolError::BadReceiptSignature)?;
-    let normalized = sig.normalize_s().unwrap_or(sig);
-    let transcript = receipt.payload.canonical_signing_bytes(&receipt.key_id);
-    pk.verify(&transcript, &normalized)
-        .map_err(|_| ProtocolError::BadReceiptSignature)
+    let q_table = cached_q_table(sec1, Some(pk))?;
+    let digest = receipt.payload.signing_digest(&receipt.key_id);
+    verify_es256_prehashed_comb(&q_table, &digest, &receipt.signature)
 }
 
 /// Verify a `SignedSequencerReceipt` using a SEC1-encoded P-256 public key.
@@ -228,6 +420,12 @@ pub fn verify_sequencer_receipt_sec1(
     expected_sequencer_did: &str,
     receipt: &SignedSequencerReceipt,
 ) -> Result<()> {
+    if let Ok(compressed) = <&[u8; 33]>::try_from(public_key_sec1) {
+        let q_table = cached_q_table(compressed, None)?;
+        validate_receipt_envelope(expected_sequencer_did, receipt)?;
+        let digest = receipt.payload.signing_digest(&receipt.key_id);
+        return verify_es256_prehashed_comb(&q_table, &digest, &receipt.signature);
+    }
     let pk = VerifyingKey::from_sec1_bytes(public_key_sec1)
         .map_err(|_| ProtocolError::BadReceiptSignature)?;
     verify_sequencer_receipt(&pk, expected_sequencer_did, receipt)

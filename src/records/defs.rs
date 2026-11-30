@@ -229,6 +229,62 @@ impl SequencerReceiptDef {
             original_sender_attestation,
         })
     }
+
+    pub(crate) fn into_archived(self) -> Result<ArchivedReceipt> {
+        let group_id = self
+            .group_id
+            .array::<32>("receipt groupId length")?
+            .to_vec();
+        let archive_commitment = self
+            .archive_commitment
+            .array::<32>("receipt archiveCommitment length")?;
+        let signature = self.signature.array::<64>("receipt signature length")?;
+        let issued_at_ms = i64::try_from(self.issued_at_ms)
+            .map_err(|_| Error::Malformed("receipt issuedAtMs out of range"))?;
+        if self.sender_did.is_empty()
+            || self.sender_device_id.is_empty()
+            || self.sender_did.contains('#')
+            || self.sender_device_id.contains('#')
+        {
+            return Err(Error::Malformed("receipt sender device identity"));
+        }
+        let original_sender_attestation = self.original_sender_attestation.to_attestation()?;
+        if original_sender_attestation.sender_did != self.sender_did
+            || original_sender_attestation.sender_device_id != self.sender_device_id
+        {
+            return Err(Error::Malformed(
+                "receipt and original sender archive identity differ",
+            ));
+        }
+        let mut sender_device_did_url =
+            String::with_capacity(self.sender_did.len() + 1 + self.sender_device_id.len());
+        sender_device_did_url.push_str(&self.sender_did);
+        sender_device_did_url.push('#');
+        sender_device_did_url.push_str(&self.sender_device_id);
+        let payload = labyrinth_protocol::receipt::SequencerReceiptPayload {
+            sequencer_did: self.sequencer_did,
+            conversation_id: self.conversation_id,
+            group_id,
+            epoch: self.epoch,
+            sender_device_did_url,
+            entry_id: self.entry_id,
+            archive_commitment,
+            seq: self.seq,
+            issued_at_ms,
+        };
+        payload
+            .validate_structure()
+            .map_err(|_| Error::Malformed("receipt payload structure"))?;
+        Ok(ArchivedReceipt {
+            signed: labyrinth_protocol::receipt::SignedSequencerReceipt {
+                payload,
+                key_id: self.kid,
+                signature,
+            },
+            generation: self.generation,
+            original_sender_attestation,
+        })
+    }
 }
 
 /// `defs#transportAttestation` ([CB-18]).
@@ -425,6 +481,85 @@ impl SealedMessageDef {
             .as_ref()
             .map(RedactionDef::to_stored)
             .transpose()
+    }
+
+    /// Validates all wire invariants checked by [`Self::entries`](super::Batch::entries)
+    /// without cloning ciphertexts, strings, or receipts.
+    pub(crate) fn validate_entry(&self) -> Result<()> {
+        if let Some(r) = &self.redaction {
+            let _ = r.to_stored()?;
+            return Ok(());
+        }
+        let _ = self.mek_id.array::<12>("mekId length")?;
+        let _ = self
+            .sender_transport_pubkey
+            .array::<32>("senderTransportPubkey length")?;
+        if let Some(sr) = &self.sequencer_receipt {
+            let _ = sr.group_id.array::<32>("receipt groupId length")?;
+            let _ = sr
+                .archive_commitment
+                .array::<32>("receipt archiveCommitment length")?;
+            let _ = sr.signature.array::<64>("receipt signature length")?;
+            let issued_at_ms = i64::try_from(sr.issued_at_ms)
+                .map_err(|_| Error::Malformed("receipt issuedAtMs out of range"))?;
+            if issued_at_ms < 0
+                || sr.seq == 0
+                || sr.conversation_id.is_empty()
+                || sr.entry_id.is_empty()
+                || (!sr.sequencer_did.starts_with("did:web:")
+                    && !sr.sequencer_did.starts_with("did:plc:"))
+                || sr.sequencer_did.contains('#')
+                || sr.sender_did.is_empty()
+                || sr.sender_device_id.is_empty()
+                || sr.sender_did.contains('#')
+                || sr.sender_device_id.contains('#')
+            {
+                return Err(Error::Malformed("receipt payload structure"));
+            }
+            let att = sr.original_sender_attestation.to_attestation()?;
+            if att.sender_did != sr.sender_did || att.sender_device_id != sr.sender_device_id {
+                return Err(Error::Malformed(
+                    "receipt and original sender archive identity differ",
+                ));
+            }
+            if let Some(seq) = self.seq
+                && seq != sr.seq
+            {
+                return Err(Error::Malformed("sealedMessage seq != receipt.seq"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn into_message(self) -> Result<SealedMessage> {
+        if self.redaction.is_some() {
+            return Err(Error::Malformed("item was redacted"));
+        }
+        let mek_id = self.mek_id.array("mekId length")?;
+        let sender_transport_pub = self
+            .sender_transport_pubkey
+            .array("senderTransportPubkey length")?;
+        let sequencer_receipt = self
+            .sequencer_receipt
+            .map(SequencerReceiptDef::into_archived)
+            .transpose()?;
+        if let (Some(seq), Some(r)) = (self.seq, &sequencer_receipt)
+            && seq != r.signed.payload.seq
+        {
+            return Err(Error::Malformed("sealedMessage seq != receipt.seq"));
+        }
+        let seq = self
+            .seq
+            .or_else(|| sequencer_receipt.as_ref().map(|r| r.signed.payload.seq));
+        Ok(SealedMessage {
+            message_id: self.message_id,
+            seq,
+            timestamp: self.timestamp,
+            mek_id,
+            sender_transport_pub,
+            signed_enc_message: self.signed_enc_message.0,
+            sequencer_receipt,
+        })
     }
 
     pub fn to_message(&self) -> Result<SealedMessage> {

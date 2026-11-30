@@ -101,7 +101,17 @@ impl serde::Serialize for Bytes {
             return s.serialize_bytes(&self.0);
         }
         let mut m = s.serialize_map(Some(1))?;
-        m.serialize_entry("$bytes", &STANDARD_NO_PAD.encode(&self.0))?;
+        if self.0.len() <= 1536 {
+            let mut stack_b64 = [0u8; 2048];
+            let written = STANDARD_NO_PAD
+                .encode_slice(&self.0, &mut stack_b64)
+                .expect("1536 bytes fit in 2048 base64 chars");
+            let encoded = core::str::from_utf8(&stack_b64[..written])
+                .expect("base64 alphabet is valid ASCII");
+            m.serialize_entry("$bytes", encoded)?;
+        } else {
+            m.serialize_entry("$bytes", &STANDARD_NO_PAD.encode(&self.0))?;
+        }
         m.end()
     }
 }
@@ -113,19 +123,38 @@ impl<'de> serde::Deserialize<'de> for Bytes {
                 serde::de::Deserialize::deserialize(d).map(|b: serde_bytes_shim::ByteBuf| b.0)?,
             ));
         }
-        #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Wire {
-            #[serde(rename = "$bytes")]
-            bytes: String,
+        struct BytesWireVisitor;
+        impl<'de> serde::de::Visitor<'de> for BytesWireVisitor {
+            type Value = Bytes;
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("an ATProto $bytes object")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> core::result::Result<Bytes, M::Error> {
+                let mut decoded: Option<Vec<u8>> = None;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if key != "$bytes" {
+                        return Err(M::Error::unknown_field(&key, &["$bytes"]));
+                    }
+                    if decoded.is_some() {
+                        return Err(M::Error::duplicate_field("$bytes"));
+                    }
+                    // Borrow `&str` directly when unescaped JSON permits (zero intermediate String alloc!).
+                    let val: std::borrow::Cow<'de, str> = map.next_value()?;
+                    let trimmed = val.trim_end_matches('=').as_bytes();
+                    let bytes = STANDARD_NO_PAD.decode(trimmed).map_err(|_| {
+                        M::Error::custom("$bytes is not valid base64 (padded or unpadded)")
+                    })?;
+                    decoded = Some(bytes);
+                }
+                decoded
+                    .map(Bytes)
+                    .ok_or_else(|| M::Error::missing_field("$bytes"))
+            }
         }
-        let w = Wire::deserialize(d)?;
-        // Petrel (Swift) and Kotlin emit padded base64; accept both forms by
-        // stripping all trailing '=' (lenient about padding count).
-        STANDARD_NO_PAD
-            .decode(w.bytes.trim_end_matches('=').as_bytes())
-            .map(Self)
-            .map_err(|_| D::Error::custom("$bytes is not valid base64 (padded or unpadded)"))
+        d.deserialize_map(BytesWireVisitor)
     }
 }
 
@@ -151,7 +180,7 @@ mod serde_bytes_shim {
                     self,
                     mut a: A,
                 ) -> Result<ByteBuf, A::Error> {
-                    let mut out = Vec::new();
+                    let mut out = Vec::with_capacity(a.size_hint().unwrap_or(0));
                     while let Some(b) = a.next_element::<u8>()? {
                         out.push(b);
                     }

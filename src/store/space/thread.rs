@@ -88,8 +88,10 @@ fn overlay_author_redactions(
 
 /// Canonical DRISL bytes and CID v1 (DAG-CBOR, SHA-256) of a sender batch record.
 pub fn batch_cid(batch: &Batch) -> Result<String> {
-    batch.entries()?;
-    let encoded = serde_ipld_dagcbor::to_vec(batch)
+    batch.validate_entries()?;
+    let approx_cap = 128 + batch.items.len() * 640;
+    let mut encoded = Vec::with_capacity(approx_cap);
+    serde_ipld_dagcbor::to_writer(&mut encoded, batch)
         .map_err(|_| Error::Malformed("conversation batch DRISL"))?;
     if encoded.len() > 1_048_576 {
         return Err(Error::Malformed("conversation batch exceeds 1 MiB"));
