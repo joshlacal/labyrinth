@@ -5,9 +5,51 @@ use hkdf::Hkdf;
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use sha2::{Digest as _, Sha256};
 
+/// Precomputed `sha256("minos encrypted backup protocol\n")` (SPEC §2, paper p.27).
+pub const MINOS_SALT: [u8; 32] = [
+    0x62, 0xb9, 0x88, 0x19, 0xba, 0xde, 0x10, 0x74, 0xe9, 0x0f, 0x97, 0x2d, 0x80, 0x88, 0x21, 0x0b,
+    0xcb, 0xf8, 0x62, 0x29, 0xb0, 0xd1, 0x19, 0x0f, 0xb0, 0x96, 0x6a, 0x43, 0xb1, 0x43, 0x91, 0xf3,
+];
+
 /// `sha256("minos encrypted backup protocol\n")` (SPEC §2, paper p.27).
-pub fn minos_salt() -> [u8; 32] {
-    sha256(b"minos encrypted backup protocol\n")
+#[inline(always)]
+pub const fn minos_salt() -> [u8; 32] {
+    MINOS_SALT
+}
+
+/// Write lowercase ASCII hex of `bytes` directly into `dst` (`dst.len() == bytes.len() * 2`).
+#[inline(always)]
+pub(crate) fn hex_to_slice(bytes: &[u8], dst: &mut [u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    debug_assert_eq!(dst.len(), bytes.len() * 2);
+    for (i, &b) in bytes.iter().enumerate() {
+        dst[2 * i] = HEX[(b >> 4) as usize];
+        dst[2 * i + 1] = HEX[(b & 0x0f) as usize];
+    }
+}
+
+/// Append lowercase ASCII hex of `bytes` to `out`.
+#[inline]
+pub(crate) fn push_hex(out: &mut Vec<u8>, bytes: &[u8]) {
+    let start = out.len();
+    out.resize(start + bytes.len() * 2, 0);
+    hex_to_slice(bytes, &mut out[start..]);
+}
+
+/// Format `n` as ASCII decimal into a 20-byte stack buffer.
+#[inline(always)]
+pub(crate) fn fmt_u64_stack(mut n: u64, buf: &mut [u8; 20]) -> &[u8] {
+    if n == 0 {
+        buf[19] = b'0';
+        return &buf[19..];
+    }
+    let mut pos = 20;
+    while n > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    &buf[pos..]
 }
 
 /// HKDF-SHA256 with `L = out.len()`. `salt = None` is HKDF's default salt.

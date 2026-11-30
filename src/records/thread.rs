@@ -271,6 +271,38 @@ impl Batch {
         })
     }
 
+    /// Validates `$type`, batch bounds, and every item without cloning payloads.
+    pub fn validate_entries(&self) -> Result<()> {
+        check_type(&self.type_, nsid::BATCH)?;
+        if self.items.is_empty() || self.items.len() > super::MAX_BATCH_ITEMS {
+            return Err(Error::Malformed("batch size"));
+        }
+        for item in &self.items {
+            item.validate_entry()?;
+        }
+        Ok(())
+    }
+
+    /// Consuming counterpart of [`Self::entries`] that moves strings and ciphertexts
+    /// directly without cloning.
+    pub fn into_entries(self) -> Result<Vec<BatchEntry>> {
+        check_type(&self.type_, nsid::BATCH)?;
+        if self.items.is_empty() || self.items.len() > super::MAX_BATCH_ITEMS {
+            return Err(Error::Malformed("batch size"));
+        }
+        self.items
+            .into_iter()
+            .map(|i| match i.redaction()? {
+                Some(redaction) => Ok(BatchEntry::Redacted {
+                    message_id: i.message_id,
+                    timestamp: i.timestamp,
+                    redaction,
+                }),
+                None => i.into_message().map(BatchEntry::Sealed),
+            })
+            .collect()
+    }
+
     /// Every item, redacted ones ([CB-38]) included.
     pub fn entries(&self) -> Result<Vec<BatchEntry>> {
         check_type(&self.type_, nsid::BATCH)?;

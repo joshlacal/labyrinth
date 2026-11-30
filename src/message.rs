@@ -13,9 +13,9 @@
 use zeroize::Zeroizing;
 
 use crate::aead::{self, Suite};
-use crate::encoding::{hex, kdf32, minos_salt};
+use crate::encoding::{MINOS_SALT, fmt_u64_stack, hex_to_slice, kdf32, push_hex};
 use crate::mek::Mek;
-use crate::padding::{pad, unpad};
+use crate::padding::{pad_slices, unpad_vec};
 use crate::sign::{TransportSigner, verify_transport};
 use crate::{Error, Result};
 
@@ -53,16 +53,14 @@ impl OriginalSenderArchiveAttestation {
         archive_commitment: &[u8; 32],
         signer: &dyn TransportSigner,
     ) -> Self {
-        let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript(
-            thread_id,
-            message_id,
-            archive_commitment,
-        );
+        let sig = with_archive_transcript(thread_id, message_id, archive_commitment, |t| {
+            signer.sign_transport(t)
+        });
         Self {
             sender_did,
             sender_device_id,
             sender_transport_public_key: signer.transport_public_key(),
-            signature: signer.sign_transport(&transcript),
+            signature: sig,
         }
     }
 
@@ -75,16 +73,45 @@ impl OriginalSenderArchiveAttestation {
         if self.sender_did.is_empty() || self.sender_device_id.is_empty() {
             return Err(Error::Malformed("original sender archive identity"));
         }
+        with_archive_transcript(thread_id, message_id, archive_commitment, |t| {
+            verify_transport(&self.sender_transport_public_key, t, &self.signature)
+        })
+    }
+}
+
+fn with_archive_transcript<R>(
+    thread_id: &str,
+    message_id: &str,
+    archive_commitment: &[u8; 32],
+    f: impl FnOnce(&[u8]) -> R,
+) -> R {
+    use labyrinth_protocol::transcripts::ORIGINAL_SENDER_ARCHIVE_DOMAIN;
+    let total = ORIGINAL_SENDER_ARCHIVE_DOMAIN.len() + 8 + thread_id.len() + message_id.len() + 32;
+    if total <= 512 {
+        let mut buf = [0u8; 512];
+        let mut off = 0;
+        buf[off..off + ORIGINAL_SENDER_ARCHIVE_DOMAIN.len()]
+            .copy_from_slice(ORIGINAL_SENDER_ARCHIVE_DOMAIN);
+        off += ORIGINAL_SENDER_ARCHIVE_DOMAIN.len();
+        let t_len = u32::try_from(thread_id.len()).expect("thread_id fits in u32");
+        buf[off..off + 4].copy_from_slice(&t_len.to_be_bytes());
+        off += 4;
+        buf[off..off + thread_id.len()].copy_from_slice(thread_id.as_bytes());
+        off += thread_id.len();
+        let m_len = u32::try_from(message_id.len()).expect("message_id fits in u32");
+        buf[off..off + 4].copy_from_slice(&m_len.to_be_bytes());
+        off += 4;
+        buf[off..off + message_id.len()].copy_from_slice(message_id.as_bytes());
+        off += message_id.len();
+        buf[off..off + 32].copy_from_slice(archive_commitment);
+        f(&buf[..total])
+    } else {
         let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript(
             thread_id,
             message_id,
             archive_commitment,
         );
-        verify_transport(
-            &self.sender_transport_public_key,
-            &transcript,
-            &self.signature,
-        )
+        f(&transcript)
     }
 }
 
@@ -156,23 +183,60 @@ pub fn owner_message_key_versioned(
     thread_id: &str,
 ) -> Result<Zeroizing<[u8; 32]>> {
     let thread = thread_id.as_bytes();
+    let mut seq_buf = [0u8; 20];
+    let seq_bytes = fmt_u64_stack(seq, &mut seq_buf);
     let key = match version {
-        0 => kdf32(
-            root,
-            Some(thread),
-            format!("message_key_in_epoch_{seq}").as_bytes(),
-        ),
-        2 => kdf32(
-            root,
-            Some(thread),
-            format!("message_key_in_epoch_{seq}cipher_version_2").as_bytes(),
-        ),
-        3..=5 => kdf32(
-            root,
-            None,
-            format!("message_key_in_epoch_{seq}_cipher_version_{version}_thread_{thread_id}")
-                .as_bytes(),
-        ),
+        0 => {
+            const P: &[u8] = b"message_key_in_epoch_";
+            let mut info = [0u8; P.len() + 20];
+            info[..P.len()].copy_from_slice(P);
+            info[P.len()..P.len() + seq_bytes.len()].copy_from_slice(seq_bytes);
+            kdf32(root, Some(thread), &info[..P.len() + seq_bytes.len()])
+        }
+        2 => {
+            const P: &[u8] = b"message_key_in_epoch_";
+            const S: &[u8] = b"cipher_version_2";
+            let mut info = [0u8; P.len() + 20 + S.len()];
+            let mut off = 0;
+            info[off..off + P.len()].copy_from_slice(P);
+            off += P.len();
+            info[off..off + seq_bytes.len()].copy_from_slice(seq_bytes);
+            off += seq_bytes.len();
+            info[off..off + S.len()].copy_from_slice(S);
+            off += S.len();
+            kdf32(root, Some(thread), &info[..off])
+        }
+        3..=5 => {
+            const P: &[u8] = b"message_key_in_epoch_";
+            const M: &[u8] = b"_cipher_version_";
+            const T: &[u8] = b"_thread_";
+            let total = P.len() + seq_bytes.len() + M.len() + 1 + T.len() + thread.len();
+            if total <= 256 {
+                let mut info = [0u8; 256];
+                let mut off = 0;
+                info[off..off + P.len()].copy_from_slice(P);
+                off += P.len();
+                info[off..off + seq_bytes.len()].copy_from_slice(seq_bytes);
+                off += seq_bytes.len();
+                info[off..off + M.len()].copy_from_slice(M);
+                off += M.len();
+                info[off] = b'0' + version;
+                off += 1;
+                info[off..off + T.len()].copy_from_slice(T);
+                off += T.len();
+                info[off..off + thread.len()].copy_from_slice(thread);
+                kdf32(root, None, &info[..total])
+            } else {
+                kdf32(
+                    root,
+                    None,
+                    format!(
+                        "message_key_in_epoch_{seq}_cipher_version_{version}_thread_{thread_id}"
+                    )
+                    .as_bytes(),
+                )
+            }
+        }
         other => return Err(Error::Unsupported(other)),
     };
     Ok(Zeroizing::new(key))
@@ -193,25 +257,77 @@ fn owner_aad(
     timestamp: u64,
     receipt: Option<&ArchivedReceipt>,
 ) -> Result<Vec<u8>> {
+    let extra = if receipt.is_some() { 640 } else { 0 };
     let mut aad = if version >= 5 {
-        format!(
-            "catbird.labyrinth.owner_message_v5:message_id={message_id};thread_id={};\
-             timestamp={timestamp}",
-            hex(thread_id.as_bytes())
-        )
-        .into_bytes()
+        let mut ts_buf = [0u8; 20];
+        let ts_bytes = fmt_u64_stack(timestamp, &mut ts_buf);
+        const P: &[u8] = b"catbird.labyrinth.owner_message_v5:message_id=";
+        const M: &[u8] = b";thread_id=";
+        const S: &[u8] = b";timestamp=";
+        let mut out = Vec::with_capacity(
+            P.len()
+                + message_id.len()
+                + M.len()
+                + thread_id.len() * 2
+                + S.len()
+                + ts_bytes.len()
+                + extra,
+        );
+        out.extend_from_slice(P);
+        out.extend_from_slice(message_id.as_bytes());
+        out.extend_from_slice(M);
+        push_hex(&mut out, thread_id.as_bytes());
+        out.extend_from_slice(S);
+        out.extend_from_slice(ts_bytes);
+        out
     } else {
-        format!("message_thread_{thread_id}").into_bytes()
+        const P: &[u8] = b"message_thread_";
+        let mut out = Vec::with_capacity(P.len() + thread_id.len() + extra);
+        out.extend_from_slice(P);
+        out.extend_from_slice(thread_id.as_bytes());
+        out
     };
     if let Some(receipt) = receipt {
-        let encoded = serde_ipld_dagcbor::to_vec(
+        aad.extend_from_slice(b"\0catbird.labyrinth.owner_receipt_v1\0");
+        serde_ipld_dagcbor::to_writer(
+            &mut aad,
             &crate::records::defs::SequencerReceiptDef::from_archived(receipt),
         )
         .map_err(|_| Error::Malformed("owner receipt DAG-CBOR"))?;
-        aad.extend_from_slice(b"\0catbird.labyrinth.owner_receipt_v1\0");
-        aad.extend_from_slice(&encoded);
     }
     Ok(aad)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seal_owner_parts(
+    epoch_root: &[u8; 32],
+    epoch_seq: u64,
+    thread_id: &str,
+    message_id: &str,
+    seq: Option<u64>,
+    timestamp: u64,
+    parts: &[&[u8]],
+    sequencer_receipt: Option<ArchivedReceipt>,
+) -> Result<OwnerMessage> {
+    let key = owner_message_key_versioned(OWNER_VERSION, epoch_root, epoch_seq, thread_id)?;
+    let aad = owner_aad(
+        OWNER_VERSION,
+        thread_id,
+        message_id,
+        timestamp,
+        sequencer_receipt.as_ref(),
+    )?;
+    let padded = Zeroizing::new(pad_slices(parts));
+    Ok(OwnerMessage {
+        thread_id: thread_id.to_owned(),
+        message_id: message_id.to_owned(),
+        seq,
+        timestamp,
+        epoch_seq,
+        version: OWNER_VERSION,
+        encrypted: aead::seal(&key, &aad, &padded)?,
+        sequencer_receipt,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -226,25 +342,17 @@ fn seal_owner_kind(
     body: &[u8],
     sequencer_receipt: Option<ArchivedReceipt>,
 ) -> Result<OwnerMessage> {
-    let key = owner_message_key_versioned(OWNER_VERSION, epoch_root, epoch_seq, thread_id)?;
-    let aad = owner_aad(
-        OWNER_VERSION,
+    let kind_slice = [kind];
+    seal_owner_parts(
+        epoch_root,
+        epoch_seq,
         thread_id,
         message_id,
-        timestamp,
-        sequencer_receipt.as_ref(),
-    )?;
-    let content = Zeroizing::new([&[kind], body].concat());
-    Ok(OwnerMessage {
-        thread_id: thread_id.to_owned(),
-        message_id: message_id.to_owned(),
         seq,
         timestamp,
-        epoch_seq,
-        version: OWNER_VERSION,
-        encrypted: aead::seal(&key, &aad, &Zeroizing::new(pad(&content)))?,
+        &[&kind_slice, body],
         sequencer_receipt,
-    })
+    )
 }
 
 /// Encrypt `data` as an owner message in epoch `epoch_seq` (cipher
@@ -279,19 +387,16 @@ pub fn seal_owner_attributed(
     }
     let sender_len = u16::try_from(trimmed.len())
         .map_err(|_| Error::Malformed("owner attributed sender_did too long"))?;
-    let mut body = Zeroizing::new(Vec::with_capacity(2 + trimmed.len() + data.len()));
-    body.extend_from_slice(&sender_len.to_be_bytes());
-    body.extend_from_slice(trimmed.as_bytes());
-    body.extend_from_slice(data);
-    seal_owner_kind(
+    let kind_slice = [KIND_ATTRIBUTED_FRAME];
+    let len_bytes = sender_len.to_be_bytes();
+    seal_owner_parts(
         epoch_root,
         epoch_seq,
         thread_id,
         message_id,
         None,
         timestamp,
-        KIND_ATTRIBUTED_FRAME,
-        &body,
+        &[&kind_slice, &len_bytes, trimmed.as_bytes(), data],
         None,
     )
 }
@@ -309,16 +414,15 @@ pub fn seal_owner_committed(
     payload_bytes: &[u8],
     receipt: &ArchivedReceipt,
 ) -> Result<OwnerMessage> {
-    let body = Zeroizing::new([frame_nonce.as_slice(), payload_bytes].concat());
-    seal_owner_kind(
+    let kind_slice = [KIND_COMMITTED_FRAME];
+    seal_owner_parts(
         epoch_root,
         epoch_seq,
         thread_id,
         message_id,
         Some(receipt.signed.payload.seq),
         timestamp,
-        KIND_COMMITTED_FRAME,
-        &body,
+        &[&kind_slice, frame_nonce.as_slice(), payload_bytes],
         Some(receipt.clone()),
     )
 }
@@ -359,16 +463,21 @@ pub fn open_owner_content(epoch_root: &[u8; 32], msg: &OwnerMessage) -> Result<O
         msg.timestamp,
         msg.sequencer_receipt.as_ref(),
     )?;
-    let padded = Zeroizing::new(aead::decrypt(&key, &aad, &msg.encrypted)?);
-    let content = unpad(&padded)?;
+    let decrypted = aead::decrypt(&key, &aad, &msg.encrypted)?;
+    let mut content = unpad_vec(decrypted)?;
     if msg.version < 5 {
         return Ok(OwnerContent::Frame(content));
     }
-    let (kind, body) = content
-        .split_first()
-        .ok_or(Error::Malformed("owner v5 content is empty"))?;
-    match *kind {
-        KIND_FRAME => Ok(OwnerContent::Frame(body.to_vec())),
+    let Some(&kind) = content.first() else {
+        return Err(Error::Malformed("owner v5 content is empty"));
+    };
+    let body = &content[1..];
+    match kind {
+        KIND_FRAME => {
+            content.copy_within(1.., 0);
+            content.pop();
+            Ok(OwnerContent::Frame(content))
+        }
         KIND_ATTRIBUTED_FRAME => {
             let (len_bytes, rest) = body
                 .split_first_chunk::<2>()
@@ -396,12 +505,15 @@ pub fn open_owner_content(epoch_root: &[u8; 32], msg: &OwnerMessage) -> Result<O
             if msg.sequencer_receipt.is_none() {
                 return Err(Error::ReceiptCommitmentMismatch);
             }
-            let (nonce, frame) = body
+            let (nonce, _) = body
                 .split_first_chunk::<32>()
                 .ok_or(Error::ReceiptCommitmentMismatch)?;
+            let frame_nonce = *nonce;
+            content.copy_within(33.., 0);
+            content.truncate(content.len() - 33);
             Ok(OwnerContent::CommittedFrame {
-                frame_nonce: *nonce,
-                frame: frame.to_vec(),
+                frame_nonce,
+                frame: content,
             })
         }
         KIND_TOMBSTONE => {
@@ -462,28 +574,152 @@ fn sender_message_key(
     message_id: &str,
     ts: u64,
 ) -> Zeroizing<[u8; 32]> {
-    let info = format!(
-        "minos.kdf.mek.single_message_key:;message_id={message_id};thread_id={};timestamp={ts}",
-        hex(thread_id.as_bytes())
-    );
-    Zeroizing::new(kdf32(mek.secret(), Some(&minos_salt()), info.as_bytes()))
+    const P: &[u8] = b"minos.kdf.mek.single_message_key:;message_id=";
+    const M: &[u8] = b";thread_id=";
+    const S: &[u8] = b";timestamp=";
+    let mut ts_buf = [0u8; 20];
+    let ts_bytes = fmt_u64_stack(ts, &mut ts_buf);
+    let total =
+        P.len() + message_id.len() + M.len() + thread_id.len() * 2 + S.len() + ts_bytes.len();
+    if total <= 384 {
+        let mut info = [0u8; 384];
+        let mut off = 0;
+        info[off..off + P.len()].copy_from_slice(P);
+        off += P.len();
+        info[off..off + message_id.len()].copy_from_slice(message_id.as_bytes());
+        off += message_id.len();
+        info[off..off + M.len()].copy_from_slice(M);
+        off += M.len();
+        hex_to_slice(
+            thread_id.as_bytes(),
+            &mut info[off..off + thread_id.len() * 2],
+        );
+        off += thread_id.len() * 2;
+        info[off..off + S.len()].copy_from_slice(S);
+        off += S.len();
+        info[off..off + ts_bytes.len()].copy_from_slice(ts_bytes);
+        return Zeroizing::new(kdf32(mek.secret(), Some(&MINOS_SALT), &info[..total]));
+    }
+    let mut info = Vec::with_capacity(total);
+    info.extend_from_slice(P);
+    info.extend_from_slice(message_id.as_bytes());
+    info.extend_from_slice(M);
+    push_hex(&mut info, thread_id.as_bytes());
+    info.extend_from_slice(S);
+    info.extend_from_slice(ts_bytes);
+    Zeroizing::new(kdf32(mek.secret(), Some(&MINOS_SALT), &info))
 }
 
-fn sender_aad(
+fn with_sender_aad<R>(
     mek_id: &[u8; 12],
     message_id: &str,
     sender_pk: &[u8; 32],
     thread_id: &str,
     ts: u64,
-) -> Vec<u8> {
-    format!(
-        "minos.symmetric_enc.message_v2:mek_id={};message_id={message_id};\
-         sender_transport_pk={};thread_id={};timestamp={ts}",
-        hex(mek_id),
-        hex(sender_pk),
-        hex(thread_id.as_bytes()),
-    )
-    .into_bytes()
+    f: impl FnOnce(&[u8]) -> R,
+) -> R {
+    const P: &[u8] = b"minos.symmetric_enc.message_v2:mek_id=";
+    const M1: &[u8] = b";message_id=";
+    const M2: &[u8] = b";sender_transport_pk=";
+    const M3: &[u8] = b";thread_id=";
+    const M4: &[u8] = b";timestamp=";
+    let mut ts_buf = [0u8; 20];
+    let ts_bytes = fmt_u64_stack(ts, &mut ts_buf);
+    let total = P.len()
+        + 24
+        + M1.len()
+        + message_id.len()
+        + M2.len()
+        + 64
+        + M3.len()
+        + thread_id.len() * 2
+        + M4.len()
+        + ts_bytes.len();
+    if total <= 512 {
+        let mut aad = [0u8; 512];
+        let mut off = 0;
+        aad[off..off + P.len()].copy_from_slice(P);
+        off += P.len();
+        hex_to_slice(mek_id, &mut aad[off..off + 24]);
+        off += 24;
+        aad[off..off + M1.len()].copy_from_slice(M1);
+        off += M1.len();
+        aad[off..off + message_id.len()].copy_from_slice(message_id.as_bytes());
+        off += message_id.len();
+        aad[off..off + M2.len()].copy_from_slice(M2);
+        off += M2.len();
+        hex_to_slice(sender_pk, &mut aad[off..off + 64]);
+        off += 64;
+        aad[off..off + M3.len()].copy_from_slice(M3);
+        off += M3.len();
+        hex_to_slice(
+            thread_id.as_bytes(),
+            &mut aad[off..off + thread_id.len() * 2],
+        );
+        off += thread_id.len() * 2;
+        aad[off..off + M4.len()].copy_from_slice(M4);
+        off += M4.len();
+        aad[off..off + ts_bytes.len()].copy_from_slice(ts_bytes);
+        f(&aad[..total])
+    } else {
+        let mut aad = Vec::with_capacity(total);
+        aad.extend_from_slice(P);
+        push_hex(&mut aad, mek_id);
+        aad.extend_from_slice(M1);
+        aad.extend_from_slice(message_id.as_bytes());
+        aad.extend_from_slice(M2);
+        push_hex(&mut aad, sender_pk);
+        aad.extend_from_slice(M3);
+        push_hex(&mut aad, thread_id.as_bytes());
+        aad.extend_from_slice(M4);
+        aad.extend_from_slice(ts_bytes);
+        f(&aad)
+    }
+}
+
+fn seal_sender_parts(
+    mek: &Mek,
+    thread_id: &str,
+    message_id: &str,
+    timestamp: u64,
+    parts: &[&[u8]],
+    transport: &dyn TransportSigner,
+) -> Result<SealedMessage> {
+    let sender_pk = transport.transport_public_key();
+    let key = sender_message_key(mek, thread_id, message_id, timestamp);
+    let padded = Zeroizing::new(pad_slices(parts));
+    // Single allocation for `sig(64) || suite(1) || nonce(24) || ct || tag(16) || kc(32)`,
+    // using the back of the 64-byte signature slot as temporary scratch for
+    // `MESSAGE_SIG_PREFIX` (37 bytes) before overwriting with `sig`.
+    let mut signed_enc_message = Vec::with_capacity(
+        64 + 1
+            + crate::aead::dndk_gcm::NONCE_LEN
+            + padded.len()
+            + crate::aead::dndk_gcm::TAG_LEN
+            + crate::aead::dndk_gcm::KC_LEN,
+    );
+    signed_enc_message.resize(64, 0);
+    with_sender_aad(
+        mek.id(),
+        message_id,
+        &sender_pk,
+        thread_id,
+        timestamp,
+        |aad| aead::seal_into(&mut signed_enc_message, &key, aad, &padded),
+    )?;
+    let sig_start = 64 - MESSAGE_SIG_PREFIX.len();
+    signed_enc_message[sig_start..64].copy_from_slice(MESSAGE_SIG_PREFIX);
+    let sig = transport.sign_transport(&signed_enc_message[sig_start..]);
+    signed_enc_message[..64].copy_from_slice(&sig);
+    Ok(SealedMessage {
+        message_id: message_id.to_owned(),
+        seq: None,
+        timestamp,
+        mek_id: *mek.id(),
+        sender_transport_pub: sender_pk,
+        signed_enc_message,
+        sequencer_receipt: None,
+    })
 }
 
 /// Encrypt and sign `data` under `mek` (p.39).
@@ -495,21 +731,7 @@ pub fn seal_sender(
     data: &[u8],
     transport: &dyn TransportSigner,
 ) -> Result<SealedMessage> {
-    let sender_pk = transport.transport_public_key();
-    let key = sender_message_key(mek, thread_id, message_id, timestamp);
-    let aad = sender_aad(mek.id(), message_id, &sender_pk, thread_id, timestamp);
-    let padded = Zeroizing::new(pad(data));
-    let ct = aead::seal(&key, &aad, &padded)?;
-    let sig = transport.sign_transport(&[MESSAGE_SIG_PREFIX, &ct].concat());
-    Ok(SealedMessage {
-        message_id: message_id.to_owned(),
-        seq: None,
-        timestamp,
-        mek_id: *mek.id(),
-        sender_transport_pub: sender_pk,
-        signed_enc_message: [sig.as_slice(), &ct].concat(),
-        sequencer_receipt: None,
-    })
+    seal_sender_parts(mek, thread_id, message_id, timestamp, &[data], transport)
 }
 
 /// Encrypt and sign `[frame_nonce: 32B || payload_bytes]` under `mek` with an
@@ -525,8 +747,14 @@ pub fn seal_sender_committed(
     receipt: &ArchivedReceipt,
     transport: &dyn TransportSigner,
 ) -> Result<SealedMessage> {
-    let combined = Zeroizing::new([frame_nonce.as_slice(), payload_bytes].concat());
-    let mut sealed = seal_sender(mek, thread_id, message_id, timestamp, &combined, transport)?;
+    let mut sealed = seal_sender_parts(
+        mek,
+        thread_id,
+        message_id,
+        timestamp,
+        &[frame_nonce.as_slice(), payload_bytes],
+        transport,
+    )?;
     sealed.seq = Some(receipt.signed.payload.seq);
     sealed.sequencer_receipt = Some(receipt.clone());
     Ok(sealed)
@@ -542,21 +770,29 @@ pub fn open_sender(sealed: &SealedMessage, thread_id: &str, mek: &Mek) -> Result
         .signed_enc_message
         .split_first_chunk::<64>()
         .ok_or(Error::Malformed("signed message shorter than signature"))?;
-    verify_transport(
-        &sealed.sender_transport_pub,
-        &[MESSAGE_SIG_PREFIX, ct].concat(),
-        sig,
-    )?;
+    let sig_msg_len = MESSAGE_SIG_PREFIX.len() + ct.len();
+    if sig_msg_len <= 2048 {
+        let mut buf = [0u8; 2048];
+        buf[..MESSAGE_SIG_PREFIX.len()].copy_from_slice(MESSAGE_SIG_PREFIX);
+        buf[MESSAGE_SIG_PREFIX.len()..sig_msg_len].copy_from_slice(ct);
+        verify_transport(&sealed.sender_transport_pub, &buf[..sig_msg_len], sig)?;
+    } else {
+        verify_transport(
+            &sealed.sender_transport_pub,
+            &[MESSAGE_SIG_PREFIX, ct].concat(),
+            sig,
+        )?;
+    }
     let key = sender_message_key(mek, thread_id, &sealed.message_id, sealed.timestamp);
-    let aad = sender_aad(
+    let decrypted = with_sender_aad(
         &sealed.mek_id,
         &sealed.message_id,
         &sealed.sender_transport_pub,
         thread_id,
         sealed.timestamp,
-    );
-    let padded = Zeroizing::new(aead::decrypt_suite(Suite::DndkGcm, &key, &aad, ct)?);
-    unpad(&padded)
+        |aad| aead::decrypt_suite(Suite::DndkGcm, &key, aad, ct),
+    )?;
+    unpad_vec(decrypted)
 }
 
 /// Verify and decrypt a committed sender message, splitting `(frame_nonce, payload_bytes)`.
@@ -565,11 +801,14 @@ pub fn open_sender_committed(
     thread_id: &str,
     mek: &Mek,
 ) -> Result<([u8; 32], Vec<u8>)> {
-    let raw = open_sender(sealed, thread_id, mek)?;
-    let (nonce, payload) = raw
+    let mut raw = open_sender(sealed, thread_id, mek)?;
+    let (nonce, _) = raw
         .split_first_chunk::<32>()
         .ok_or(Error::ReceiptCommitmentMismatch)?;
-    Ok((*nonce, payload.to_vec()))
+    let frame_nonce = *nonce;
+    raw.copy_within(32.., 0);
+    raw.truncate(raw.len() - 32);
+    Ok((frame_nonce, raw))
 }
 
 /// Checks the sender's transport key is one of `allowed` — the caller's list
@@ -585,6 +824,18 @@ pub fn verify_sender_device(sealed: &SealedMessage, allowed: &[[u8; 32]]) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encoding::minos_salt;
+    use crate::padding::pad;
+
+    fn sender_aad(
+        mek_id: &[u8; 12],
+        message_id: &str,
+        sender_pk: &[u8; 32],
+        thread_id: &str,
+        ts: u64,
+    ) -> Vec<u8> {
+        with_sender_aad(mek_id, message_id, sender_pk, thread_id, ts, |a| a.to_vec())
+    }
 
     #[test]
     fn owner_key_versions_follow_the_paper() {

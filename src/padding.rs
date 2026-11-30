@@ -19,20 +19,25 @@ const PREFIX: usize = 4;
 ///
 /// Panics if `data.len()` does not fit in a `u32` (the length prefix).
 pub fn pad(data: &[u8]) -> Vec<u8> {
-    let len = u32::try_from(data.len()).expect("padded plaintext must be shorter than 4 GiB");
-    let total = PREFIX + padme_len(data.len());
+    pad_slices(&[data])
+}
+
+/// Like [`pad`], concatenating `parts` directly into the padded buffer without an
+/// intermediate heap allocation.
+pub(crate) fn pad_slices(parts: &[&[u8]]) -> Vec<u8> {
+    let data_len: usize = parts.iter().map(|p| p.len()).sum();
+    let len = u32::try_from(data_len).expect("padded plaintext must be shorter than 4 GiB");
+    let total = PREFIX + padme_len(data_len);
     let mut out = Vec::with_capacity(total);
     out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(data);
+    for p in parts {
+        out.extend_from_slice(p);
+    }
     out.resize(total, 0);
     out
 }
 
-/// Inverse of [`pad`]; rejects a length prefix larger than the buffer.
-///
-/// Strict: the buffer must be exactly `4 + padme_len(len)` bytes long and
-/// every padding byte must be zero, so each plaintext has one encoding.
-pub fn unpad(padded: &[u8]) -> Result<Vec<u8>> {
+fn validate_padded_len(padded: &[u8]) -> Result<usize> {
     let (prefix, rest) = padded
         .split_first_chunk::<PREFIX>()
         .ok_or(Error::Malformed(
@@ -46,11 +51,30 @@ pub fn unpad(padded: &[u8]) -> Result<Vec<u8>> {
     if rest.len() != padme_len(len) {
         return Err(Error::Malformed("padded length is not the PADMÉ length"));
     }
-    let (data, padding) = rest.split_at(len);
+    let (_, padding) = rest.split_at(len);
     if padding.iter().any(|&b| b != 0) {
         return Err(Error::Malformed("non-zero padding byte"));
     }
-    Ok(data.to_vec())
+    Ok(len)
+}
+
+/// Inverse of [`pad`]; rejects a length prefix larger than the buffer.
+///
+/// Strict: the buffer must be exactly `4 + padme_len(len)` bytes long and
+/// every padding byte must be zero, so each plaintext has one encoding.
+pub fn unpad(padded: &[u8]) -> Result<Vec<u8>> {
+    let len = validate_padded_len(padded)?;
+    Ok(padded[PREFIX..PREFIX + len].to_vec())
+}
+
+/// In-place [`unpad`] over an owned buffer, avoiding a second allocation.
+pub(crate) fn unpad_vec(mut padded: Vec<u8>) -> Result<Vec<u8>> {
+    let len = validate_padded_len(&padded)?;
+    padded.copy_within(PREFIX..PREFIX + len, 0);
+    // Zeroize trailing bytes before truncating so plaintext remnants never linger in capacity.
+    padded[len..].fill(0);
+    padded.truncate(len);
+    Ok(padded)
 }
 
 /// PADMÉ padded length for an input of `len` bytes (before the length prefix).

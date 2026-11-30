@@ -44,9 +44,50 @@ const HASH1_PREFIX: [u8; 32] = {
     b
 };
 
+#[derive(Clone)]
+struct CachedXKeyPair {
+    a_bytes: [u8; 32],
+    a_scalar: Scalar,
+    u_public: [u8; 32],
+}
+
+impl Zeroize for CachedXKeyPair {
+    fn zeroize(&mut self) {
+        self.a_bytes.zeroize();
+        self.a_scalar.zeroize();
+        self.u_public.zeroize();
+    }
+}
+
+impl Drop for CachedXKeyPair {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
 /// XEdDSA / X25519 private scalar (clamped on use).
-#[derive(Clone, Zeroize, ZeroizeOnDrop)]
-pub struct XSigningKey(pub(crate) [u8; 32]);
+#[derive(Clone)]
+pub struct XSigningKey {
+    raw: [u8; 32],
+    cached: std::sync::OnceLock<CachedXKeyPair>,
+}
+
+impl Zeroize for XSigningKey {
+    fn zeroize(&mut self) {
+        self.raw.zeroize();
+        if let Some(mut kp) = self.cached.take() {
+            kp.zeroize();
+        }
+    }
+}
+
+impl Drop for XSigningKey {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for XSigningKey {}
 
 /// X25519 (Montgomery u-coordinate) public key used for XEdDSA verification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -54,6 +95,7 @@ pub struct XVerifyingKey(pub [u8; 32]);
 
 /// `calculate_key_pair(k)`: the Edwards public key `A` (sign bit 0) and the
 /// matching private scalar `a`.
+#[cfg(test)]
 fn calculate_key_pair(k: &[u8; 32]) -> (EdwardsPoint, Scalar) {
     let mut clamped = clamp_integer(*k);
     let mut a = Scalar::from_bytes_mod_order(clamped);
@@ -65,6 +107,24 @@ fn calculate_key_pair(k: &[u8; 32]) -> (EdwardsPoint, Scalar) {
         (-e, a)
     } else {
         (e, a)
+    }
+}
+
+fn derive_cached_x_keypair(k: &[u8; 32]) -> CachedXKeyPair {
+    let mut clamped = clamp_integer(*k);
+    let mut a_scalar = Scalar::from_bytes_mod_order(clamped);
+    clamped.zeroize();
+    let e = EdwardsPoint::mul_base(&a_scalar);
+    let u_public = e.to_montgomery().to_bytes();
+    let mut a_bytes = e.compress().to_bytes();
+    if (a_bytes[31] >> 7) == 1 {
+        a_scalar = -a_scalar;
+        a_bytes[31] &= 0x7f;
+    }
+    CachedXKeyPair {
+        a_bytes,
+        a_scalar,
+        u_public,
     }
 }
 
@@ -93,18 +153,25 @@ impl XSigningKey {
     pub fn generate() -> crate::Result<Self> {
         let mut b = [0u8; 32];
         let r = crate::encoding::random(&mut b);
-        let k = Self(b);
+        let k = Self::from_bytes(b);
         b.zeroize();
         r.map(|()| k)
     }
     pub fn from_bytes(b: [u8; 32]) -> Self {
-        Self(b)
+        Self {
+            raw: b,
+            cached: std::sync::OnceLock::new(),
+        }
     }
     pub fn to_bytes(&self) -> [u8; 32] {
-        self.0
+        self.raw
+    }
+    fn cached_kp(&self) -> &CachedXKeyPair {
+        self.cached
+            .get_or_init(|| derive_cached_x_keypair(&self.raw))
     }
     pub fn public(&self) -> XVerifyingKey {
-        XVerifyingKey(MontgomeryPoint::mul_base_clamped(self.0).to_bytes())
+        XVerifyingKey(self.cached_kp().u_public)
     }
     /// XEdDSA signature over `msg` with fresh 64-byte randomness.
     pub fn sign(&self, msg: &[u8]) -> crate::Result<[u8; 64]> {
@@ -116,6 +183,12 @@ impl XSigningKey {
     }
     /// `pk_sign(priv, use_case_byte, data)` = sign(`use_case || data`).
     pub fn sign_use_case(&self, use_case: u8, data: &[u8]) -> crate::Result<[u8; 64]> {
+        if data.len() < 1280 {
+            let mut buf = [0u8; 1280];
+            buf[0] = use_case;
+            buf[1..1 + data.len()].copy_from_slice(data);
+            return self.sign(&buf[..1 + data.len()]);
+        }
         let mut m = Vec::with_capacity(1 + data.len());
         m.push(use_case);
         m.extend_from_slice(data);
@@ -124,12 +197,11 @@ impl XSigningKey {
 
     /// `xeddsa_sign(k, M, Z)` with caller-supplied `Z` (deterministic; tests only).
     fn sign_with_z(&self, msg: &[u8], z: &[u8; 64]) -> [u8; 64] {
-        let (a_point, mut a) = calculate_key_pair(&self.0);
-        let a_bytes = a_point.compress().to_bytes();
+        let kp = self.cached_kp();
 
         let mut h1 = Sha512::new();
         h1.update(HASH1_PREFIX);
-        h1.update(a.as_bytes());
+        h1.update(kp.a_scalar.as_bytes());
         h1.update(msg);
         h1.update(z);
         let mut wide: [u8; 64] = h1.finalize().into();
@@ -137,16 +209,83 @@ impl XSigningKey {
         wide.zeroize();
 
         let r_bytes = EdwardsPoint::mul_base(&r).compress().to_bytes();
-        let h = challenge(&r_bytes, &a_bytes, msg);
-        let s = r + h * a;
+        let h = challenge(&r_bytes, &kp.a_bytes, msg);
+        let mut s = r + h * kp.a_scalar;
         r.zeroize();
-        a.zeroize();
 
         let mut sig = [0u8; 64];
         sig[..32].copy_from_slice(&r_bytes);
         sig[32..].copy_from_slice(s.as_bytes());
+        s.zeroize();
         sig
     }
+}
+
+const VERIFY_PK_CACHE_LEN: usize = 16;
+
+type XVerifyCacheEntry = ([u8; 32], EdwardsPoint, [u8; 32]);
+
+struct XVerifyCache {
+    entries: [Option<XVerifyCacheEntry>; VERIFY_PK_CACHE_LEN],
+    next: usize,
+}
+
+impl XVerifyCache {
+    const fn new() -> Self {
+        Self {
+            entries: [None; VERIFY_PK_CACHE_LEN],
+            next: 0,
+        }
+    }
+}
+
+struct EdVerifyCache {
+    entries: [Option<([u8; 32], ed25519_dalek::VerifyingKey)>; VERIFY_PK_CACHE_LEN],
+    next: usize,
+}
+
+impl EdVerifyCache {
+    const fn new() -> Self {
+        Self {
+            entries: [None; VERIFY_PK_CACHE_LEN],
+            next: 0,
+        }
+    }
+}
+
+std::thread_local! {
+    static X_VERIFY_CACHE: std::cell::RefCell<XVerifyCache> = const { std::cell::RefCell::new(XVerifyCache::new()) };
+    static ED_VERIFY_CACHE: std::cell::RefCell<EdVerifyCache> = const { std::cell::RefCell::new(EdVerifyCache::new()) };
+}
+
+fn decode_x_verifying_key(u: &[u8; 32]) -> crate::Result<(EdwardsPoint, [u8; 32])> {
+    if !is_reduced_field(u) {
+        return Err(Error::BadPublicKey);
+    }
+    if let Some(hit) = X_VERIFY_CACHE.with(|c| {
+        c.borrow()
+            .entries
+            .iter()
+            .flatten()
+            .find(|(k, _, _)| k == u)
+            .map(|(_, pt, bytes)| (*pt, *bytes))
+    }) {
+        return Ok(hit);
+    }
+    let a_point = MontgomeryPoint(*u)
+        .to_edwards(0)
+        .ok_or(Error::BadPublicKey)?;
+    if a_point.is_small_order() {
+        return Err(Error::BadPublicKey);
+    }
+    let a_bytes = a_point.compress().to_bytes();
+    X_VERIFY_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        let idx = cache.next;
+        cache.entries[idx] = Some((*u, a_point, a_bytes));
+        cache.next = (idx + 1) % VERIFY_PK_CACHE_LEN;
+    });
+    Ok((a_point, a_bytes))
 }
 
 impl XVerifyingKey {
@@ -166,13 +305,7 @@ impl XVerifyingKey {
         let s = Option::<Scalar>::from(Scalar::from_canonical_bytes(s_bytes))
             .ok_or(Error::BadSignature)?;
         // on_curve(u) and convert_mont(u) with sign bit 0.
-        let a_point = MontgomeryPoint(*u)
-            .to_edwards(0)
-            .ok_or(Error::BadPublicKey)?;
-        if a_point.is_small_order() {
-            return Err(Error::BadPublicKey);
-        }
-        let a_bytes = a_point.compress().to_bytes();
+        let (a_point, a_bytes) = decode_x_verifying_key(u)?;
         let h = challenge(r_bytes, &a_bytes, msg);
         let r_check = EdwardsPoint::vartime_double_scalar_mul_basepoint(&-h, &a_point, &s);
         if bool::from(r_check.compress().as_bytes().ct_eq(r_bytes)) {
@@ -182,6 +315,12 @@ impl XVerifyingKey {
         }
     }
     pub fn verify_use_case(&self, use_case: u8, data: &[u8], sig: &[u8; 64]) -> crate::Result<()> {
+        if data.len() < 1280 {
+            let mut buf = [0u8; 1280];
+            buf[0] = use_case;
+            buf[1..1 + data.len()].copy_from_slice(data);
+            return self.verify(&buf[..1 + data.len()], sig);
+        }
         let mut m = Vec::with_capacity(1 + data.len());
         m.push(use_case);
         m.extend_from_slice(data);
@@ -198,7 +337,26 @@ pub trait TransportSigner: crate::store::MaybeSend + crate::store::MaybeSync {
 /// Verify an Ed25519 transport signature (RFC 8032 strict: canonical `s`,
 /// canonical `R`/`A`, no small-order `A` or `R`).
 pub fn verify_transport(public: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> crate::Result<()> {
-    let vk = ed25519_dalek::VerifyingKey::from_bytes(public).map_err(|_| Error::BadPublicKey)?;
+    let vk = if let Some(cached) = ED_VERIFY_CACHE.with(|c| {
+        c.borrow()
+            .entries
+            .iter()
+            .flatten()
+            .find(|(k, _)| k == public)
+            .map(|(_, vk)| *vk)
+    }) {
+        cached
+    } else {
+        let parsed =
+            ed25519_dalek::VerifyingKey::from_bytes(public).map_err(|_| Error::BadPublicKey)?;
+        ED_VERIFY_CACHE.with(|c| {
+            let mut cache = c.borrow_mut();
+            let idx = cache.next;
+            cache.entries[idx] = Some((*public, parsed));
+            cache.next = (idx + 1) % VERIFY_PK_CACHE_LEN;
+        });
+        parsed
+    };
     let sig = ed25519_dalek::Signature::from_bytes(sig);
     vk.verify_strict(msg, &sig).map_err(|_| Error::BadSignature)
 }

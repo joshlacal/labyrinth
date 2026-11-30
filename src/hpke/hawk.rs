@@ -55,20 +55,90 @@ const INFO_ENC_MLKEM: &[u8] = b"catbird.labyrinth.hawk.enc.mlkem768";
 pub type HawkAuthSecret = X25519Secret;
 pub type HawkAuthPublic = X25519Public;
 
+#[derive(Clone)]
+struct CachedHawkEk {
+    raw: Vec<u8>,
+    ek: EncapsulationKey,
+    mlkem_sha256: [u8; 32],
+}
+
 /// Hawk encryption public key: `x25519(32) || mlkem768_ek(1184)`.
-#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct HawkEncPublic {
     pub x25519: X25519Public,
     pub mlkem: Vec<u8>,
+    cache: std::sync::OnceLock<Box<CachedHawkEk>>,
+}
+
+impl Clone for HawkEncPublic {
+    fn clone(&self) -> Self {
+        let cache = std::sync::OnceLock::new();
+        if let Some(c) = self.cache.get() {
+            let _ = cache.set(c.clone());
+        }
+        Self {
+            x25519: self.x25519,
+            mlkem: self.mlkem.clone(),
+            cache,
+        }
+    }
+}
+
+impl PartialEq for HawkEncPublic {
+    fn eq(&self, other: &Self) -> bool {
+        self.x25519 == other.x25519 && self.mlkem == other.mlkem
+    }
+}
+
+impl Eq for HawkEncPublic {}
+
+impl core::fmt::Debug for HawkEncPublic {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HawkEncPublic")
+            .field("x25519", &self.x25519)
+            .field("mlkem", &self.mlkem)
+            .finish()
+    }
 }
 
 /// Hawk encryption private key: the X25519 private key plus the 64-byte
 /// ML-KEM-768 seed `d || z` (FIPS 203 `KeyGen_internal` inputs).
-#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct HawkEncSecret {
     pub(crate) x25519: X25519Secret,
     pub(crate) mlkem_seed: [u8; 64],
+    cached_dk: std::sync::OnceLock<Box<DecapsulationKey>>,
 }
+
+impl Clone for HawkEncSecret {
+    fn clone(&self) -> Self {
+        let cached_dk = std::sync::OnceLock::new();
+        if let Some(dk) = self.cached_dk.get() {
+            let _ = cached_dk.set(dk.clone());
+        }
+        Self {
+            x25519: self.x25519.clone(),
+            mlkem_seed: self.mlkem_seed,
+            cached_dk,
+        }
+    }
+}
+
+impl Zeroize for HawkEncSecret {
+    fn zeroize(&mut self) {
+        self.x25519.zeroize();
+        self.mlkem_seed.zeroize();
+        if let Some(dk) = self.cached_dk.take() {
+            drop(dk);
+        }
+    }
+}
+
+impl Drop for HawkEncSecret {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for HawkEncSecret {}
 
 impl HawkEncPublic {
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -86,23 +156,58 @@ impl HawkEncPublic {
         }
         let mut x = [0u8; 32];
         x.copy_from_slice(&b[..32]);
-        let pk = Self {
+        let mlkem = b[32..].to_vec();
+        let arr = Array::try_from(mlkem.as_slice()).map_err(|_| Error::BadPublicKey)?;
+        let ek = EncapsulationKey::new(&arr).map_err(|_| Error::BadPublicKey)?;
+        let mlkem_sha256 = prims::sha256(&mlkem);
+        let cache = std::sync::OnceLock::new();
+        let _ = cache.set(Box::new(CachedHawkEk {
+            raw: mlkem.clone(),
+            ek,
+            mlkem_sha256,
+        }));
+        Ok(Self {
             x25519: X25519Public(x),
-            mlkem: b[32..].to_vec(),
-        };
-        pk.mlkem_ek()?;
-        Ok(pk)
+            mlkem,
+            cache,
+        })
     }
 
     /// Re-validates the in-memory ML-KEM-768 encapsulation key against FIPS 203.
     pub fn validate(&self) -> crate::Result<()> {
-        let _ = self.mlkem_ek()?;
+        if let Some(c) = self.cache.get()
+            && c.raw == self.mlkem
+        {
+            return Ok(());
+        }
+        let _ = self.parse_and_cache()?;
         Ok(())
     }
 
-    fn mlkem_ek(&self) -> crate::Result<EncapsulationKey> {
+    fn parse_and_cache(&self) -> crate::Result<(EncapsulationKey, [u8; 32])> {
+        if let Some(c) = self.cache.get()
+            && c.raw == self.mlkem
+        {
+            return Ok((c.ek.clone(), c.mlkem_sha256));
+        }
         let arr = Array::try_from(self.mlkem.as_slice()).map_err(|_| Error::BadPublicKey)?;
-        EncapsulationKey::new(&arr).map_err(|_| Error::BadPublicKey)
+        let ek = EncapsulationKey::new(&arr).map_err(|_| Error::BadPublicKey)?;
+        let hash = prims::sha256(&self.mlkem);
+        let _ = self.cache.set(Box::new(CachedHawkEk {
+            raw: self.mlkem.clone(),
+            ek: ek.clone(),
+            mlkem_sha256: hash,
+        }));
+        Ok((ek, hash))
+    }
+
+    fn mlkem_sha256(&self) -> [u8; 32] {
+        if let Some(c) = self.cache.get()
+            && c.raw == self.mlkem
+        {
+            return c.mlkem_sha256;
+        }
+        prims::sha256(&self.mlkem)
     }
 }
 
@@ -125,6 +230,7 @@ impl HawkEncSecret {
         let s = Self {
             x25519: X25519Secret(x),
             mlkem_seed,
+            cached_dk: std::sync::OnceLock::new(),
         };
         x.zeroize();
         mlkem_seed.zeroize();
@@ -140,14 +246,25 @@ impl HawkEncSecret {
     }
 
     pub fn public(&self) -> HawkEncPublic {
+        let ek = self.mlkem_dk().encapsulation_key().clone();
+        let mlkem = ek.to_bytes().to_vec();
+        let mlkem_sha256 = prims::sha256(&mlkem);
+        let cache = std::sync::OnceLock::new();
+        let _ = cache.set(Box::new(CachedHawkEk {
+            raw: mlkem.clone(),
+            ek,
+            mlkem_sha256,
+        }));
         HawkEncPublic {
             x25519: self.x25519.public(),
-            mlkem: self.mlkem_dk().encapsulation_key().to_bytes().to_vec(),
+            mlkem,
+            cache,
         }
     }
 
-    fn mlkem_dk(&self) -> DecapsulationKey {
-        DecapsulationKey::from_seed(Seed::from(self.mlkem_seed))
+    fn mlkem_dk(&self) -> &DecapsulationKey {
+        self.cached_dk
+            .get_or_init(|| Box::new(DecapsulationKey::from_seed(Seed::from(self.mlkem_seed))))
     }
 }
 
@@ -161,7 +278,11 @@ pub fn hawk_enc_keygen() -> crate::Result<(HawkEncSecret, HawkEncPublic)> {
     let x25519 = X25519Secret::generate()?;
     let mut mlkem_seed = [0u8; 64];
     prims::random(&mut mlkem_seed)?;
-    let s = HawkEncSecret { x25519, mlkem_seed };
+    let s = HawkEncSecret {
+        x25519,
+        mlkem_seed,
+        cached_dk: std::sync::OnceLock::new(),
+    };
     mlkem_seed.zeroize();
     let p = s.public();
     Ok((s, p))
@@ -185,7 +306,11 @@ pub fn hawk_derive_enc(seed: &[u8; 32]) -> (HawkEncSecret, HawkEncPublic) {
     let x25519 = X25519Secret(prims::kdf32(seed, Some(&salt), INFO_ENC_X25519));
     let mut mlkem_seed = [0u8; 64];
     prims::kdf(seed, Some(&salt), INFO_ENC_MLKEM, &mut mlkem_seed);
-    let s = HawkEncSecret { x25519, mlkem_seed };
+    let s = HawkEncSecret {
+        x25519,
+        mlkem_seed,
+        cached_dk: std::sync::OnceLock::new(),
+    };
     mlkem_seed.zeroize();
     let p = s.public();
     (s, p)
@@ -223,7 +348,49 @@ pub(crate) fn hawk_encrypt_deterministic(
     eph: &X25519Secret,
     m: &[u8; 32],
 ) -> crate::Result<Vec<u8>> {
-    let ek = recipient.mlkem_ek()?;
+    let (ek, mlkem_hash) = if let Some(c) = recipient.cache.get()
+        && c.raw == recipient.mlkem
+    {
+        (&c.ek, c.mlkem_sha256)
+    } else {
+        let (ek, hash) = recipient.parse_and_cache()?;
+        return hawk_encrypt_with_ek(
+            &ek,
+            &hash,
+            recipient,
+            sender_auth_priv,
+            sender_auth_pub,
+            aad,
+            pt,
+            eph,
+            m,
+        );
+    };
+    hawk_encrypt_with_ek(
+        ek,
+        &mlkem_hash,
+        recipient,
+        sender_auth_priv,
+        sender_auth_pub,
+        aad,
+        pt,
+        eph,
+        m,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hawk_encrypt_with_ek(
+    ek: &EncapsulationKey,
+    mlkem_hash: &[u8; 32],
+    recipient: &HawkEncPublic,
+    sender_auth_priv: &HawkAuthSecret,
+    sender_auth_pub: &HawkAuthPublic,
+    aad: &[u8],
+    pt: &[u8],
+    eph: &X25519Secret,
+    m: &[u8; 32],
+) -> crate::Result<Vec<u8>> {
     let eph_pub = eph.public();
     let ss1 = sender_auth_priv.dh(&recipient.x25519)?;
     let ss2 = eph.dh(&recipient.x25519)?;
@@ -234,7 +401,8 @@ pub(crate) fn hawk_encrypt_deterministic(
         &ss2,
         &ss3,
         sender_auth_pub,
-        recipient,
+        &recipient.x25519,
+        mlkem_hash,
         &eph_pub,
         kem_ct.as_slice(),
     );
@@ -271,12 +439,14 @@ pub fn hawk_decrypt(
     let ss3 = Zeroizing::new(<[u8; 32]>::from(
         recipient_priv.mlkem_dk().decapsulate(&kem_ct),
     ));
+    let mlkem_hash = recipient_pub.mlkem_sha256();
     let key = derive_key(
         &ss1,
         &ss2,
         &ss3,
         sender_auth_pub,
-        recipient_pub,
+        &recipient_pub.x25519,
+        &mlkem_hash,
         &eph_pub,
         kem_ct_bytes,
     );
@@ -322,7 +492,7 @@ pub(crate) fn hawk_encrypt_with_psk_deterministic(
     if psk.len() > MAX_PSK_LEN {
         return Err(Error::Malformed("psk longer than 32 bytes"));
     }
-    let ek = recipient.mlkem_ek()?;
+    let (ek, mlkem_hash) = recipient.parse_and_cache()?;
     let eph_pub = eph.public();
     let ss1 = sender_auth_priv.dh(&recipient.x25519)?;
     let ss2 = eph.dh(&recipient.x25519)?;
@@ -334,7 +504,8 @@ pub(crate) fn hawk_encrypt_with_psk_deterministic(
         &ss3,
         psk,
         sender_auth_pub,
-        recipient,
+        &recipient.x25519,
+        &mlkem_hash,
         &eph_pub,
         kem_ct.as_slice(),
         aad,
@@ -377,13 +548,15 @@ pub fn hawk_decrypt_with_psk(
     let ss3 = Zeroizing::new(<[u8; 32]>::from(
         recipient_priv.mlkem_dk().decapsulate(&kem_ct),
     ));
+    let mlkem_hash = recipient_pub.mlkem_sha256();
     let key = derive_key_with_psk(
         &ss1,
         &ss2,
         &ss3,
         psk,
         sender_auth_pub,
-        recipient_pub,
+        &recipient_pub.x25519,
+        &mlkem_hash,
         &eph_pub,
         kem_ct_bytes,
         aad,
@@ -391,12 +564,14 @@ pub fn hawk_decrypt_with_psk(
     prims::aes256gcm_zero_nonce_open(&key, aad, &ct[HEADER_LEN..])
 }
 
+#[allow(clippy::too_many_arguments)]
 fn derive_key(
     ss1: &[u8; 32],
     ss2: &[u8; 32],
     ss3: &[u8; 32],
     sender_auth_pub: &X25519Public,
-    recipient: &HawkEncPublic,
+    recipient_x25519: &X25519Public,
+    recipient_mlkem_sha256: &[u8; 32],
     eph_pub: &X25519Public,
     kem_ct: &[u8],
 ) -> Zeroizing<[u8; 32]> {
@@ -404,11 +579,28 @@ fn derive_key(
     ikm[..32].copy_from_slice(ss1);
     ikm[32..64].copy_from_slice(ss2);
     ikm[64..].copy_from_slice(ss3);
+    const FIXED_LEN: usize = INFO_PREFIX.len() + 32 * 4 + MLKEM768_CT_LEN;
+    if kem_ct.len() == MLKEM768_CT_LEN {
+        let mut info = [0u8; FIXED_LEN];
+        let mut off = 0;
+        info[off..off + INFO_PREFIX.len()].copy_from_slice(INFO_PREFIX);
+        off += INFO_PREFIX.len();
+        info[off..off + 32].copy_from_slice(&sender_auth_pub.0);
+        off += 32;
+        info[off..off + 32].copy_from_slice(&recipient_x25519.0);
+        off += 32;
+        info[off..off + 32].copy_from_slice(recipient_mlkem_sha256);
+        off += 32;
+        info[off..off + 32].copy_from_slice(&eph_pub.0);
+        off += 32;
+        info[off..].copy_from_slice(kem_ct);
+        return Zeroizing::new(prims::kdf32(&*ikm, Some(&prims::minos_salt()), &info));
+    }
     let mut info = Vec::with_capacity(INFO_PREFIX.len() + 32 * 4 + kem_ct.len());
     info.extend_from_slice(INFO_PREFIX);
     info.extend_from_slice(&sender_auth_pub.0);
-    info.extend_from_slice(&recipient.x25519.0);
-    info.extend_from_slice(&prims::sha256(&recipient.mlkem));
+    info.extend_from_slice(&recipient_x25519.0);
+    info.extend_from_slice(recipient_mlkem_sha256);
     info.extend_from_slice(&eph_pub.0);
     info.extend_from_slice(kem_ct);
     Zeroizing::new(prims::kdf32(&*ikm, Some(&prims::minos_salt()), &info))
@@ -421,7 +613,8 @@ fn derive_key_with_psk(
     ss3: &[u8; 32],
     psk: &[u8],
     sender_auth_pub: &X25519Public,
-    recipient: &HawkEncPublic,
+    recipient_x25519: &X25519Public,
+    recipient_mlkem_sha256: &[u8; 32],
     eph_pub: &X25519Public,
     kem_ct: &[u8],
     aad: &[u8],
@@ -433,8 +626,8 @@ fn derive_key_with_psk(
     let mut info = Vec::with_capacity(INFO_PSK_PREFIX.len() + 32 * 4 + kem_ct.len() + aad.len());
     info.extend_from_slice(INFO_PSK_PREFIX);
     info.extend_from_slice(&sender_auth_pub.0);
-    info.extend_from_slice(&recipient.x25519.0);
-    info.extend_from_slice(&prims::sha256(&recipient.mlkem));
+    info.extend_from_slice(&recipient_x25519.0);
+    info.extend_from_slice(recipient_mlkem_sha256);
     info.extend_from_slice(&eph_pub.0);
     info.extend_from_slice(kem_ct);
     info.extend_from_slice(aad);

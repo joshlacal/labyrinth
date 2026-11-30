@@ -306,3 +306,61 @@ fn epoch_public_chain_verifies_members_hash_links_and_floor_seq() {
     m1_flipped[0].is_virtual = false;
     assert_ne!(compute_members_hash(&m1_flipped).unwrap(), mh1);
 }
+
+#[test]
+fn es256_comb_verifier_matches_reference_and_survives_cache_eviction() {
+    use labyrinth_protocol::receipt::verify_sequencer_receipt_sec1;
+    use p256::ecdsa::signature::Verifier as _;
+
+    // Exercise >8 distinct P-256 keys to cover P256TableCache ring-buffer eviction,
+    // both compressed (33B) and uncompressed (65B) SEC1 encodings, and adversarial mutations.
+    for k in 1..=12u8 {
+        let sk = SigningKey::from_slice(&[k; 32]).expect("valid P-256 scalar");
+        let vk = sk.verifying_key();
+        let sec1_comp = vk.to_encoded_point(true);
+        let sec1_uncomp = vk.to_encoded_point(false);
+
+        let payload = SequencerReceiptPayload {
+            sequencer_did: "did:web:mls.catbird.blue".to_string(),
+            conversation_id: "11111111-2222-4333-8444-555555555555".to_string(),
+            group_id: vec![k; 32],
+            epoch: u64::from(k),
+            sender_device_did_url:
+                "did:plc:ewvi7nxzyoun6zhxrhs64oiz#22222222-2222-4222-8222-222222222222".to_string(),
+            entry_id: format!("00000000-0000-4000-8000-{k:012x}"),
+            archive_commitment: [k.wrapping_mul(7); 32],
+            seq: u64::from(k),
+            issued_at_ms: 1_793_462_400_000 + i64::from(k),
+        };
+        let kid = format!("did:web:mls.catbird.blue#mls-receipt-{k}");
+        let signed = sign_sequencer_receipt(&sk, &kid, &payload).expect("sign");
+
+        // Reference p256::ecdsa::VerifyingKey::verify must agree with both entrypoints.
+        let ref_sig = p256::ecdsa::Signature::from_slice(&signed.signature).unwrap();
+        vk.verify(&payload.canonical_signing_bytes(&kid), &ref_sig)
+            .expect("reference verifies");
+        verify_sequencer_receipt(vk, "did:web:mls.catbird.blue", &signed)
+            .expect("comb verify_sequencer_receipt");
+        verify_sequencer_receipt_sec1(sec1_comp.as_bytes(), "did:web:mls.catbird.blue", &signed)
+            .expect("comb compressed sec1");
+        verify_sequencer_receipt_sec1(sec1_uncomp.as_bytes(), "did:web:mls.catbird.blue", &signed)
+            .expect("comb uncompressed sec1");
+
+        // Bit flips across r and s must fail identically.
+        for pos in [0usize, 15, 31, 32, 47, 63] {
+            let mut tampered = signed.clone();
+            tampered.signature[pos] ^= 0x01;
+            assert_eq!(
+                verify_sequencer_receipt(vk, "did:web:mls.catbird.blue", &tampered),
+                Err(ProtocolError::BadReceiptSignature),
+                "key {k} byte {pos}"
+            );
+        }
+        let mut zero_sig = signed.clone();
+        zero_sig.signature = [0u8; 64];
+        assert_eq!(
+            verify_sequencer_receipt(vk, "did:web:mls.catbird.blue", &zero_sig),
+            Err(ProtocolError::BadReceiptSignature)
+        );
+    }
+}

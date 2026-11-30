@@ -1,6 +1,8 @@
 //! Zero-secrets `EpochPublic` header, `membersHash` (`Gate 2` / `Gate 3`), XEdDSA link,
 //! and `L-F01` rollback-floor chain verification (`Gate 6`).
 
+use std::cell::RefCell;
+
 use curve25519_dalek::{edwards::EdwardsPoint, montgomery::MontgomeryPoint, scalar::Scalar};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256, Sha512};
@@ -35,6 +37,74 @@ fn is_reduced_field(x: &[u8; 32]) -> bool {
     false
 }
 
+const PK_CACHE_LEN: usize = 16;
+
+type XeddsaCacheEntry = ([u8; 32], EdwardsPoint, [u8; 32]);
+
+struct XeddsaPubCache {
+    entries: [Option<XeddsaCacheEntry>; PK_CACHE_LEN],
+    next: usize,
+}
+
+impl XeddsaPubCache {
+    const fn new() -> Self {
+        Self {
+            entries: [None; PK_CACHE_LEN],
+            next: 0,
+        }
+    }
+}
+
+struct Ed25519PubCache {
+    entries: [Option<([u8; 32], ed25519_dalek::VerifyingKey)>; PK_CACHE_LEN],
+    next: usize,
+}
+
+impl Ed25519PubCache {
+    const fn new() -> Self {
+        Self {
+            entries: [None; PK_CACHE_LEN],
+            next: 0,
+        }
+    }
+}
+
+std::thread_local! {
+    static XEDDSA_PUB_CACHE: RefCell<XeddsaPubCache> = const { RefCell::new(XeddsaPubCache::new()) };
+    static ED25519_PUB_CACHE: RefCell<Ed25519PubCache> = const { RefCell::new(Ed25519PubCache::new()) };
+}
+
+fn decode_xeddsa_pub(u: &[u8; XEDDSA_PUBKEY_LEN]) -> Result<(EdwardsPoint, [u8; 32])> {
+    if !is_reduced_field(u) {
+        return Err(ProtocolError::BadPublicKey("XEdDSA u >= p"));
+    }
+    if let Some(hit) = XEDDSA_PUB_CACHE.with(|c| {
+        let cache = c.borrow();
+        cache
+            .entries
+            .iter()
+            .flatten()
+            .find(|(k, _, _)| k == u)
+            .map(|(_, pt, bytes)| (*pt, *bytes))
+    }) {
+        return Ok(hit);
+    }
+    let a_point = MontgomeryPoint(*u)
+        .to_edwards(0)
+        .ok_or(ProtocolError::BadPublicKey("XEdDSA point not on curve"))?;
+    if a_point.is_small_order() {
+        return Err(ProtocolError::BadPublicKey("XEdDSA small-order key"));
+    }
+    let a_bytes = a_point.compress().to_bytes();
+    XEDDSA_PUB_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        let idx = cache.next;
+        cache.entries[idx] = Some((*u, a_point, a_bytes));
+        cache.next = (idx + 1) % PK_CACHE_LEN;
+    });
+    Ok((a_point, a_bytes))
+}
+
 /// Verify an XEdDSA signature under a 32-byte X25519 Montgomery public key `u`.
 ///
 /// Enforces canonical field element `u < p`, non-small-order Edwards point, and
@@ -55,13 +125,7 @@ pub fn xeddsa_verify(
     }
     let s = Option::<Scalar>::from(Scalar::from_canonical_bytes(s_bytes))
         .ok_or(ProtocolError::BadEpochSignature("XEdDSA non-canonical s"))?;
-    let a_point = MontgomeryPoint(*u)
-        .to_edwards(0)
-        .ok_or(ProtocolError::BadPublicKey("XEdDSA point not on curve"))?;
-    if a_point.is_small_order() {
-        return Err(ProtocolError::BadPublicKey("XEdDSA small-order key"));
-    }
-    let a_bytes = a_point.compress().to_bytes();
+    let (a_point, a_bytes) = decode_xeddsa_pub(u)?;
 
     let mut h_hasher = Sha512::new();
     h_hasher.update(r_bytes);
@@ -86,8 +150,26 @@ pub fn ed25519_verify_strict(
     msg: &[u8],
     sig: &[u8; ED25519_SIG_LEN],
 ) -> Result<()> {
-    let vk = ed25519_dalek::VerifyingKey::from_bytes(public)
-        .map_err(|_| ProtocolError::BadPublicKey("invalid Ed25519 public key"))?;
+    let vk = if let Some(cached) = ED25519_PUB_CACHE.with(|c| {
+        c.borrow()
+            .entries
+            .iter()
+            .flatten()
+            .find(|(k, _)| k == public)
+            .map(|(_, vk)| *vk)
+    }) {
+        cached
+    } else {
+        let parsed = ed25519_dalek::VerifyingKey::from_bytes(public)
+            .map_err(|_| ProtocolError::BadPublicKey("invalid Ed25519 public key"))?;
+        ED25519_PUB_CACHE.with(|c| {
+            let mut cache = c.borrow_mut();
+            let idx = cache.next;
+            cache.entries[idx] = Some((*public, parsed));
+            cache.next = (idx + 1) % PK_CACHE_LEN;
+        });
+        parsed
+    };
     let sig = ed25519_dalek::Signature::from_bytes(sig);
     vk.verify_strict(msg, &sig)
         .map_err(|_| ProtocolError::BadEpochSignature("Ed25519 attestation failed"))
@@ -140,6 +222,34 @@ pub fn compute_members_hash(members: &[MemberBinding]) -> Result<[u8; MEMBERS_HA
     Ok(hasher.finalize().into())
 }
 
+#[inline]
+fn hash_hex(h: &mut Sha256, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 256];
+    for chunk in bytes.chunks(128) {
+        for (i, &b) in chunk.iter().enumerate() {
+            buf[2 * i] = HEX[(b >> 4) as usize];
+            buf[2 * i + 1] = HEX[(b & 0x0f) as usize];
+        }
+        h.update(&buf[..chunk.len() * 2]);
+    }
+}
+
+#[inline]
+fn fmt_u64_stack(mut n: u64, buf: &mut [u8; 20]) -> &[u8] {
+    if n == 0 {
+        buf[19] = b'0';
+        return &buf[19..];
+    }
+    let mut pos = 20;
+    while n > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    &buf[pos..]
+}
+
 /// Compute `epochHead` (`SPEC §5.3` + `Gate 2`/`Gate 3` `membersHash` binding).
 pub fn compute_epoch_head(
     seq: u64,
@@ -150,27 +260,40 @@ pub fn compute_epoch_head(
     prev_head: Option<&[u8; EPOCH_HEAD_LEN]>,
     did: &str,
 ) -> [u8; EPOCH_HEAD_LEN] {
-    let prev = prev_head.map_or_else(|| "null".to_owned(), hex::encode);
-    let epoch_hash: [u8; 32] = Sha256::digest(
-        format!(
-            "epoch_public_data:auth_pubkey={};encryption_pubkey={};epoch_number={seq};\
-             members_hash={};previous_epoch_head={prev};signing_pubkey={};user_did={did}",
-            hex::encode(auth_pubkey),
-            hex::encode(encryption_pubkey),
-            hex::encode(members_hash),
-            hex::encode(signing_pubkey),
-        )
-        .as_bytes(),
-    )
-    .into();
-    Sha256::digest(
-        format!(
-            "epoch_head:epoch_hash={};epoch_number={seq};previous_epoch_head={prev}",
-            hex::encode(epoch_hash)
-        )
-        .as_bytes(),
-    )
-    .into()
+    let mut seq_buf = [0u8; 20];
+    let seq_bytes = fmt_u64_stack(seq, &mut seq_buf);
+
+    let mut h1 = Sha256::new();
+    h1.update(b"epoch_public_data:auth_pubkey=");
+    hash_hex(&mut h1, auth_pubkey);
+    h1.update(b";encryption_pubkey=");
+    hash_hex(&mut h1, encryption_pubkey);
+    h1.update(b";epoch_number=");
+    h1.update(seq_bytes);
+    h1.update(b";members_hash=");
+    hash_hex(&mut h1, members_hash);
+    h1.update(b";previous_epoch_head=");
+    match prev_head {
+        Some(ph) => hash_hex(&mut h1, ph),
+        None => h1.update(b"null"),
+    }
+    h1.update(b";signing_pubkey=");
+    hash_hex(&mut h1, signing_pubkey);
+    h1.update(b";user_did=");
+    h1.update(did.as_bytes());
+    let epoch_hash: [u8; 32] = h1.finalize().into();
+
+    let mut h2 = Sha256::new();
+    h2.update(b"epoch_head:epoch_hash=");
+    hash_hex(&mut h2, &epoch_hash);
+    h2.update(b";epoch_number=");
+    h2.update(seq_bytes);
+    h2.update(b";previous_epoch_head=");
+    match prev_head {
+        Some(ph) => hash_hex(&mut h2, ph),
+        None => h2.update(b"null"),
+    }
+    h2.finalize().into()
 }
 
 /// Public epoch header verified by `labyrinth`, `catbird-mls`, and `mls-ds` (`Gate 6`).
@@ -278,15 +401,32 @@ impl EpochPublicHeader {
             return Err(ProtocolError::MalformedEpochChain("epoch head mismatch"));
         }
 
-        let self_msg = [EPOCH_SELF_SIG_PREFIX, self.head.as_slice()].concat();
+        let mut self_msg = [0u8; EPOCH_SELF_SIG_PREFIX.len() + EPOCH_HEAD_LEN];
+        self_msg[..EPOCH_SELF_SIG_PREFIX.len()].copy_from_slice(EPOCH_SELF_SIG_PREFIX);
+        self_msg[EPOCH_SELF_SIG_PREFIX.len()..].copy_from_slice(&self.head);
         xeddsa_verify(&self.signing_pubkey, &self_msg, &self.self_sig)?;
 
-        let attest_msg = [
-            format!("{EPOCH_ATTEST_PREFIX}{did}:").as_bytes(),
-            self.head.as_slice(),
-        ]
-        .concat();
-        ed25519_verify_strict(&self.attestation_pubkey, &attest_msg, &self.attestation_sig)?;
+        let attest_len = EPOCH_ATTEST_PREFIX.len() + did.len() + 1 + EPOCH_HEAD_LEN;
+        if attest_len <= 512 {
+            let mut buf = [0u8; 512];
+            let p_len = EPOCH_ATTEST_PREFIX.len();
+            buf[..p_len].copy_from_slice(EPOCH_ATTEST_PREFIX.as_bytes());
+            buf[p_len..p_len + did.len()].copy_from_slice(did.as_bytes());
+            buf[p_len + did.len()] = b':';
+            buf[p_len + did.len() + 1..attest_len].copy_from_slice(&self.head);
+            ed25519_verify_strict(
+                &self.attestation_pubkey,
+                &buf[..attest_len],
+                &self.attestation_sig,
+            )?;
+        } else {
+            let attest_msg = [
+                format!("{EPOCH_ATTEST_PREFIX}{did}:").as_bytes(),
+                self.head.as_slice(),
+            ]
+            .concat();
+            ed25519_verify_strict(&self.attestation_pubkey, &attest_msg, &self.attestation_sig)?;
+        }
 
         if self.seq == 0 {
             if self.prev_head.is_some() || self.prev_sig.is_some() {
@@ -317,7 +457,9 @@ impl EpochPublicHeader {
                     "epoch chain sequence or prev_head link broken",
                 ));
             }
-            let prev_msg = [EPOCH_PREV_SIG_PREFIX, self.head.as_slice()].concat();
+            let mut prev_msg = [0u8; EPOCH_PREV_SIG_PREFIX.len() + EPOCH_HEAD_LEN];
+            prev_msg[..EPOCH_PREV_SIG_PREFIX.len()].copy_from_slice(EPOCH_PREV_SIG_PREFIX);
+            prev_msg[EPOCH_PREV_SIG_PREFIX.len()..].copy_from_slice(&self.head);
             xeddsa_verify(&prev.signing_pubkey, &prev_msg, &prev_sig)?;
         }
         Ok(())

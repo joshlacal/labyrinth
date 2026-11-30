@@ -20,9 +20,10 @@
 //! then `(C, T) = AES-256-GCM(DerivedKey, GCM_IV, A, P)`.
 
 use aes::Aes256;
-use aes::cipher::{BlockCipherEncrypt, KeyInit};
+use aes::cipher::inout::InOutBuf;
+use aes::cipher::{Block, BlockCipherEncrypt, KeyInit};
 use aes_gcm::Aes256Gcm;
-use aes_gcm::aead::{Aead, Payload};
+use aes_gcm::aead::AeadInOut;
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -71,22 +72,24 @@ pub fn derive(kc_choice: bool, key: &[u8; 32], nonce: &[u8]) -> Result<Derived> 
     let n_blocks = if kc_choice { 5 } else { 3 };
 
     let cipher = Aes256::new(key.into());
-    let mut x = [[0u8; 16]; 5];
-    for (i, xi) in x.iter_mut().enumerate().take(n_blocks) {
-        xi[..15].copy_from_slice(&padded[..15]);
-        xi[15] = config + i as u8;
-        cipher.encrypt_block(xi.into());
+    let mut blocks = [Block::<Aes256>::default(); 5];
+    for (i, blk) in blocks.iter_mut().enumerate().take(n_blocks) {
+        blk[..15].copy_from_slice(&padded[..15]);
+        blk[15] = config + i as u8;
     }
+    cipher.encrypt_blocks(&mut blocks[..n_blocks]);
 
     let mut derived_key = [0u8; 32];
     let mut key_commit = [0u8; 32];
     for j in 0..16 {
-        derived_key[j] = x[1][j] ^ x[0][j];
-        derived_key[16 + j] = x[2][j] ^ x[0][j];
-        key_commit[j] = x[3][j] ^ x[0][j];
-        key_commit[16 + j] = x[4][j] ^ x[0][j];
+        derived_key[j] = blocks[1][j] ^ blocks[0][j];
+        derived_key[16 + j] = blocks[2][j] ^ blocks[0][j];
+        key_commit[j] = blocks[3][j] ^ blocks[0][j];
+        key_commit[16 + j] = blocks[4][j] ^ blocks[0][j];
     }
-    x.zeroize();
+    for blk in &mut blocks {
+        blk.as_mut_slice().zeroize();
+    }
     padded.zeroize();
     let out = Derived {
         gcm_iv,
@@ -110,15 +113,54 @@ pub fn encrypt_with_params(
     if pt.len() as u64 > P_MAX {
         return Err(Error::Malformed("DNDK-GCM plaintext too long"));
     }
+    let kc_len = if kc_choice { KC_LEN } else { 0 };
+    let mut out = Vec::with_capacity(pt.len() + TAG_LEN + kc_len);
+    encrypt_with_params_into(&mut out, kc_choice, key, nonce, aad, pt)?;
+    Ok(out)
+}
+
+fn encrypt_with_params_into(
+    out: &mut Vec<u8>,
+    kc_choice: bool,
+    key: &[u8; 32],
+    nonce: &[u8],
+    aad: &[u8],
+    pt: &[u8],
+) -> Result<()> {
+    if pt.len() as u64 > P_MAX {
+        return Err(Error::Malformed("DNDK-GCM plaintext too long"));
+    }
+    let kc_len = if kc_choice { KC_LEN } else { 0 };
     let d = derive(kc_choice, key, nonce)?;
     let gcm = Aes256Gcm::new((&d.derived_key).into());
-    let mut out = gcm
-        .encrypt((&d.gcm_iv).into(), Payload { msg: pt, aad })
-        .map_err(|_| Error::Malformed("AES-GCM input out of range"))?;
+    out.reserve(pt.len() + TAG_LEN + kc_len);
+    let start = out.len();
+    out.resize(start + pt.len(), 0);
+    let inout = InOutBuf::new(pt, &mut out[start..start + pt.len()])
+        .map_err(|_| Error::Malformed("AES-GCM buffer mismatch"))?;
+    let tag = gcm
+        .encrypt_inout_detached((&d.gcm_iv).into(), aad, inout)
+        .map_err(|_| {
+            out[start..].zeroize();
+            out.truncate(start);
+            Error::Malformed("AES-GCM input out of range")
+        })?;
+    out.extend_from_slice(tag.as_slice());
     if let Some(kc) = &d.key_commit {
         out.extend_from_slice(kc);
     }
-    Ok(out)
+    Ok(())
+}
+
+/// Append raw DNDK-GCM ciphertext (`C || T(16) || KC(32)`) directly into `out`.
+pub(crate) fn encrypt_into(
+    out: &mut Vec<u8>,
+    key: &[u8; 32],
+    nonce: &[u8; NONCE_LEN],
+    aad: &[u8],
+    pt: &[u8],
+) -> crate::Result<()> {
+    encrypt_with_params_into(out, true, key, nonce, aad, pt)
 }
 
 /// `DNDK-GCM.Dec` (Algorithm 3, early-exit variant) for any `KC_Choice` / `LN`.
@@ -135,7 +177,8 @@ pub fn decrypt_with_params(
         return Err(Error::Decrypt);
     }
     let (ct_tag, kc) = blob.split_at(blob.len() - kc_len);
-    if (ct_tag.len() - TAG_LEN) as u64 > P_MAX {
+    let (ct, tag) = ct_tag.split_last_chunk::<TAG_LEN>().ok_or(Error::Decrypt)?;
+    if ct.len() as u64 > P_MAX {
         return Err(Error::Decrypt);
     }
     let d = derive(kc_choice, key, nonce)?;
@@ -145,8 +188,16 @@ pub fn decrypt_with_params(
         return Err(Error::Decrypt);
     }
     let gcm = Aes256Gcm::new((&d.derived_key).into());
-    gcm.decrypt((&d.gcm_iv).into(), Payload { msg: ct_tag, aad })
-        .map_err(|_| Error::Decrypt)
+    let mut out = vec![0u8; ct.len()];
+    let inout = InOutBuf::new(ct, &mut out).map_err(|_| Error::Decrypt)?;
+    if gcm
+        .decrypt_inout_detached((&d.gcm_iv).into(), aad, inout, tag.into())
+        .is_err()
+    {
+        out.zeroize();
+        return Err(Error::Decrypt);
+    }
+    Ok(out)
 }
 
 /// Raw DNDK-GCM encryption with an explicit nonce. Returns the draft's
