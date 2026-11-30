@@ -6,6 +6,8 @@
 //! `mask = 2^lastBits − 1`, `padded = (L + mask) & !mask`.
 //! Labyrinth pads anything shorter than 10 bytes to 10 (paper p.15).
 
+use zeroize::Zeroize;
+
 use crate::{Error, Result};
 
 /// Minimum padded data length (paper p.15).
@@ -69,10 +71,10 @@ pub fn unpad(padded: &[u8]) -> Result<Vec<u8>> {
 
 /// In-place [`unpad`] over an owned buffer, avoiding a second allocation.
 pub(crate) fn unpad_vec(mut padded: Vec<u8>) -> Result<Vec<u8>> {
-    let len = validate_padded_len(&padded)?;
+    let len = validate_padded_len(&padded).inspect_err(|_| padded.zeroize())?;
     padded.copy_within(PREFIX..PREFIX + len, 0);
     // Zeroize trailing bytes before truncating so plaintext remnants never linger in capacity.
-    padded[len..].fill(0);
+    padded[len..].zeroize();
     padded.truncate(len);
     Ok(padded)
 }
@@ -161,6 +163,10 @@ mod tests {
             assert_eq!(&padded[4..4 + len], &data[..]);
             assert!(padded[4 + len..].iter().all(|&b| b == 0));
             assert_eq!(unpad(&padded).unwrap(), data, "len {len}");
+            let allocation = padded.as_ptr();
+            let unpadded = unpad_vec(padded).unwrap();
+            assert_eq!(unpadded, data, "len {len}");
+            assert_eq!(unpadded.as_ptr(), allocation);
         }
     }
 
@@ -191,6 +197,7 @@ mod tests {
         let mut nz = good.clone();
         *nz.last_mut().unwrap() = 1;
         assert!(unpad(&nz).is_err());
+        assert!(unpad_vec(nz).is_err());
         // Truncated or extended buffer (not the PADMÉ length).
         assert!(unpad(&good[..good.len() - 1]).is_err());
         let mut ext = good.clone();
