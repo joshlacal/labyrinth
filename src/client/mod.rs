@@ -139,8 +139,8 @@ pub struct Labyrinth {
     pending_directory_publication: Option<u64>,
     /// Epoch secrets this device holds, by sequence number.
     epochs: BTreeMap<u64, EpochSecret>,
-    /// Cached derived mailbox keypairs per `(epoch_seq, root)` so repeated MEK
-    /// mint/open operations reuse pre-expanded ML-KEM-768 and X25519 keys.
+    /// Derived mailbox keypairs by sequence. A root digest detects a replaced
+    /// epoch without retaining another copy of the secret root in the table.
     mailbox_keys_cache: HashMap<u64, ([u8; 32], MailboxKeys)>,
     /// Newest epoch this device has reached.
     latest: u64,
@@ -819,14 +819,15 @@ impl Labyrinth {
     /// My epoch `seq` (backward-chained if needed) and its mailbox keys.
     async fn my_keys(&mut self, seq: u64) -> Result<(EpochSecret, crate::mailbox::MailboxKeys)> {
         let e = self.epoch_secret(seq).await?;
-        if let Some((cached_root, cached_keys)) = self.mailbox_keys_cache.get(&seq)
-            && cached_root == e.root()
+        let root_digest = crate::encoding::sha256(e.root());
+        if let Some((cached_digest, cached_keys)) = self.mailbox_keys_cache.get(&seq)
+            && *cached_digest == root_digest
         {
             return Ok((e, cached_keys.clone()));
         }
         let keys = e.mailbox_keys();
         self.mailbox_keys_cache
-            .insert(seq, (*e.root(), keys.clone()));
+            .insert(seq, (root_digest, keys.clone()));
         Ok((e, keys))
     }
 }
