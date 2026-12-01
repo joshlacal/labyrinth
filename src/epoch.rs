@@ -4,7 +4,10 @@ pub mod chain;
 pub mod open;
 
 pub use chain::{OpenedEpoch, backward_chain, forward_chain};
-pub use open::{NewEpoch, open_genesis, open_next, open_next_enrolling, open_next_with_additions};
+pub use open::{
+    NewEpoch, open_genesis, open_genesis_at, open_next, open_next_enrolling,
+    open_next_with_additions,
+};
 
 use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;

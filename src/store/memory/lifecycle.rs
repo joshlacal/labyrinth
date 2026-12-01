@@ -163,4 +163,10 @@ impl MemoryBackend {
     pub fn strip_items_for_test(&self, did: &str) -> usize {
         self.lock().strip_items(did)
     }
+
+    /// Mirrors `com.atproto.space.deleteSpace` for `did`'s personal mailbox in
+    /// Start-fresh tests without deleting immutable PDS `mailboxKeys` history.
+    pub fn clear_mailbox_for_start_fresh_test(&self, did: &str) {
+        self.lock().mailboxes.remove(did);
+    }
 }

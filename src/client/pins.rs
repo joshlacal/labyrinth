@@ -122,9 +122,10 @@ pub struct RepinProposal {
 
 impl Labyrinth {
     /// `did`'s latest published epoch, verified as a chain from its own
-    /// genesis (epoch 0): the genesis must be attested by a *current* chat
-    /// device of `did` per the directory ([CB-18]), every link must verify,
-    /// and the latest epoch must itself be attested by a current device.
+    /// genesis (epoch 0 or a post-purge restarted genesis): the genesis must
+    /// be attested by a *current* chat device of `did` per the directory
+    /// ([CB-18]), every link must verify, and the latest epoch must itself be
+    /// attested by a current device.
     async fn verified_fresh_chain(&self, did: &str) -> Result<EpochPublic> {
         let latest = self
             .b
@@ -132,21 +133,57 @@ impl Labyrinth {
             .latest(did)
             .await?
             .ok_or(Error::NotFound("peer epoch"))?;
-        if latest.seq > MAX_PIN_ADVANCE {
+        if latest.is_genesis() {
+            latest.verify(did, None)?;
+            self.check_attested(did, &latest, VouchAt::Current).await?;
+            return Ok(latest);
+        }
+        let start_seq = if let Some((headers, _)) = self.b.directory.epoch_chain(did).await?
+            && let Some(first) = headers.first()
+            && first.is_genesis()
+        {
+            first.seq
+        } else {
+            // PDS-only directories without an epoch_chain start from epoch 0,
+            // or walk backward until the restarted genesis.
+            let mut root = 0u64;
+            let mut cursor = latest.seq;
+            while cursor > 0 {
+                if latest.seq - cursor >= MAX_PIN_ADVANCE {
+                    return Err(Error::Malformed("peer epoch chain gap too long"));
+                }
+                let prev_seq = cursor - 1;
+                if let Some(prev) = self.b.directory.epoch(did, prev_seq).await? {
+                    if prev.seq != prev_seq {
+                        return Err(Error::Malformed("directory epoch under the wrong number"));
+                    }
+                    if prev.is_genesis() {
+                        root = prev_seq;
+                        break;
+                    }
+                    cursor = prev_seq;
+                } else {
+                    return Err(Error::NotFound("peer genesis epoch"));
+                }
+            }
+            root
+        };
+        if latest.seq < start_seq || latest.seq - start_seq > MAX_PIN_ADVANCE {
             return Err(Error::Malformed("peer epoch chain gap too long"));
         }
         let genesis = self
             .b
             .directory
-            .epoch(did, 0)
+            .epoch(did, start_seq)
             .await?
             .ok_or(Error::NotFound("peer genesis epoch"))?;
-        if genesis.seq != 0 {
+        if genesis.seq != start_seq || !genesis.is_genesis() {
             return Err(Error::Malformed("directory epoch under the wrong number"));
         }
+        genesis.verify(did, None)?;
         self.check_attested(did, &genesis, VouchAt::Current).await?;
         let mut prev = PeerPin::of(&genesis);
-        for seq in 1..=latest.seq {
+        for seq in start_seq + 1..=latest.seq {
             let e = if seq == latest.seq {
                 latest.clone()
             } else {

@@ -305,6 +305,48 @@ fn epoch_public_chain_verifies_members_hash_links_and_floor_seq() {
     let mut m1_flipped = m1.clone();
     m1_flipped[0].is_virtual = false;
     assert_ne!(compute_members_hash(&m1_flipped).unwrap(), mh1);
+
+    // Post-purge restarted genesis at seq = 2 (no prev_head, no prev_sig) verifies
+    // standalone and chains forward to seq = 3, while failing to link onto seq = 1.
+    let sig_sk2 = [0x12u8; 32];
+    let (sig_pk2, _) = test_xeddsa_sign(&sig_sk2, b"probe", &[0u8; 64]);
+    let auth_pk2 = [0x22u8; 32];
+    let enc_pk2 = vec![0x32u8; HAWK_ENC_PUBKEY_LEN];
+    let head2 = compute_epoch_head(2, &auth_pk2, &enc_pk2, &sig_pk2, &mh0, None, did);
+    let (_, self_sig2) = test_xeddsa_sign(
+        &sig_sk2,
+        &[EPOCH_SELF_SIG_PREFIX, head2.as_slice()].concat(),
+        &[0x04u8; 64],
+    );
+    let attest_msg2 = [
+        format!("{EPOCH_ATTEST_PREFIX}{did}:").as_bytes(),
+        head2.as_slice(),
+    ]
+    .concat();
+    let h2 = EpochPublicHeader {
+        seq: 2,
+        auth_pubkey: auth_pk2,
+        encryption_pubkey: enc_pk2,
+        signing_pubkey: sig_pk2,
+        members_hash: mh0,
+        prev_head: None,
+        head: head2,
+        self_sig: self_sig2,
+        prev_sig: None,
+        attestation_pubkey: transport_pk,
+        attestation_sig: transport_sk.sign(&attest_msg2).to_bytes(),
+    };
+    assert!(h2.is_genesis());
+    let restarted = verify_epoch_public_chain(did, std::slice::from_ref(&h2), 2)
+        .expect("restarted genesis verifies at floor_seq = 2");
+    assert_eq!(restarted.first_seq, 2);
+    assert_eq!(restarted.latest.seq, 2);
+    // An unchained restarted genesis cannot appear as a successor in a chain.
+    assert!(verify_epoch_public_chain(did, &[h0.clone(), h1.clone(), h2.clone()], 2).is_err());
+    // Half-linked header (prev_head without prev_sig) is always rejected.
+    let mut half_linked = h1.clone();
+    half_linked.prev_sig = None;
+    assert!(half_linked.verify(did, None).is_err());
 }
 
 #[test]

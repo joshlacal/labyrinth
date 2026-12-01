@@ -230,7 +230,7 @@ impl Epoch {
             revocations,
             revocations_sig,
         };
-        let genesis = r.public.seq == 0;
+        let genesis = r.public.is_genesis();
         if genesis == r.encrypted_prev_seq.is_some() || genesis == r.encrypted_prev_root.is_some() {
             return Err(Error::Malformed("epoch back-link presence"));
         }

@@ -526,8 +526,14 @@ impl Labyrinth {
         }
         let latest = reached.last().expect("non-empty");
         let (device, public, _) = virtual_device::enroll_from_virtual(&restored, latest)?;
-        let audit =
-            audit_epoch_stores(b.mailbox.as_ref(), b.directory.as_ref(), did, latest).await?;
+        let audit = audit_epoch_stores(
+            b.mailbox.as_ref(),
+            b.directory.as_ref(),
+            did,
+            latest,
+            latest_public.is_genesis(),
+        )
+        .await?;
         audit.verify_members_hash(latest.seq, &latest_public)?;
         if audit
             .excluded
@@ -683,8 +689,14 @@ impl Labyrinth {
         let mut cumulative_revoked: BTreeSet<[u8; 32]> =
             current_epoch_rec.revocations.iter().map(|k| k.0).collect();
         let (device, public, _) = payload.enroll()?;
-        let audit =
-            audit_epoch_stores(b.mailbox.as_ref(), b.directory.as_ref(), did, epoch).await?;
+        let audit = audit_epoch_stores(
+            b.mailbox.as_ref(),
+            b.directory.as_ref(),
+            did,
+            epoch,
+            epoch_public.is_genesis(),
+        )
+        .await?;
         audit.verify_members_hash(epoch.seq, &epoch_public)?;
         if audit
             .excluded

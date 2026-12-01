@@ -741,6 +741,31 @@ impl SpaceClient {
         ok(serde_json::json!({ "space": space }))
     }
 
+    /// `com.atproto.space.deleteSpace`: deletes the Space and all of its stored repos/records.
+    fn delete_space(&self, payload: &[u8]) -> Reply {
+        #[derive(Deserialize)]
+        struct DeleteSpaceIn {
+            space: String,
+        }
+        let input: DeleteSpaceIn = serde_json::from_slice(payload)
+            .map_err(|e| err(400, "InvalidRequest", e.to_string()))?;
+        self.check_space_authority(&input.space)?;
+        let mut s = self.host.s.lock().unwrap();
+        let existed = s.created.remove(&input.space)
+            || s.repos.keys().any(|(sp, _)| sp == &input.space)
+            || s.members.contains_key(&input.space)
+            || s.space_events.contains_key(&input.space);
+        if !existed {
+            return Err(err(404, "SpaceNotFound", "space not found"));
+        }
+        s.repos.retain(|(sp, _), _| sp != &input.space);
+        s.writer_meta.retain(|(sp, _), _| sp != &input.space);
+        s.space_events.remove(&input.space);
+        s.members.remove(&input.space);
+        s.revoked_members.retain(|(sp, _)| sp != &input.space);
+        Ok(Vec::new())
+    }
+
     fn put_members(&self, payload: &[u8]) -> Reply {
         let input: PutMembersIn = serde_json::from_slice(payload)
             .map_err(|e| err(400, "InvalidRequest", e.to_string()))?;
@@ -1125,6 +1150,7 @@ impl SpaceRpc for SpaceClient {
         match nsid {
             endpoint::APPLY_WRITES => self.apply_writes(payload),
             endpoint::CREATE_SPACE => self.create_space(payload),
+            endpoint::DELETE_SPACE => self.delete_space(payload),
             endpoint::DELETE_RECORD => self.delete_record(payload),
             endpoint::AUTHORIZE_SPACE_SYNC => self.authorize_space_sync(payload),
             endpoint::PUT_MEMBERS => self.put_members(payload),

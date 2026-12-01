@@ -268,7 +268,7 @@ pub(super) async fn verify_epoch_members_hash(
         if verify_member(epoch, &record, dev_pub.is_virtual).is_err() {
             continue;
         }
-        let is_initial = if epoch.seq == 0 {
+        let is_initial = if public.is_genesis() {
             !dev_pub.is_virtual && record.encrypted_entropy.is_none()
         } else {
             record.encrypted_entropy.is_some()
@@ -288,6 +288,7 @@ pub(super) async fn audit_epoch_stores(
     dir: &dyn MailboxDirectory,
     did: &str,
     epoch: &EpochSecret,
+    is_genesis: bool,
 ) -> Result<Audit> {
     let all_transport = dir.device_transport_keys(did).await?;
     let current: BTreeSet<[u8; 32]> = all_transport
@@ -326,7 +327,7 @@ pub(super) async fn audit_epoch_stores(
             && dev_pub.verify().is_ok()
             && verify_member(epoch, &record, dev_pub.is_virtual).is_ok()
         {
-            let is_initial = if epoch.seq == 0 {
+            let is_initial = if is_genesis {
                 !dev_pub.is_virtual && record.encrypted_entropy.is_none()
             } else {
                 record.encrypted_entropy.is_some()
@@ -363,11 +364,19 @@ pub(super) async fn audit_epoch_stores(
 impl Labyrinth {
     /// Audit the members of epoch `epoch` (held by this device).
     pub(super) async fn audit_epoch(&self, epoch: &EpochSecret) -> Result<Audit> {
+        let is_genesis = if epoch.seq == self.latest
+            && let Some(ref public) = self.own_latest
+        {
+            public.is_genesis()
+        } else {
+            self.epoch_record(epoch.seq).await?.1.public.is_genesis()
+        };
         audit_epoch_stores(
             self.b.mailbox.as_ref(),
             self.b.directory.as_ref(),
             &self.did,
             epoch,
+            is_genesis,
         )
         .await
     }

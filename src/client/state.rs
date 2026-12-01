@@ -559,7 +559,10 @@ impl Labyrinth {
             }
             Err(
                 Error::Malformed("epoch public keys do not match root") | Error::NotFound("epoch"),
-            ) if pending_directory_publication == Some(latest) && latest > 0 => {
+            ) if pending_directory_publication == Some(latest)
+                && latest > 0
+                && me.epochs.contains_key(&(latest - 1)) =>
+            {
                 let base = me.epoch_secret(latest - 1).await?;
                 let _ =
                     super::epochs::verified_own_signatures(me.b.mailbox.as_ref(), &me.did, &base)

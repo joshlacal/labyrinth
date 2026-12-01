@@ -182,8 +182,15 @@ pub struct EpochPublic {
 }
 
 impl EpochPublic {
+    /// True when this epoch starts a chain (initial epoch 0 or a post-purge
+    /// restarted genesis at `restartEpochNumber` with no predecessor).
+    pub fn is_genesis(&self) -> bool {
+        self.prev_head.is_none() && self.prev_sig.is_none()
+    }
+
     /// Build and sign the public record for an epoch the caller just opened.
-    /// `prev_sig_key` is the previous epoch's mailbox signing key (`None` for epoch 0).
+    /// `prev_sig_key` is the previous epoch's mailbox signing key (`None` for
+    /// epoch 0 or a post-purge restarted genesis).
     pub fn sign(
         did: &str,
         seq: u64,
@@ -193,7 +200,7 @@ impl EpochPublic {
         prev_sig_key: Option<&XSigningKey>,
         transport: &dyn TransportSigner,
     ) -> Result<Self> {
-        if prev_head.is_some() != prev_sig_key.is_some() || (seq == 0) != prev_head.is_none() {
+        if prev_head.is_some() != prev_sig_key.is_some() || (seq == 0 && prev_head.is_some()) {
             return Err(Error::Malformed("epoch chain inputs inconsistent"));
         }
         let public = keys.public();
@@ -242,17 +249,17 @@ impl EpochPublic {
                 &self.attestation.sig,
             )
         })?;
+        if self.prev_head.is_some() != self.prev_sig.is_some() {
+            return Err(Error::Malformed("epoch chain link fields inconsistent"));
+        }
         if self.seq == 0 {
-            if self.prev_head.is_some() || self.prev_sig.is_some() {
+            if self.prev_head.is_some() {
                 return Err(Error::Malformed("epoch 0 has a predecessor"));
             }
+            if previous.is_some() {
+                return Err(Error::Malformed("epoch 0 cannot link to a predecessor"));
+            }
             return Ok(());
-        }
-        if self.prev_head.is_none() {
-            return Err(Error::Malformed("missing prev_head"));
-        }
-        if self.prev_sig.is_none() {
-            return Err(Error::Malformed("missing prev_sig"));
         }
         if let Some(prev) = previous {
             self.verify_link(prev.seq, &prev.head, &prev.keys.sig)?;
@@ -363,14 +370,16 @@ mod tests {
     }
 
     #[test]
-    fn null_prev_head_above_epoch_zero_is_rejected_standalone() {
+    fn half_linked_above_epoch_zero_is_rejected_and_restarted_genesis_verifies_standalone() {
         let did = "did:plc:testvector";
         let t = transport();
         let mh = [0x42u8; 32];
+        let k0 = MailboxKeys::derive(&[1u8; 32], 0);
+        let e0 = EpochPublic::sign(did, 0, &k0, mh, None, None, &t).unwrap();
         let k1 = MailboxKeys::derive(&[2u8; 32], 1);
         let keys = k1.public();
         let head = epoch_head(1, &keys, &mh, None, did);
-        let forged = EpochPublic {
+        let forged_half_link = EpochPublic {
             seq: 1,
             keys,
             members_hash: mh,
@@ -383,7 +392,33 @@ mod tests {
                 sig: with_attest_message(did, &head, |m| t.sign_transport(m)),
             },
         };
-        assert!(forged.verify(did, None).is_err());
-        assert!(EpochPublic::sign(did, 1, &k1, mh, None, None, &t).is_err());
+        assert!(forged_half_link.verify(did, None).is_err());
+
+        // Epoch 0 may never carry a predecessor.
+        assert!(
+            EpochPublic::sign(did, 0, &k0, mh, Some(e0.head), Some(&k0.sig_secret), &t).is_err()
+        );
+
+        // Post-purge restarted genesis at seq > 0 with neither prev_head nor prev_sig
+        // verifies standalone, chains forward to seq + 1, and cannot link to an older epoch.
+        let k2 = MailboxKeys::derive(&[3u8; 32], 2);
+        let restart = EpochPublic::sign(did, 2, &k2, mh, None, None, &t).unwrap();
+        assert!(restart.is_genesis());
+        restart.verify(did, None).unwrap();
+        assert!(restart.verify(did, Some(&e0)).is_err());
+
+        let k3 = MailboxKeys::derive(&[4u8; 32], 3);
+        let next = EpochPublic::sign(
+            did,
+            3,
+            &k3,
+            mh,
+            Some(restart.head),
+            Some(&k2.sig_secret),
+            &t,
+        )
+        .unwrap();
+        assert!(!next.is_genesis());
+        next.verify(did, Some(&restart)).unwrap();
     }
 }

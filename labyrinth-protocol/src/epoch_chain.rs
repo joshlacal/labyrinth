@@ -352,6 +352,12 @@ mod opt_bytes64 {
 }
 
 impl EpochPublicHeader {
+    /// True when this epoch starts a chain (initial epoch 0 or a post-purge
+    /// restarted genesis at `restartEpochNumber` with no predecessor).
+    pub fn is_genesis(&self) -> bool {
+        self.prev_head.is_none() && self.prev_sig.is_none()
+    }
+
     /// Canonical byte serialization for deterministic hashing / transport.
     pub fn canonical_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(1536);
@@ -428,8 +434,14 @@ impl EpochPublicHeader {
             ed25519_verify_strict(&self.attestation_pubkey, &attest_msg, &self.attestation_sig)?;
         }
 
+        if self.prev_head.is_some() != self.prev_sig.is_some() {
+            return Err(ProtocolError::MalformedEpochChain(
+                "prev_head and prev_sig must both be present or both absent",
+            ));
+        }
+
         if self.seq == 0 {
-            if self.prev_head.is_some() || self.prev_sig.is_some() {
+            if self.prev_head.is_some() {
                 return Err(ProtocolError::MalformedEpochChain(
                     "epoch 0 must not carry prev_head or prev_sig",
                 ));
@@ -442,15 +454,14 @@ impl EpochPublicHeader {
             return Ok(());
         }
 
-        // [CB-35]: above epoch 0, prev_head and prev_sig are mandatory.
-        let prev_head = self.prev_head.ok_or(ProtocolError::MalformedEpochChain(
-            "missing prev_head above epoch 0",
-        ))?;
-        let prev_sig = self.prev_sig.ok_or(ProtocolError::MalformedEpochChain(
-            "missing prev_sig above epoch 0",
-        ))?;
-
         if let Some(prev) = previous {
+            // [CB-35]: every successor in a chain must carry prev_head and prev_sig.
+            let prev_head = self.prev_head.ok_or(ProtocolError::MalformedEpochChain(
+                "missing prev_head above epoch 0",
+            ))?;
+            let prev_sig = self.prev_sig.ok_or(ProtocolError::MalformedEpochChain(
+                "missing prev_sig above epoch 0",
+            ))?;
             if prev.seq.checked_add(1) != Some(self.seq) || !bool::from(prev.head.ct_eq(&prev_head))
             {
                 return Err(ProtocolError::MalformedEpochChain(
