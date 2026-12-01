@@ -53,6 +53,7 @@ pub(super) const MAX_SPACE_CURSOR_BYTES: usize = 1_024;
 pub mod endpoint {
     pub const APPLY_WRITES: &str = "com.atproto.space.applyWrites";
     pub const CREATE_SPACE: &str = "com.atproto.space.createSpace";
+    pub const DELETE_SPACE: &str = "com.atproto.space.deleteSpace";
     pub const GET_RECORD: &str = "com.atproto.space.getRecord";
     pub const LIST_RECORDS: &str = "com.atproto.space.listRecords";
     pub const LIST_WRITERS: &str = "com.atproto.space.listWriters";
@@ -1524,6 +1525,20 @@ impl MailboxStore for SpaceMailboxStore {
 
     async fn get_otc_session(&self, session_id: &str) -> Result<Option<OtcSession>> {
         self.get(nsid::OTC_SESSION, session_id).await
+    }
+
+    async fn list_otc_sessions(&self) -> Result<Vec<OtcSession>> {
+        let mut out = Vec::new();
+        for (rkey, value) in self.list_raw(nsid::OTC_SESSION, true).await? {
+            let Ok(session) = decode::<OtcSession>(value) else {
+                continue;
+            };
+            if session.rkey() != rkey || session.check().is_err() {
+                continue;
+            }
+            out.push(session);
+        }
+        Ok(out)
     }
 
     async fn append_owner_batch(&self, batch: &OwnerBatch) -> Result<String> {

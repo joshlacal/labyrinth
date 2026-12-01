@@ -324,6 +324,9 @@ pub trait MailboxStore: MaybeSend + MaybeSync {
         let _ = session_id;
         Err(Error::NotSupported("getOtcSession"))
     }
+    async fn list_otc_sessions(&self) -> Result<Vec<OtcSession>> {
+        Err(Error::NotSupported("listOtcSessions"))
+    }
 
     /// Encrypted per-conversation UI read-watermark state (`blue.catbird.labyrinth.readState`),
     /// returning `(record, cid, cas_version)`.

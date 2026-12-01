@@ -287,6 +287,25 @@ impl Drop for Initiator {
     }
 }
 
+/// A copy lets the new device keep its half of the session while it finishes
+/// against a reply, so a transport failure after [`Initiator::finish`] does not
+/// force the user to start over with a new code.
+///
+/// The one-guess bound is the caller's to keep: every copy must be finished
+/// against the same responder reply. Finishing copies against different replies
+/// would give whoever controls the mailbox one guess at the code per reply.
+impl Clone for Initiator {
+    fn clone(&self) -> Self {
+        Self {
+            scalar: self.scalar,
+            mlkem_seed: self.mlkem_seed.clone(),
+            sid: self.sid,
+            ya: self.ya,
+            ad: self.ad.clone(),
+        }
+    }
+}
+
 /// The enrolled device's side: one code, up to [`MAX_ATTEMPTS`] sessions.
 pub struct Responder {
     code: OneTimeCode,
@@ -517,6 +536,17 @@ mod tests {
     fn both_sides_agree() {
         let (a, b) = run("123456", "123456");
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn a_copied_initiator_finishes_to_the_same_key() {
+        let code = OneTimeCode::parse("123456").unwrap();
+        let (init, m1) = Initiator::start(&code, DID).unwrap();
+        let (m2, key_b) = Responder::new(code, DID).respond(&m1).unwrap();
+        let first = init.clone().finish(&m2).unwrap();
+        let second = init.finish(&m2).unwrap();
+        assert_eq!(first, key_b);
+        assert_eq!(second, key_b);
     }
 
     #[test]

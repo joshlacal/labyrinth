@@ -575,10 +575,13 @@ impl MailboxStore for MemoryMailbox {
             {
                 return Err(Error::Conflict);
             }
-            if seq > 0 {
+            if !cur_pub.is_genesis() || !m.epochs.is_empty() {
+                let prev_seq = seq
+                    .checked_sub(1)
+                    .ok_or(Error::Malformed("InvalidEpochChain"))?;
                 let prev = m
                     .epochs
-                    .get(&space_epoch_id(seq - 1))
+                    .get(&space_epoch_id(prev_seq))
                     .ok_or(Error::Malformed("InvalidEpochChain"))?;
                 let prev_pub = prev.public.to_public()?;
                 cur_pub
@@ -622,10 +625,13 @@ impl MailboxStore for MemoryMailbox {
                     }
                 }
             }
-            if seq > 0 {
+            if !cur_pub.is_genesis() || !m.epochs.is_empty() {
+                let prev_seq = seq
+                    .checked_sub(1)
+                    .ok_or(Error::Malformed("InvalidEpochChain"))?;
                 let prev = m
                     .epochs
-                    .get(&space_epoch_id(seq - 1))
+                    .get(&space_epoch_id(prev_seq))
                     .ok_or(Error::Malformed("InvalidEpochChain"))?;
                 let prev_pub = prev.public.to_public()?;
                 cur_pub
@@ -720,6 +726,10 @@ impl MailboxStore for MemoryMailbox {
 
     async fn get_otc_session(&self, session_id: &str) -> Result<Option<OtcSession>> {
         self.with(|m| Ok(m.otc_sessions.get(session_id).cloned()))
+    }
+
+    async fn list_otc_sessions(&self) -> Result<Vec<OtcSession>> {
+        self.with(|m| Ok(m.otc_sessions.values().cloned().collect()))
     }
 
     async fn append_owner_batch(&self, batch: &OwnerBatch) -> Result<String> {

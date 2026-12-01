@@ -94,6 +94,26 @@ impl MemoryDsPublisher {
 }
 
 impl MemoryBackend {
+    /// Mirrors `mls-ds` `purgeMailbox`: clears `did`'s epoch heads while raising
+    /// the monotonic rollback floor so the next chain restarts at `max_seq + 1`
+    /// (or `0` if the account has never had a chain). Idempotent.
+    pub fn purge_ds_heads_monotonic(&self, did: &str) -> u64 {
+        let mut s = self.lock();
+        let existing_floor = s.ds_floors.get(did).copied();
+        let max_seen = s
+            .ds_heads
+            .remove(did)
+            .and_then(|chain| chain.keys().next_back().copied());
+        let next_restart = match (existing_floor, max_seen) {
+            (None, None) => return 0,
+            (Some(floor), None) => floor,
+            (None, Some(max)) => max.saturating_add(1),
+            (Some(floor), Some(max)) => floor.max(max.saturating_add(1)),
+        };
+        s.ds_floors.insert(did.to_owned(), next_restart);
+        next_restart
+    }
+
     /// Records `epoch` as `did`'s next head with `mls-ds`'s checks.
     pub(crate) fn record_ds_head(&self, did: &str, epoch: &EpochPublic) -> Result<()> {
         epoch.verify(did, None)?;
@@ -105,6 +125,7 @@ impl MemoryBackend {
             return Err(Error::Unattested);
         }
         let mut s = self.lock();
+        let expected_genesis_seq = s.ds_floors.get(did).copied().unwrap_or(0);
         let chain = s.ds_heads.entry(did.to_owned()).or_default();
         if let Some(have) = chain.get(&epoch.seq) {
             return if have == epoch {
@@ -114,7 +135,7 @@ impl MemoryBackend {
             };
         }
         let contiguous = match chain.iter().next_back() {
-            None => epoch.seq == 0,
+            None => epoch.seq == expected_genesis_seq && epoch.is_genesis(),
             Some((n, prev)) => {
                 epoch.seq == n + 1
                     && epoch.prev_head == Some(prev.head)

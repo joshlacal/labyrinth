@@ -9,7 +9,7 @@ use super::{Backends, Labyrinth};
 use crate::device::{ChatBinding, DevicePublic, DeviceRevocation, DeviceSecrets};
 use crate::epoch::{
     EpochMemberRecord, EpochRecord, EpochSecret, OpenedEpoch, backward_chain, forward_chain,
-    open_genesis, open_next_with_additions, verify_member, verify_public,
+    open_genesis_at, open_next_with_additions, verify_member, verify_public,
 };
 use crate::hpke::hawk::HawkEncSecret;
 use crate::mailbox::EpochPublic;
@@ -160,14 +160,17 @@ pub(super) async fn verified_own_signatures(
         return Err(Error::Malformed("epoch id does not match store"));
     }
     verify_public(secret, &record.public)?;
-    let prev = match secret.seq.checked_sub(1) {
-        None => None,
-        Some(prev_seq) => {
-            let (prev_id, prev_record) = epoch_record(mb, prev_seq).await?;
-            let prev = backward_chain(secret, &record, &prev_id)?;
-            verify_public(&prev, &prev_record.public)?;
-            Some(prev_record.public)
-        }
+    let prev = if record.public.is_genesis() {
+        None
+    } else {
+        let prev_seq = secret
+            .seq
+            .checked_sub(1)
+            .ok_or(Error::Malformed("epoch 0 has a predecessor"))?;
+        let (prev_id, prev_record) = epoch_record(mb, prev_seq).await?;
+        let prev = backward_chain(secret, &record, &prev_id)?;
+        verify_public(&prev, &prev_record.public)?;
+        Some(prev_record.public)
     };
     record.public.verify(did, prev.as_ref())?;
     record.verify_revocations(did)?;
@@ -543,7 +546,18 @@ impl Labyrinth {
         transport: Box<dyn TransportSigner>,
         b: Backends,
     ) -> Result<Self> {
-        Self::initialize_with_report(did, transport, b)
+        Self::initialize_at(did, 0, transport, b).await
+    }
+
+    /// Create a new mailbox for `did` starting at `start_seq` (`0` for a first
+    /// mailbox, or `restartEpochNumber` returned by `purgeMailbox` after a reset).
+    pub async fn initialize_at(
+        did: &str,
+        start_seq: u64,
+        transport: Box<dyn TransportSigner>,
+        b: Backends,
+    ) -> Result<Self> {
+        Self::initialize_at_with_report(did, start_seq, transport, b)
             .await
             .map(|(me, _)| me)
     }
@@ -556,11 +570,23 @@ impl Labyrinth {
         transport: Box<dyn TransportSigner>,
         b: Backends,
     ) -> Result<(Self, Option<Error>)> {
+        Self::initialize_at_with_report(did, 0, transport, b).await
+    }
+
+    /// [`initialize_at`](Self::initialize_at), also returning the first error of
+    /// the steps after the genesis epoch was created (`None` when every
+    /// destination took the new `mailboxKeys`).
+    pub async fn initialize_at_with_report(
+        did: &str,
+        start_seq: u64,
+        transport: Box<dyn TransportSigner>,
+        b: Backends,
+    ) -> Result<(Self, Option<Error>)> {
         if b.mailbox.owner() != did || b.threads.author() != did {
             return Err(Error::Malformed("store handles belong to another DID"));
         }
         let device = DeviceSecrets::generate()?;
-        let (pending, new) = open_genesis(did, &device, transport.as_ref())?;
+        let (pending, new) = open_genesis_at(did, start_seq, &device, transport.as_ref())?;
         let now = crate::records::datetime_from_ms(b.clock.now_ms());
         let members: Vec<_> = new
             .members
@@ -577,7 +603,7 @@ impl Labyrinth {
         let mut me = Self::assemble(did, device, transport, b, [pending.assign_id(id)])?;
         // Made here, so it needs no checking.
         me.adopted(new.record.public.clone());
-        me.remember_verified(0, [key.0]);
+        me.remember_verified(start_seq, [key.0]);
         let unfinished = me.finish_initialize().await.err();
         Ok((me, unfinished))
     }
@@ -653,8 +679,25 @@ impl Labyrinth {
         }
         self.ensure_latest_revocation_safe().await?;
         let mine = self.transport.transport_public_key();
-        for seq in 0..=pending {
-            let public = self.epoch_record(seq).await?.1.public;
+        // Walk back from `pending` to the chain's genesis (epoch 0 or a post-purge
+        // restarted genesis) so we replay from the chain root without reading absent
+        // pre-purge epochs.
+        let mut chain = Vec::new();
+        let mut cursor = pending;
+        loop {
+            let public = self.epoch_record(cursor).await?.1.public;
+            let is_root = public.is_genesis();
+            chain.push(public);
+            if is_root {
+                break;
+            }
+            cursor = cursor
+                .checked_sub(1)
+                .ok_or(Error::Malformed("epoch chain broken"))?;
+        }
+        chain.reverse();
+        for public in chain {
+            let seq = public.seq;
             if public.attestation.transport_public_key != mine {
                 if seq == pending {
                     return Err(Error::Unattested);

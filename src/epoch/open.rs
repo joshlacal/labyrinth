@@ -44,14 +44,26 @@ pub fn open_genesis(
     me: &DeviceSecrets,
     transport: &dyn TransportSigner,
 ) -> Result<(PendingEpoch, NewEpoch)> {
+    open_genesis_at(did, 0, me, transport)
+}
+
+/// Open an unchained genesis epoch at `start_seq` (`0` for a first mailbox, or
+/// `restartEpochNumber` after `purgeMailbox` raises the monotonic rollback floor).
+/// The opener is the only member.
+pub fn open_genesis_at(
+    did: &str,
+    start_seq: u64,
+    me: &DeviceSecrets,
+    transport: &dyn TransportSigner,
+) -> Result<(PendingEpoch, NewEpoch)> {
     require_physical(me)?;
     let mut root = Zeroizing::new([0u8; 32]);
     random(root.as_mut())?;
-    let epoch = PendingEpoch::new(0, *root);
+    let epoch = PendingEpoch::new(start_seq, *root);
     let members_hash = members_hash_for_devices(std::slice::from_ref(me.public()))?;
     let public = EpochPublic::sign(
         did,
-        0,
+        start_seq,
         &epoch.mailbox_keys(),
         members_hash,
         None,
