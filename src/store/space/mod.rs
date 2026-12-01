@@ -1526,6 +1526,20 @@ impl MailboxStore for SpaceMailboxStore {
         self.get(nsid::OTC_SESSION, session_id).await
     }
 
+    async fn list_otc_sessions(&self) -> Result<Vec<OtcSession>> {
+        let mut out = Vec::new();
+        for (rkey, value) in self.list_raw(nsid::OTC_SESSION, true).await? {
+            let Ok(session) = decode::<OtcSession>(value) else {
+                continue;
+            };
+            if session.rkey() != rkey || session.check().is_err() {
+                continue;
+            }
+            out.push(session);
+        }
+        Ok(out)
+    }
+
     async fn append_owner_batch(&self, batch: &OwnerBatch) -> Result<String> {
         let uris = self
             .apply(&[WriteOp::Create {

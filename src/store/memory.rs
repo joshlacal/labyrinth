@@ -722,6 +722,10 @@ impl MailboxStore for MemoryMailbox {
         self.with(|m| Ok(m.otc_sessions.get(session_id).cloned()))
     }
 
+    async fn list_otc_sessions(&self) -> Result<Vec<OtcSession>> {
+        self.with(|m| Ok(m.otc_sessions.values().cloned().collect()))
+    }
+
     async fn append_owner_batch(&self, batch: &OwnerBatch) -> Result<String> {
         let mut s = self.backend.lock();
         let tid = s.next_tid();
