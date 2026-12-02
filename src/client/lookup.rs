@@ -1,10 +1,12 @@
 //! Lookups beyond a time range (gap audit 2.2, 2.3, 1.3): one message by
 //! id, newest-first pages, and the threads this account has history in.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::Labyrinth;
-use super::read::ThreadHistory;
+use super::read::{MessageSource, ThreadHistory, finish};
+use crate::records::{Batch, OwnerBatch};
+use crate::store::{Stored, TimeRange};
 use crate::{Error, Result};
 
 /// Where a newest-first page ended: the oldest message position
@@ -77,6 +79,105 @@ fn project_history(h: &mut ThreadHistory, keep: impl Fn(&str) -> bool) {
 }
 
 impl Labyrinth {
+    /// Expands `selected_ids` to include any sibling `message_id` whose outer
+    /// `sequencer_receipt` shares `(sequencer_did, entry_id)` with a receipt on
+    /// `selected_ids`, preserving conversation-wide `ReceiptReused` admission
+    /// while AEAD-decrypting only the selected messages (plus any receipt collision).
+    fn expand_ids_for_receipt_collisions(
+        thread_id: &str,
+        batches: &[Stored<Batch>],
+        owner: &[Stored<OwnerBatch>],
+        selected_ids: &BTreeSet<String>,
+    ) -> HashSet<String> {
+        let mut target_entries: HashSet<(&str, &str)> = HashSet::new();
+        for b in batches.iter().filter(|b| b.value.thread_id == thread_id) {
+            for i in &b.value.items {
+                if selected_ids.contains(&i.message_id)
+                    && let Some(ref r) = i.sequencer_receipt
+                {
+                    target_entries.insert((r.sequencer_did.as_str(), r.entry_id.as_str()));
+                }
+            }
+        }
+        for b in owner.iter().filter(|b| b.value.thread_id == thread_id) {
+            for i in &b.value.items {
+                if i.thread_id == thread_id
+                    && selected_ids.contains(&i.message_id)
+                    && let Some(ref r) = i.sequencer_receipt
+                {
+                    target_entries.insert((r.sequencer_did.as_str(), r.entry_id.as_str()));
+                }
+            }
+        }
+        let mut decrypt_ids: HashSet<String> = selected_ids.iter().cloned().collect();
+        if !target_entries.is_empty() {
+            for b in batches.iter().filter(|b| b.value.thread_id == thread_id) {
+                for i in &b.value.items {
+                    if let Some(ref r) = i.sequencer_receipt
+                        && target_entries.contains(&(r.sequencer_did.as_str(), r.entry_id.as_str()))
+                    {
+                        decrypt_ids.insert(i.message_id.clone());
+                    }
+                }
+            }
+            for b in owner.iter().filter(|b| b.value.thread_id == thread_id) {
+                for i in &b.value.items {
+                    if i.thread_id == thread_id
+                        && let Some(ref r) = i.sequencer_receipt
+                        && target_entries.contains(&(r.sequencer_did.as_str(), r.entry_id.as_str()))
+                    {
+                        decrypt_ids.insert(i.message_id.clone());
+                    }
+                }
+            }
+        }
+        decrypt_ids
+    }
+
+    async fn open_selected_subset(
+        &mut self,
+        thread_id: &str,
+        batches: Vec<Stored<Batch>>,
+        owner: Vec<Stored<OwnerBatch>>,
+        selected_ids: &BTreeSet<String>,
+        mut h: ThreadHistory,
+    ) -> Result<ThreadHistory> {
+        let receipts_required = self
+            .compute_receipts_required(thread_id, &batches, &owner)
+            .await?;
+        let decrypt_ids =
+            Self::expand_ids_for_receipt_collisions(thread_id, &batches, &owner, selected_ids);
+        let keep_id = |id: &str| decrypt_ids.contains(id);
+        let keep = |id: &str, _: u64| decrypt_ids.contains(id);
+        self.open_batches(
+            thread_id,
+            batches,
+            &keep,
+            Some(&keep_id),
+            &mut h,
+            true,
+            receipts_required,
+        )
+        .await?;
+        let tombstones = self
+            .open_owner_batches(
+                thread_id,
+                owner,
+                &keep,
+                Some(&keep_id),
+                &mut h,
+                receipts_required,
+            )
+            .await?;
+        if h.space_readable {
+            h.messages.retain(|m| m.source != MessageSource::Owner);
+        }
+        self.sync_store_writer_floors()?;
+        finish(&mut h, &tombstones);
+        project_history(&mut h, |id| selected_ids.contains(id));
+        Ok(h)
+    }
+
     /// Every accepted copy of `message_id` in `thread_id`, with redactions,
     /// delete-for-me and conversation-wide receipt replay admission applied.
     pub async fn load_message(
@@ -84,13 +185,27 @@ impl Labyrinth {
         thread_id: &str,
         message_id: &str,
     ) -> Result<ThreadHistory> {
-        // Receipt identity is conversation-wide: projecting before admission
-        // lets one receipt be accepted under a different id on each lookup.
-        let mut h = self
-            .load_thread(thread_id, crate::store::TimeRange::ALL)
+        let mut h = ThreadHistory {
+            space_readable: true,
+            ..ThreadHistory::default()
+        };
+        self.seed_store_writer_floors();
+        let batches = self.readable_quarantined(
+            &mut h,
+            self.b
+                .threads
+                .list_batches_quarantined(thread_id, None, TimeRange::ALL)
+                .await,
+        )?;
+        let owner = self
+            .b
+            .mailbox
+            .list_owner_batches(thread_id, TimeRange::ALL)
             .await?;
-        project_history(&mut h, |id| id == message_id);
-        Ok(h)
+        self.sync_store_writer_floors()?;
+        let selected_ids = BTreeSet::from([message_id.to_owned()]);
+        self.open_selected_subset(thread_id, batches, owner, &selected_ids, h)
+            .await
     }
 
     /// The `limit` newest messages of `thread_id` older than `before` (the
@@ -112,107 +227,89 @@ impl Labyrinth {
         limit: usize,
     ) -> Result<ThreadPage> {
         let limit = limit.max(1);
-        let before_ms = before.map(|c| c.timestamp.saturating_add(1));
         let older = |ts: u64, id: &str| before.is_none_or(|c| (ts, id) < c.key());
         let mut h = ThreadHistory {
             space_readable: true,
             ..ThreadHistory::default()
         };
         self.seed_store_writer_floors();
-        let window = self.readable_quarantined(
-            &mut h,
-            self.b
-                .threads
-                .list_batches_before_quarantined(thread_id, before_ms, limit)
-                .await,
-        )?;
-        let owner_window = self
-            .b
-            .mailbox
-            .list_owner_batches_before(thread_id, before_ms, limit)
-            .await?;
-        self.sync_store_writer_floors()?;
-        let mut raw: BTreeSet<(u64, &str)> = BTreeSet::new();
-        let sender_items = window
-            .iter()
-            .filter(|b| b.value.thread_id == thread_id)
-            .flat_map(|b| b.value.items.iter().map(|i| (i.timestamp, &*i.message_id)));
-        let owner_items = owner_window
-            .iter()
-            .flat_map(|b| b.value.items.iter().map(|i| (i.timestamp, &*i.message_id)));
-        raw.extend(
-            sender_items
-                .chain(owner_items)
-                .filter(|&(ts, id)| ts <= i64::MAX as u64 && older(ts, id)),
-        );
-        // A store returns at least the newest `limit + 1` copy positions
-        // below `before_ms` in full; only that span is known to be complete.
-        let span: Vec<(u64, &str)> = raw.iter().rev().take(limit + 1).copied().collect();
-        let Some(&(floor_ts, floor_id)) = span.last() else {
-            return Ok(ThreadPage {
-                history: h,
-                next: None,
-            });
-        };
-        let mut ids: Vec<&str> = span.iter().map(|&(_, id)| id).collect();
-        ids.sort_unstable();
-        ids.dedup();
         let batches = self.readable_quarantined(
             &mut h,
             self.b
                 .threads
-                .get_messages_quarantined(thread_id, &ids)
+                .list_batches_quarantined(thread_id, None, TimeRange::ALL)
                 .await,
         )?;
-        let owner = self.b.mailbox.get_owner_messages(thread_id, &ids).await?;
+        let owner = self
+            .b
+            .mailbox
+            .list_owner_batches(thread_id, TimeRange::ALL)
+            .await?;
         self.sync_store_writer_floors()?;
-        // (rank, timestamp) of each message's positioning copy.
-        let mut rank: BTreeMap<&str, (u8, u64)> = BTreeMap::new();
-        let mut note = |id: &str, r: (u8, u64)| {
-            if let Ok(i) = ids.binary_search(&id) {
-                let e = rank.entry(ids[i]).or_insert(r);
-                *e = (*e).min(r);
+
+        // Select positioning `(rank, timestamp)` per message_id from outer batch
+        // metadata in a single pass, avoiding redundant full-history fetches and
+        // avoiding AEAD decryption of unselected pages.
+        let mut rank: BTreeMap<String, (u8, u64)> = BTreeMap::new();
+        fn note(rank: &mut BTreeMap<String, (u8, u64)>, id: &str, r: (u8, u64)) {
+            if r.1 > i64::MAX as u64 {
+                return;
             }
-        };
+            rank.entry(id.to_owned())
+                .and_modify(|cur| *cur = (*cur).min(r))
+                .or_insert(r);
+        }
         for b in batches.iter().filter(|b| b.value.thread_id == thread_id) {
             for i in &b.value.items {
                 let witness = i
                     .sequencer_receipt
                     .as_ref()
                     .is_some_and(|r| r.sender_did != b.author);
-                note(&i.message_id, (u8::from(witness), i.timestamp));
+                note(&mut rank, &i.message_id, (u8::from(witness), i.timestamp));
             }
         }
-        for i in owner.iter().flat_map(|b| &b.value.items) {
-            if i.thread_id == thread_id {
-                note(&i.message_id, (2, i.timestamp));
+        if !h.space_readable {
+            for i in owner.iter().flat_map(|b| &b.value.items) {
+                if i.thread_id == thread_id {
+                    note(&mut rank, &i.message_id, (2, i.timestamp));
+                }
+            }
+        } else {
+            for i in owner.iter().flat_map(|b| &b.value.items) {
+                if i.thread_id == thread_id && rank.contains_key(&i.message_id) {
+                    note(&mut rank, &i.message_id, (2, i.timestamp));
+                }
             }
         }
-        let mut candidates: Vec<(u64, &str)> = rank
+
+        let mut candidates: Vec<(u64, String)> = rank
             .into_iter()
             .map(|(id, (_, ts))| (ts, id))
-            .filter(|&(ts, id)| (ts, id) >= (floor_ts, floor_id) && older(ts, id))
+            .filter(|(ts, id)| older(*ts, id))
             .collect();
+        if candidates.is_empty() {
+            return Ok(ThreadPage {
+                history: h,
+                next: None,
+            });
+        }
         candidates.sort_unstable_by(|a, b| b.cmp(a));
-        let cursor = |(ts, id): (u64, &str)| ThreadCursor {
-            timestamp: ts,
-            message_id: id.to_owned(),
-        };
-        let next = if candidates.len() > limit {
-            Some(cursor(candidates[limit - 1]))
-        } else if raw.len() > limit {
-            Some(cursor((floor_ts, floor_id)))
-        } else {
-            None
-        };
-        let selected: BTreeSet<&str> = candidates.iter().take(limit).map(|&(_, id)| id).collect();
-        // Keep the store window for cursor positioning, but decide receipt
-        // identity, redactions and tombstones against the authenticated whole
-        // thread before projecting this page.
+        let next = (candidates.len() > limit).then(|| {
+            let (ts, ref id) = candidates[limit - 1];
+            ThreadCursor {
+                timestamp: ts,
+                message_id: id.clone(),
+            }
+        });
+        let selected_ids: BTreeSet<String> = candidates
+            .into_iter()
+            .take(limit)
+            .map(|(_, id)| id)
+            .collect();
+
         let mut history = self
-            .load_thread(thread_id, crate::store::TimeRange::ALL)
+            .open_selected_subset(thread_id, batches, owner, &selected_ids, h)
             .await?;
-        project_history(&mut history, |id| selected.contains(id));
         history.messages.reverse();
         history.undecryptable.reverse();
         history.redacted.reverse();

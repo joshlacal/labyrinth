@@ -103,7 +103,15 @@ pub(super) fn vdevice_stale_at_ms(
     vdev: &VirtualDevice,
     now_ms: u64,
 ) -> Result<Option<u64>> {
-    let created_ms = crate::records::ms_from_datetime(&vdev.created_at)?;
+    let raw_created_ms = crate::records::ms_from_datetime(&vdev.created_at)?;
+    if raw_created_ms > now_ms.saturating_add(super::recovery::MAX_CLOCK_SKEW_MS) {
+        return Err(Error::Malformed("virtual device createdAt in the future"));
+    }
+    if matches!(mechanism, Mechanism::Keychain | Mechanism::Passkey) && vdev.metadata_sig.is_none()
+    {
+        return Ok(Some(0));
+    }
+    let created_ms = raw_created_ms.min(now_ms);
     let last_used_ms = vdev
         .last_used_at
         .as_deref()
@@ -303,35 +311,43 @@ impl Labyrinth {
         let device = Device::from_public(&rec.public, now.clone());
         let bundle = VirtualDevice::from_bundle(&rec, wrap.as_ref(), now.clone());
         let epoch_member = EpochMember::from_record(&member, now);
-        mb.create_device(&device).await?;
-        mb.create_virtual_device(&bundle).await?;
-        mb.create_epoch_member(&epoch_member).await?;
+        mb.create_recovery_bundle(&device, &bundle, &epoch_member)
+            .await?;
 
         // Registration succeeds only after the complete passkey/recovery
         // bundle can be read back and cryptographically verified.
-        let persisted_device = mb
-            .get_device(&rec.public.device_key_pub)
-            .await?
-            .ok_or(Error::NotFound("persisted recovery device"))?;
-        let persisted_public = persisted_device.to_public()?;
-        persisted_public.verify()?;
-        let persisted_bundle = mb
-            .get_virtual_device(&rec.vdevice_id)
-            .await?
-            .ok_or(Error::NotFound("persisted recovery bundle"))?;
-        let (persisted_record, persisted_wrap) = persisted_bundle.to_bundle_for_did(&self.did)?;
-        let persisted_member = mb
-            .get_epoch_member(current.seq(), &rec.public.device_key_pub)
-            .await?
-            .ok_or(Error::NotFound("persisted recovery member"))?
-            .to_record()?;
-        crate::epoch::verify_member(&current, &persisted_member, true)?;
-        if persisted_public != rec.public
-            || persisted_record != rec
-            || persisted_wrap.as_ref() != wrap.as_ref()
-            || persisted_member != member
-        {
-            return Err(Error::Conflict);
+        let verify_persisted: Result<()> = async {
+            let persisted_device = mb
+                .get_device(&rec.public.device_key_pub)
+                .await?
+                .ok_or(Error::NotFound("persisted recovery device"))?;
+            let persisted_public = persisted_device.to_public()?;
+            persisted_public.verify()?;
+            let persisted_bundle = mb
+                .get_virtual_device(&rec.vdevice_id)
+                .await?
+                .ok_or(Error::NotFound("persisted recovery bundle"))?;
+            let (persisted_record, persisted_wrap) =
+                persisted_bundle.to_bundle_for_did(&self.did)?;
+            let persisted_member = mb
+                .get_epoch_member(current.seq(), &rec.public.device_key_pub)
+                .await?
+                .ok_or(Error::NotFound("persisted recovery member"))?
+                .to_record()?;
+            crate::epoch::verify_member(&current, &persisted_member, true)?;
+            if persisted_public != rec.public
+                || persisted_record != rec
+                || persisted_wrap.as_ref() != wrap.as_ref()
+                || persisted_member != member
+            {
+                return Err(Error::Conflict);
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(err) = verify_persisted {
+            let _ = mb.delete_virtual_device(&rec.vdevice_id).await;
+            return Err(err);
         }
         Ok(RecoverySetup {
             code,
@@ -457,6 +473,24 @@ impl Labyrinth {
             return Err(Error::Conflict);
         }
         let restored = virtual_device::open_with_share(&record, code, share, did)?;
+        let vdev_pub = restored.device.public();
+        if !vdev_pub.is_virtual {
+            return Err(Error::DeviceTampered);
+        }
+        vdev_pub.verify()?;
+        let stored_vdev = b
+            .mailbox
+            .get_device(&vdev_pub.device_key_pub)
+            .await?
+            .ok_or(Error::NotEpochMember)?;
+        let stored_vdev_pub = stored_vdev.to_public()?;
+        stored_vdev_pub.verify()?;
+        if !stored_vdev_pub.is_virtual
+            || stored_vdev.chat_binding.is_some()
+            || &stored_vdev_pub != vdev_pub
+        {
+            return Err(Error::DeviceTampered);
+        }
         let seq = restored.epoch.seq();
         let (id, start_record) = epoch_record(b.mailbox.as_ref(), seq).await?;
         let start = PendingEpoch::new(seq, *restored.epoch.root()).assign_id(id);
@@ -464,6 +498,13 @@ impl Labyrinth {
         start_record.public.verify(did, None)?;
         start_record.verify_revocations(did)?;
         verify_epoch_members_hash(b.mailbox.as_ref(), &start, &start_record.public).await?;
+        let start_member = b
+            .mailbox
+            .get_epoch_member(seq, &vdev_pub.device_key_pub)
+            .await?
+            .ok_or(Error::NotEpochMember)?
+            .to_record()?;
+        crate::epoch::verify_member(&start, &start_member, true)?;
         let reached = chain_forward_healing_squats(
             b.mailbox.as_ref(),
             b.directory.as_ref(),
@@ -477,8 +518,16 @@ impl Labyrinth {
         let mut cumulative_revoked = BTreeSet::new();
         for s in &reached {
             let (_, rec) = epoch_record(b.mailbox.as_ref(), s.seq).await?;
+            verify_public(s, &rec.public)?;
             rec.verify_revocations(did)?;
             verify_epoch_members_hash(b.mailbox.as_ref(), s, &rec.public).await?;
+            let epoch_member = b
+                .mailbox
+                .get_epoch_member(s.seq, &vdev_pub.device_key_pub)
+                .await?
+                .ok_or(Error::NotEpochMember)?
+                .to_record()?;
+            crate::epoch::verify_member(s, &epoch_member, true)?;
             cumulative_revoked.extend(rec.revocations.iter().map(|k| k.0));
         }
         if cumulative_revoked.contains(&restored.device.public().device_key_pub.0) {
@@ -525,6 +574,7 @@ impl Labyrinth {
             return Err(Error::Unattested);
         }
         let latest = reached.last().expect("non-empty");
+        let vdev_key = restored.device.public().device_key_pub;
         let (device, public, _) = virtual_device::enroll_from_virtual(&restored, latest)?;
         let audit = audit_epoch_stores(
             b.mailbox.as_ref(),
@@ -532,6 +582,7 @@ impl Labyrinth {
             did,
             latest,
             latest_public.is_genesis(),
+            &cumulative_revoked,
         )
         .await?;
         audit.verify_members_hash(latest.seq, &latest_public)?;
@@ -541,6 +592,27 @@ impl Labyrinth {
             .any(|x| x.reason == ExclusionReason::UnsignedRevocation)
         {
             return Err(Error::DeviceTampered);
+        }
+        // `prepare_restore_from_bundle` already verified `vdev_key`'s canonical `VirtualDevice`
+        // bundle, `Device` record, and `EpochMember` MACs across every reached epoch. Here we
+        // reject any virtual device that `audit_epoch_stores` found signed-revoked or missing
+        // from `latest`, while tolerating an unrelated hostile duplicate `virtualDevice` record
+        // (`InvalidRecoveryBundle`) that shares `vdev_key` without revoking it.
+        let vdev_active = audit.valid.iter().any(|v| {
+            v.record.device_key_pub == vdev_key
+                && v.public.is_virtual
+                && !v.revoked
+                && !cumulative_revoked.contains(&v.record.device_key_pub.0)
+        }) || (!cumulative_revoked.contains(&vdev_key.0)
+            && audit.excluded.iter().any(|e| {
+                e.device_key == Some(vdev_key)
+                    && matches!(
+                        e.reason,
+                        super::members::ExclusionReason::InvalidRecoveryBundle
+                    )
+            }));
+        if !vdev_active {
+            return Err(Error::NotEpochMember);
         }
         let mut evicted_revoked = Vec::new();
         for v in &audit.valid {
@@ -569,7 +641,7 @@ impl Labyrinth {
         if !cumulative_revoked.is_empty() {
             new_next.record.sign_revocations(
                 did,
-                &device.device_key,
+                &pending_next.mailbox_keys().sig_secret,
                 cumulative_revoked.iter().copied().map(XVerifyingKey),
             )?;
         }
@@ -685,6 +757,7 @@ impl Labyrinth {
         )
         .await?;
         let (_, current_epoch_rec) = epoch_record(b.mailbox.as_ref(), epoch.seq).await?;
+        verify_public(epoch, &current_epoch_rec.public)?;
         current_epoch_rec.verify_revocations(did)?;
         let mut cumulative_revoked: BTreeSet<[u8; 32]> =
             current_epoch_rec.revocations.iter().map(|k| k.0).collect();
@@ -695,6 +768,7 @@ impl Labyrinth {
             did,
             epoch,
             epoch_public.is_genesis(),
+            &cumulative_revoked,
         )
         .await?;
         audit.verify_members_hash(epoch.seq, &epoch_public)?;
@@ -732,7 +806,7 @@ impl Labyrinth {
         if !cumulative_revoked.is_empty() {
             new_next.record.sign_revocations(
                 did,
-                &device.device_key,
+                &pending_next.mailbox_keys().sig_secret,
                 cumulative_revoked.iter().copied().map(XVerifyingKey),
             )?;
         }

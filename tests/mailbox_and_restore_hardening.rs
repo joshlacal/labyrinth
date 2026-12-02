@@ -1427,10 +1427,10 @@ fn per_author_quarantine_isolates_corrupt_repos_timestamps_non_participants_and_
     );
     let _ = &mut carol;
 
-    // 3) `Dave` writes a batch containing an out-of-range timestamp (`(i64::MAX as u64) + 1`).
-    let dave_threads =
-        SpaceThreadStore::new(space_host.client(D), D).with_authority_did("did:plc:alice");
-    block_on(dave_threads.append_batch(&Batch {
+    // 3) `Dave` injects a batch containing an out-of-range timestamp (`(i64::MAX as u64) + 1`).
+    //    Honest `SpaceThreadStore::append_batch` rejects unsafe DAG-CBOR integers on write via
+    //    CID verification, so a hostile writer injects the raw record directly on the Space host.
+    let dave_batch = Batch {
         type_: nsid::BATCH.into(),
         thread_id: T.into(),
         items: vec![SealedMessageDef {
@@ -1444,8 +1444,14 @@ fn per_author_quarantine_isolates_corrupt_repos_timestamps_non_participants_and_
             redaction: None,
         }],
         created_at: "2026-11-13T00:00:00.000Z".into(),
-    }))
-    .unwrap();
+    };
+    space_host.tamper(
+        &conv_space,
+        D,
+        nsid::BATCH,
+        "0000000000000099-overflow-ts",
+        serde_json::to_value(&dave_batch).unwrap(),
+    );
     let _ = &mut dave;
 
     // 4) `Erin` writes 20 items repeating the SAME missing `mek_id` plus 25 items with

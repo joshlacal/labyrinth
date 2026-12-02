@@ -361,6 +361,7 @@ fn removed_attester_cannot_publish_an_ahead_head() {
         ChatDeviceKey {
             key: removed.0.verifying_key().to_bytes(),
             removed_at: Some(1),
+            device_id: None,
         },
     ]);
     let previous = MailboxKeys::derive(&[8; 32], 1);

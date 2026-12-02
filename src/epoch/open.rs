@@ -61,10 +61,11 @@ pub fn open_genesis_at(
     random(root.as_mut())?;
     let epoch = PendingEpoch::new(start_seq, *root);
     let members_hash = members_hash_for_devices(std::slice::from_ref(me.public()))?;
+    let mb_keys = epoch.mailbox_keys();
     let public = EpochPublic::sign(
         did,
         start_seq,
-        &epoch.mailbox_keys(),
+        &mb_keys,
         members_hash,
         None,
         None,
@@ -76,7 +77,7 @@ pub fn open_genesis_at(
         false,
         None,
     )];
-    let record = EpochRecord {
+    let mut record = EpochRecord {
         public,
         encrypted_prev_seq: None,
         encrypted_prev_root: None,
@@ -84,6 +85,7 @@ pub fn open_genesis_at(
         revocations: Vec::new(),
         revocations_sig: None,
     };
+    record.sign_revocations(did, &mb_keys.sig_secret, core::iter::empty())?;
     Ok((epoch, NewEpoch { record, members }))
 }
 
@@ -169,17 +171,18 @@ pub fn open_next_with_additions(
     let members_hash = members_hash_for_devices(&recipients)?;
 
     let prev_keys = prev.mailbox_keys();
+    let mb_keys = epoch.mailbox_keys();
     let public = EpochPublic::sign(
         did,
         seq,
-        &epoch.mailbox_keys(),
+        &mb_keys,
         members_hash,
         Some(prev_public.head),
         Some(&prev_keys.sig_secret),
         transport,
     )?;
     let data_key = epoch.data_key();
-    let record = EpochRecord {
+    let mut record = EpochRecord {
         public,
         encrypted_prev_seq: Some(aead::seal(
             &data_key,
@@ -191,6 +194,7 @@ pub fn open_next_with_additions(
         revocations: Vec::new(),
         revocations_sig: None,
     };
+    record.sign_revocations(did, &mb_keys.sig_secret, core::iter::empty())?;
 
     let auth_pub = auth.public();
     let aad = entropy_aad(seq);
@@ -265,17 +269,18 @@ pub fn open_next_enrolling(
     let members_hash = members_hash_for_devices(&recipients)?;
 
     let prev_keys = prev.mailbox_keys();
+    let mb_keys = epoch.mailbox_keys();
     let public = EpochPublic::sign(
         did,
         seq,
-        &epoch.mailbox_keys(),
+        &mb_keys,
         members_hash,
         Some(prev_public.head),
         Some(&prev_keys.sig_secret),
         transport,
     )?;
     let data_key = epoch.data_key();
-    let record = EpochRecord {
+    let mut record = EpochRecord {
         public,
         encrypted_prev_seq: Some(aead::seal(
             &data_key,
@@ -287,6 +292,7 @@ pub fn open_next_enrolling(
         revocations: Vec::new(),
         revocations_sig: None,
     };
+    record.sign_revocations(did, &mb_keys.sig_secret, core::iter::empty())?;
 
     let auth_pub = auth.public();
     let aad = entropy_aad(seq);

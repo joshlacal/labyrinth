@@ -14,7 +14,7 @@ use crate::message::{
 use crate::records::{Batch, BatchEntry, MekDistribution, OwnerBatch};
 use crate::store::{
     AuthorQuarantine, QuarantineReason, ServerOrder, Stored, TimeRange, VouchAt, keys_valid_for,
-    push_quarantine,
+    keys_valid_for_device, push_quarantine,
 };
 use crate::{Error, Result};
 
@@ -173,6 +173,87 @@ pub(super) enum OpenedSealed {
 }
 
 impl Labyrinth {
+    /// Determines whether `thread_id` requires `I13` sequencer receipts:
+    /// either the directory already serves a `sequencer_receipt_key` for `thread_id`,
+    /// or at least one non-quarantined participant's item in `sender_batches` /
+    /// `owner_batches` carries a cryptographically valid ES256 sequencer receipt.
+    pub(super) async fn compute_receipts_required(
+        &mut self,
+        thread_id: &str,
+        sender_batches: &[Stored<Batch>],
+        owner_batches: &[Stored<OwnerBatch>],
+    ) -> Result<bool> {
+        if self.receipt_required(thread_id).await? {
+            return Ok(true);
+        }
+        let mut dir_cache = ReadDirectoryCache::default();
+        let mut roster_membership: HashMap<String, bool> = HashMap::new();
+        let leaves_tracked = if !sender_batches.is_empty() {
+            dir_cache
+                .member_leaves(self.b.directory.as_ref(), thread_id, &self.did)
+                .await?
+                .is_some()
+        } else {
+            false
+        };
+
+        for b in sender_batches {
+            if b.value.thread_id != thread_id {
+                continue;
+            }
+            if leaves_tracked {
+                let is_member = if let Some(&m) = roster_membership.get(&b.author) {
+                    m
+                } else {
+                    let m = dir_cache
+                        .member_leaves(self.b.directory.as_ref(), thread_id, &b.author)
+                        .await?
+                        .is_some_and(|l| !l.is_empty());
+                    roster_membership.insert(b.author.clone(), m);
+                    m
+                };
+                if !is_member {
+                    continue;
+                }
+            }
+            let Ok(entries) = b.value.entries() else {
+                continue;
+            };
+            for entry in entries {
+                if let BatchEntry::Sealed(s) = entry
+                    && let Some(ref archived) = s.sequencer_receipt
+                    && self
+                        .verify_and_remember_receipt(thread_id, &archived.signed)
+                        .await
+                        .is_ok()
+                {
+                    return Ok(true);
+                }
+            }
+        }
+
+        for b in owner_batches {
+            if b.value.thread_id != thread_id {
+                continue;
+            }
+            let Ok(msgs) = b.value.to_messages() else {
+                continue;
+            };
+            for m in msgs {
+                if m.thread_id == thread_id
+                    && let Some(ref archived) = m.sequencer_receipt
+                    && self
+                        .verify_and_remember_receipt(thread_id, &archived.signed)
+                        .await
+                        .is_ok()
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// Read only this account's authenticated owner archive, without consulting
     /// a conversation Space that may no longer exist or admit this account.
     pub async fn load_owner_thread(&mut self, thread_id: &str) -> Result<ThreadHistory> {
@@ -183,20 +264,16 @@ impl Labyrinth {
             .list_owner_batches(thread_id, TimeRange::ALL)
             .await?;
         self.sync_store_writer_floors()?;
-        let receipts_required = self.receipt_required(thread_id).await?
-            || batches.iter().any(|batch| {
-                batch
-                    .value
-                    .items
-                    .iter()
-                    .any(|item| item.sequencer_receipt.is_some())
-            });
+        let receipts_required = self
+            .compute_receipts_required(thread_id, &[], &batches)
+            .await?;
         let mut history = ThreadHistory::default();
         let tombstones = self
             .open_owner_batches(
                 thread_id,
                 batches,
                 &|_, _| true,
+                None,
                 &mut history,
                 receipts_required,
             )
@@ -214,18 +291,17 @@ impl Labyrinth {
             order: None,
             value: batch,
         };
-        let receipts_required = self.receipt_required(&thread_id).await?
-            || stored
-                .value
-                .items
-                .iter()
-                .any(|item| item.sequencer_receipt.is_some());
+        let slice = vec![stored];
+        let receipts_required = self
+            .compute_receipts_required(&thread_id, &[], &slice)
+            .await?;
         let mut history = ThreadHistory::default();
         let tombstones = self
             .open_owner_batches(
                 &thread_id,
-                vec![stored],
+                slice,
                 &|_, _| true,
+                None,
                 &mut history,
                 receipts_required,
             )
@@ -262,26 +338,22 @@ impl Labyrinth {
             .list_owner_batches(thread_id, TimeRange::ALL)
             .await?;
         self.sync_store_writer_floors()?;
-        let receipts_required = self.receipt_required(thread_id).await?
-            || batches.iter().any(|batch| {
-                batch
-                    .value
-                    .items
-                    .iter()
-                    .any(|item| item.sequencer_receipt.is_some())
-            })
-            || owner.iter().any(|batch| {
-                batch
-                    .value
-                    .items
-                    .iter()
-                    .any(|item| item.sequencer_receipt.is_some())
-            });
-        let keep = |_: &str, ts: u64| range.contains(ts);
-        self.open_batches(thread_id, batches, &keep, &mut h, true, receipts_required)
+        let receipts_required = self
+            .compute_receipts_required(thread_id, &batches, &owner)
             .await?;
+        let keep = |_: &str, ts: u64| range.contains(ts);
+        self.open_batches(
+            thread_id,
+            batches,
+            &keep,
+            None,
+            &mut h,
+            true,
+            receipts_required,
+        )
+        .await?;
         let tombstones = self
-            .open_owner_batches(thread_id, owner, &keep, &mut h, receipts_required)
+            .open_owner_batches(thread_id, owner, &keep, None, &mut h, receipts_required)
             .await?;
         // An admitted Space is authoritative for message copies. Owner records
         // still contribute account-private tombstones, but must not reserve a
@@ -338,11 +410,13 @@ impl Labyrinth {
     /// [`finish`] earliest-admitted first. Malformed batches, unverifiable
     /// redactions, non-participant authors, out-of-range timestamps, and
     /// excessive MEK misses are isolated per author in `h.quarantined`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn open_batches(
         &mut self,
         thread_id: &str,
         mut batches: Vec<Stored<Batch>>,
         keep: Keep<'_>,
+        keep_id: Option<&(dyn Fn(&str) -> bool + Sync)>,
         h: &mut ThreadHistory,
         _strict: bool,
         receipts_required: bool,
@@ -435,6 +509,13 @@ impl Labyrinth {
                 }
             };
             for entry in items {
+                let entry_id = match &entry {
+                    BatchEntry::Sealed(s) => s.message_id.as_str(),
+                    BatchEntry::Redacted { message_id, .. } => message_id.as_str(),
+                };
+                if keep_id.is_some_and(|pred| !pred(entry_id)) {
+                    continue;
+                }
                 if matches!(&entry, BatchEntry::Sealed(s) if !keep(&s.message_id, s.timestamp)) {
                     continue;
                 }
@@ -587,6 +668,7 @@ impl Labyrinth {
         thread_id: &str,
         batches: Vec<Stored<OwnerBatch>>,
         keep: Keep<'_>,
+        keep_id: Option<&(dyn Fn(&str) -> bool + Sync)>,
         h: &mut ThreadHistory,
         receipts_required: bool,
     ) -> Result<Vec<Tombstone>> {
@@ -594,6 +676,9 @@ impl Labyrinth {
         for b in batches {
             for m in b.value.to_messages()? {
                 if m.thread_id != thread_id {
+                    continue;
+                }
+                if keep_id.is_some_and(|pred| !pred(&m.message_id)) {
                     continue;
                 }
                 let selected = keep(&m.message_id, m.timestamp);
@@ -771,11 +856,12 @@ impl Labyrinth {
 
             let issued_ms = u64::try_from(archived.signed.payload.issued_at_ms)
                 .map_err(|_| Error::Malformed("negative receipt issuedAtMs"))?;
-            let receipt_at = VouchAt::Server(ServerOrder {
+            let receipt_order = ServerOrder {
                 labyrinth_seq: archived.signed.payload.seq,
                 chat_seq: Some(archived.signed.payload.seq),
                 received_at_ms: issued_ms,
-            });
+            };
+            let receipt_at = VouchAt::Server(receipt_order);
             {
                 let leaves = dir_cache
                     .member_leaves(self.b.directory.as_ref(), thread_id, author)
@@ -796,6 +882,7 @@ impl Labyrinth {
                     author,
                     &s.mek_id,
                     issued_ms,
+                    Some(receipt_order),
                     missing_meks,
                     author_mek_misses,
                     quarantined,
@@ -838,6 +925,7 @@ impl Labyrinth {
                 author,
                 &s.mek_id,
                 s.timestamp,
+                None,
                 missing_meks,
                 author_mek_misses,
                 quarantined,
@@ -846,7 +934,7 @@ impl Labyrinth {
         open_sender(s, thread_id, &mek).map(OpenedSealed::Plain)
     }
 
-    async fn verify_original_sender_attestation(
+    pub(super) async fn verify_original_sender_attestation(
         &self,
         thread_id: &str,
         message_id: &str,
@@ -879,11 +967,6 @@ impl Labyrinth {
         {
             return Err(Error::BadSignature);
         }
-        attestation.verify(
-            thread_id,
-            message_id,
-            &archived.signed.payload.archive_commitment,
-        )?;
 
         let leaves = dir_cache
             .member_leaves(self.b.directory.as_ref(), thread_id, sender_did)
@@ -903,7 +986,27 @@ impl Labyrinth {
         let account_keys = dir_cache
             .device_keys(self.b.directory.as_ref(), sender_did)
             .await?;
-        if !keys_valid_for(account_keys, Some(&leaves), at)
+
+        // Verify the v2 attestation transcript first, falling back to legacy v1 while existing
+        // clients (`catbird-mls` / `catbird-mls-web`) still emit v1 attestations. In both cases,
+        // `keys_valid_for_device` below enforces strict `(sender_device_id, transport_pubkey)`
+        // binding so a sibling device cannot forge an attestation claiming another device ID.
+        if attestation
+            .verify(
+                thread_id,
+                message_id,
+                &archived.signed.payload.archive_commitment,
+            )
+            .is_err()
+        {
+            attestation.verify_v1_fallback(
+                thread_id,
+                message_id,
+                &archived.signed.payload.archive_commitment,
+            )?;
+        }
+
+        if !keys_valid_for_device(account_keys, Some(&leaves), sender_device_id, at)
             .contains(&attestation.sender_transport_public_key)
         {
             return Err(Error::BadSignature);
@@ -918,6 +1021,7 @@ impl Labyrinth {
         author: &str,
         mek_id: &[u8; 12],
         claim_ms: u64,
+        receipt_order: Option<ServerOrder>,
         missing_meks: &mut HashSet<[u8; 12]>,
         author_mek_misses: &mut HashMap<String, usize>,
         quarantined: &mut Vec<AuthorQuarantine>,
@@ -952,7 +1056,7 @@ impl Labyrinth {
                 .await?
             {
                 author_candidate_seen = true;
-                let at = VouchAt::of(c.order, claim_ms);
+                let at = VouchAt::of(c.order.or(receipt_order), claim_ms);
                 match self.open_mek_record(thread_id, &c, at).await {
                     Ok(m) => {
                         self.meks
@@ -972,7 +1076,7 @@ impl Labyrinth {
                 .await?;
             let other_candidate_seen = !candidates.is_empty();
             for c in candidates {
-                let at = VouchAt::of(c.order, claim_ms);
+                let at = VouchAt::of(c.order.or(receipt_order), claim_ms);
                 match self.open_mek_record(thread_id, &c, at).await {
                     Ok(m) => {
                         self.meks
@@ -998,7 +1102,7 @@ impl Labyrinth {
                 missing_meks.insert(*mek_id);
             }
             for c in candidates {
-                let at = VouchAt::of(c.order, claim_ms);
+                let at = VouchAt::of(c.order.or(receipt_order), claim_ms);
                 match self.open_mek_record(thread_id, &c, at).await {
                     Ok(m) => {
                         self.meks

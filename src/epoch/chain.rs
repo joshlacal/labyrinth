@@ -81,6 +81,7 @@ pub fn forward_chain(
 
     verify_public(&epoch, &record.public)?;
     record.public.verify(did, Some(prev_public))?;
+    record.verify_revocations(did)?;
     verify_member(&epoch, opened.my_member, my_is_virtual)?;
     let (back_seq, back_root) = decrypt_back_link(&epoch, record)?;
     if back_seq != prev.seq || back_root.as_slice() != prev.root() {

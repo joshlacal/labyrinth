@@ -169,7 +169,8 @@ fn directory_tracks_current_and_removed_devices() {
             ChatDeviceKey::current([2; 32]),
             ChatDeviceKey {
                 key: [1; 32],
-                removed_at: Some(500)
+                removed_at: Some(500),
+                device_id: None,
             }
         ]
     );

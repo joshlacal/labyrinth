@@ -135,6 +135,7 @@ fn make_space_client(
             key: t.transport_public_key(),
             joined_chat_seq: 1,
             removed_chat_seq: None,
+            device_id: None,
         }],
     );
     block_on(Labyrinth::initialize(

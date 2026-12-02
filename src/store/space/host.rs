@@ -1181,6 +1181,22 @@ impl SpaceRpc for SpaceClient {
         did: &str,
         cid: &str,
     ) -> core::result::Result<Vec<u8>, SpaceError> {
+        self.get_blob_bounded(
+            space,
+            did,
+            cid,
+            crate::attachment::MAX_ATTACHMENT_BLOB_BYTES,
+        )
+        .await
+    }
+
+    async fn get_blob_bounded(
+        &self,
+        space: &str,
+        did: &str,
+        cid: &str,
+        max_bytes: usize,
+    ) -> core::result::Result<Vec<u8>, SpaceError> {
         let s = self.host.s.lock().unwrap();
         self.check_space_access(&s, space, Some(did), false)?;
         let blob = s
@@ -1188,7 +1204,16 @@ impl SpaceRpc for SpaceClient {
             .get(&(did.to_owned(), cid.to_owned()))
             .ok_or_else(|| err(404, "BlobNotFound", cid))?;
         match &blob.visibility {
-            BlobVisibility::SpaceScoped(spaces) if spaces.contains(space) => Ok(blob.bytes.clone()),
+            BlobVisibility::SpaceScoped(spaces) if spaces.contains(space) => {
+                if blob.bytes.len() > max_bytes {
+                    return Err(err(
+                        502,
+                        "ResponseTooLarge",
+                        format!("space response exceeds {max_bytes} bytes"),
+                    ));
+                }
+                Ok(blob.bytes.clone())
+            }
             _ => Err(err(404, "BlobNotFound", cid)),
         }
     }

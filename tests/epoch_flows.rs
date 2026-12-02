@@ -264,8 +264,15 @@ fn recovery_from_virtual_device_with_typos() {
 
     // Create the virtual device at epoch 2.
     let code = RecoveryCode::generate().unwrap();
-    let (vrec, vmember) =
-        virtual_device::create(DID, &code, &a, &epochs[2], Mechanism::Code).unwrap();
+    let (vrec, vmember) = virtual_device::create_at(
+        DID,
+        &code,
+        &a,
+        &epochs[2],
+        Mechanism::Code,
+        "2026-11-01T00:00:00.000Z",
+    )
+    .unwrap();
     b.register(&vrec.public);
     b.members[2].push(vmember);
 

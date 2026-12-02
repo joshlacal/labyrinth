@@ -222,6 +222,7 @@ impl Labyrinth {
             space_readable: true,
             ..ThreadHistory::default()
         };
+        self.seed_store_writer_floors();
         let batches = self.readable_quarantined(
             &mut h,
             self.b
@@ -234,25 +235,15 @@ impl Labyrinth {
             .mailbox
             .list_owner_batches(thread_id, TimeRange::ALL)
             .await?;
-        let receipts_required = self.receipt_required(thread_id).await?
-            || batches.iter().any(|batch| {
-                batch
-                    .value
-                    .items
-                    .iter()
-                    .any(|item| item.sequencer_receipt.is_some())
-            })
-            || owner_batches.iter().any(|batch| {
-                batch
-                    .value
-                    .items
-                    .iter()
-                    .any(|item| item.sequencer_receipt.is_some())
-            });
+        self.sync_store_writer_floors()?;
+        let receipts_required = self
+            .compute_receipts_required(thread_id, &batches, &owner_batches)
+            .await?;
         self.open_batches(
             thread_id,
             batches,
             &|_, _| true,
+            None,
             &mut h,
             false,
             receipts_required,
@@ -264,6 +255,7 @@ impl Labyrinth {
                 thread_id,
                 owner_batches,
                 &|_, _| true,
+                None,
                 &mut owner,
                 receipts_required,
             )
@@ -289,11 +281,24 @@ impl Labyrinth {
                     .or_insert(m.timestamp);
             }
         }
-        let mut archived: HashSet<(String, Vec<u8>)> = owner
-            .messages
-            .iter()
-            .map(|m| (m.message_id.clone(), m.frame.clone()))
-            .collect();
+        type CopyIdentity = (
+            String,
+            Vec<u8>,
+            Option<String>,
+            Option<[u8; 32]>,
+            Option<crate::message::ArchivedReceipt>,
+        );
+        let copy_identity = |m: &super::read::LoadedMessage| -> CopyIdentity {
+            (
+                m.message_id.clone(),
+                m.frame.clone(),
+                m.sender.clone(),
+                m.frame_nonce,
+                m.archived_receipt.clone(),
+            )
+        };
+        let mut archived: HashSet<CopyIdentity> =
+            owner.messages.iter().map(copy_identity).collect();
         h.messages.append(&mut owner.messages);
         finish(&mut h, &tombstones);
 
@@ -311,7 +316,7 @@ impl Labyrinth {
         }
         let mut n = 0;
         for m in h.messages {
-            let key = (m.message_id, m.frame);
+            let key = copy_identity(&m);
             if archived.contains(&key) {
                 continue;
             }
@@ -320,28 +325,28 @@ impl Labyrinth {
                     epoch.root(),
                     epoch.seq,
                     thread_id,
-                    &key.0,
+                    &m.message_id,
                     m.timestamp,
                     frame_nonce,
-                    &key.1,
+                    &m.frame,
                     receipt,
                 )?,
                 (_, _, Some(author)) if author.starts_with("did:") => seal_owner_attributed(
                     epoch.root(),
                     epoch.seq,
                     thread_id,
-                    &key.0,
+                    &m.message_id,
                     m.timestamp,
                     author,
-                    &key.1,
+                    &m.frame,
                 )?,
                 _ => seal_owner(
                     epoch.root(),
                     epoch.seq,
                     thread_id,
-                    &key.0,
+                    &m.message_id,
                     m.timestamp,
-                    &key.1,
+                    &m.frame,
                 )?,
             };
             self.queue_owner(thread_id, sealed).await?;

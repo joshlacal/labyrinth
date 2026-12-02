@@ -342,16 +342,21 @@ impl Labyrinth {
                     crate::store::canonical_writer_floor_space(&space),
                     author.clone(),
                 );
+                // Compare each store against the client's persisted floor before this sync so an
+                // untouched sibling store's older cached rev is not misclassified as a rollback
+                // against the other store's freshly advanced rev.
+                if let Some(pinned) = self.writer_floors.get(&key)
+                    && offered.as_str() < pinned.as_str()
+                {
+                    return Err(Error::WriterRollback {
+                        space,
+                        author,
+                        pinned_rev: pinned.clone(),
+                        offered_rev: offered,
+                    });
+                }
                 match merged.get(&key) {
-                    Some(pinned) if offered.as_str() < pinned.as_str() => {
-                        return Err(Error::WriterRollback {
-                            space,
-                            author,
-                            pinned_rev: pinned.clone(),
-                            offered_rev: offered,
-                        });
-                    }
-                    Some(pinned) if offered.as_str() == pinned.as_str() => {}
+                    Some(existing) if offered.as_str() <= existing.as_str() => {}
                     Some(_) => {
                         merged.insert(key, offered);
                     }
@@ -789,16 +794,27 @@ impl Labyrinth {
                 let leaves = self.b.directory.member_device_keys(t, did).await?;
                 Ok(keys_valid_for(&keys, leaves.as_deref(), VouchAt::Server(o)))
             }
-            (Some(t), other) => {
+            (Some(t), VouchAt::Current) => {
+                let leaves = self.b.directory.member_device_keys(t, did).await?;
+                Ok(keys_valid_for(&keys, leaves.as_deref(), VouchAt::Current))
+            }
+            (Some(t), VouchAt::SenderClaim(claim_ms)) => {
                 let leaves = self.b.directory.member_device_keys(t, did).await?;
                 let filtered: Vec<_> = match leaves {
                     Some(ref l) => keys
                         .into_iter()
-                        .filter(|k| l.iter().any(|m| m.key == k.key))
+                        .filter(|k| {
+                            l.iter()
+                                .any(|m| m.key == k.key && m.removed_chat_seq.is_none())
+                        })
                         .collect(),
                     None => keys,
                 };
-                Ok(keys_valid_for(&filtered, None, other))
+                Ok(keys_valid_for(
+                    &filtered,
+                    None,
+                    VouchAt::SenderClaim(claim_ms),
+                ))
             }
             (None, VouchAt::Server(mut o)) => {
                 o.chat_seq = None;

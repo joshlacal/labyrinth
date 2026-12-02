@@ -66,14 +66,33 @@ impl Http {
 
     fn finish(
         res: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+        max_bytes: usize,
     ) -> Result<Vec<u8>, SpaceError> {
+        use std::io::Read as _;
         let mut res = res.map_err(|e| SpaceError {
             status: 0,
             error: None,
             message: Some(e.to_string()),
         })?;
         let status = res.status().as_u16();
-        let body = res.body_mut().read_to_vec().unwrap_or_default();
+        let cap = (max_bytes as u64).saturating_add(1);
+        let mut body = Vec::new();
+        res.body_mut()
+            .as_reader()
+            .take(cap)
+            .read_to_end(&mut body)
+            .map_err(|e| SpaceError {
+                status,
+                error: None,
+                message: Some(e.to_string()),
+            })?;
+        if body.len() > max_bytes {
+            return Err(SpaceError::named(
+                502,
+                "ResponseTooLarge",
+                format!("space response exceeds {max_bytes} bytes"),
+            ));
+        }
         if status < 300 {
             return Ok(body);
         }
@@ -85,7 +104,12 @@ impl Http {
         })
     }
 
-    fn query_sync(&self, nsid: &str, params: &[(&str, String)]) -> Result<Vec<u8>, SpaceError> {
+    fn query_sync_bounded(
+        &self,
+        nsid: &str,
+        params: &[(&str, String)],
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, SpaceError> {
         let mut req = self
             .agent
             .get(format!("{}/xrpc/{nsid}", self.base))
@@ -93,17 +117,31 @@ impl Http {
         for (k, v) in params {
             req = req.query(*k, v);
         }
-        Self::finish(req.call())
+        Self::finish(req.call(), max_bytes)
     }
 
-    fn procedure_sync(&self, nsid: &str, payload: &[u8]) -> Result<Vec<u8>, SpaceError> {
+    fn query_sync(&self, nsid: &str, params: &[(&str, String)]) -> Result<Vec<u8>, SpaceError> {
+        self.query_sync_bounded(nsid, params, 16 * 1024 * 1024)
+    }
+
+    fn procedure_sync_bounded(
+        &self,
+        nsid: &str,
+        payload: &[u8],
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, SpaceError> {
         Self::finish(
             self.agent
                 .post(format!("{}/xrpc/{nsid}", self.base))
                 .header("authorization", format!("Bearer {}", self.jwt))
                 .header("content-type", "application/json")
                 .send(payload),
+            max_bytes,
         )
+    }
+
+    fn procedure_sync(&self, nsid: &str, payload: &[u8]) -> Result<Vec<u8>, SpaceError> {
+        self.procedure_sync_bounded(nsid, payload, 256 * 1024)
     }
 }
 
@@ -113,8 +151,26 @@ impl SpaceRpc for Http {
         self.query_sync(nsid, params)
     }
 
+    async fn query_bounded(
+        &self,
+        nsid: &str,
+        params: &[(&str, String)],
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, SpaceError> {
+        self.query_sync_bounded(nsid, params, max_bytes)
+    }
+
     async fn procedure(&self, nsid: &str, payload: &[u8]) -> Result<Vec<u8>, SpaceError> {
         self.procedure_sync(nsid, payload)
+    }
+
+    async fn procedure_bounded(
+        &self,
+        nsid: &str,
+        payload: &[u8],
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, SpaceError> {
+        self.procedure_sync_bounded(nsid, payload, max_bytes)
     }
 }
 

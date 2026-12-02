@@ -176,78 +176,95 @@ pub struct EpochRecord {
     pub opened_by: XVerifyingKey,
     /// Canonical sorted cumulative set of evicted device keys bound to this epoch.
     pub revocations: Vec<XVerifyingKey>,
-    /// XEdDSA signature by `opened_by` over `(did, seq, head, revocations)`.
+    /// XEdDSA signature under `public.keys.sig` over `("epoch_revocations_v2:", did, seq, head, opened_by, revocations)`.
     pub revocations_sig: Option<[u8; 64]>,
 }
 
-const EPOCH_REVOCATIONS_PREFIX: &str = "catbird.labyrinth.epoch_revocations_v1:";
+const EPOCH_REVOCATIONS_PREFIX_V2: &[u8] = b"catbird.labyrinth.epoch_revocations_v2:";
+const MAX_EPOCH_REVOCATIONS: usize = 256;
 
-fn epoch_revocations_message(
+fn epoch_revocations_message_v2(
     did: &str,
     seq: u64,
     head: &[u8; 32],
+    opened_by: &XVerifyingKey,
     revocations: &[XVerifyingKey],
-) -> Vec<u8> {
-    let mut out = format!(
-        "{EPOCH_REVOCATIONS_PREFIX}{did}:{seq}:{}:",
-        hex::encode(head)
-    )
-    .into_bytes();
-    out.reserve(revocations.len() * 32);
+) -> Result<Vec<u8>> {
+    let did_len = u32::try_from(did.len()).map_err(|_| Error::Malformed("did too long"))?;
+    let rev_count =
+        u32::try_from(revocations.len()).map_err(|_| Error::Malformed("too many revocations"))?;
+    let mut out = Vec::with_capacity(
+        EPOCH_REVOCATIONS_PREFIX_V2.len()
+            + 4
+            + did.len()
+            + 8
+            + 32
+            + 32
+            + 4
+            + revocations.len() * 32,
+    );
+    out.extend_from_slice(EPOCH_REVOCATIONS_PREFIX_V2);
+    out.extend_from_slice(&did_len.to_be_bytes());
+    out.extend_from_slice(did.as_bytes());
+    out.extend_from_slice(&seq.to_be_bytes());
+    out.extend_from_slice(head);
+    out.extend_from_slice(&opened_by.0);
+    out.extend_from_slice(&rev_count.to_be_bytes());
     for k in revocations {
         out.extend_from_slice(&k.0);
     }
-    out
+    Ok(out)
 }
 
 impl EpochRecord {
-    /// Attaches a canonical sorted revocation set signed by `opener` (`opened_by`).
+    /// Attaches a canonical sorted revocation set (including empty) unconditionally
+    /// signed under `epoch_sig_key` (`public.keys.sig`), binding `opened_by` and `revocations`
+    /// to `public.head`.
     pub fn sign_revocations(
         &mut self,
         did: &str,
-        opener: &XSigningKey,
+        epoch_sig_key: &XSigningKey,
         revoked: impl IntoIterator<Item = XVerifyingKey>,
     ) -> Result<()> {
-        if opener.public() != self.opened_by {
-            return Err(Error::Malformed("epoch opener mismatch"));
+        if epoch_sig_key.public() != self.public.keys.sig {
+            return Err(Error::Malformed("epoch signing key mismatch"));
         }
         let mut list: Vec<XVerifyingKey> = revoked.into_iter().collect();
         list.sort_unstable_by_key(|a| a.0);
         list.dedup_by(|a, b| a.0 == b.0);
-        if list.is_empty() {
-            self.revocations.clear();
-            self.revocations_sig = None;
-            return Ok(());
+        if list.len() > MAX_EPOCH_REVOCATIONS {
+            return Err(Error::Malformed("too many revocations"));
         }
-        let sig = opener.sign(&epoch_revocations_message(
+        let msg = epoch_revocations_message_v2(
             did,
             self.public.seq,
             &self.public.head,
+            &self.opened_by,
             &list,
-        ))?;
+        )?;
+        let sig = epoch_sig_key.sign(&msg)?;
         self.revocations = list;
         self.revocations_sig = Some(sig);
         Ok(())
     }
 
-    /// Verifies canonical ordering and `opened_by` signature on `revocations`.
+    /// Verifies canonical ordering and the `public.keys.sig` v2 signature binding
+    /// `(did, seq, head, opened_by, revocations)`. Missing `revocations_sig` always fails.
     pub fn verify_revocations(&self, did: &str) -> Result<()> {
-        if !self.revocations.windows(2).all(|w| w[0].0 < w[1].0) {
+        if self.revocations.len() > MAX_EPOCH_REVOCATIONS
+            || !self.revocations.windows(2).all(|w| w[0].0 < w[1].0)
+        {
             return Err(Error::Malformed("unsorted epoch revocations"));
         }
-        match (&self.revocations.is_empty(), &self.revocations_sig) {
-            (true, None) => Ok(()),
-            (false, None) => Err(Error::BadSignature),
-            (_, Some(sig)) => self.opened_by.verify(
-                &epoch_revocations_message(
-                    did,
-                    self.public.seq,
-                    &self.public.head,
-                    &self.revocations,
-                ),
-                sig,
-            ),
-        }
+        let sig = self.revocations_sig.as_ref().ok_or(Error::BadSignature)?;
+        let msg = epoch_revocations_message_v2(
+            did,
+            self.public.seq,
+            &self.public.head,
+            &self.opened_by,
+            &self.revocations,
+        )?;
+        self.public.keys.sig.verify(&msg, sig)
     }
 }
 

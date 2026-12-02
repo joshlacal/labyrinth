@@ -91,10 +91,24 @@ impl Audit {
     }
 }
 
+pub(super) fn verified_physical_member_keys(
+    epoch: &EpochSecret,
+    raw_members: &[crate::records::EpochMember],
+) -> BTreeSet<[u8; 32]> {
+    raw_members
+        .iter()
+        .filter_map(|raw| raw.to_record().ok())
+        .filter(|rec| verify_member(epoch, rec, false).is_ok())
+        .map(|rec| rec.device_key_pub.0)
+        .collect()
+}
+
 pub(super) fn valid_revoker_keys(
     did: &str,
     devices: &[Device],
-    known_transport_keys: &BTreeSet<[u8; 32]>,
+    current_transport_keys: &BTreeSet<[u8; 32]>,
+    epoch_physical_members: &BTreeSet<[u8; 32]>,
+    revoked: &BTreeSet<[u8; 32]>,
 ) -> BTreeSet<[u8; 32]> {
     let mut out = BTreeSet::new();
     for d in devices {
@@ -105,11 +119,16 @@ pub(super) fn valid_revoker_keys(
         if public.is_virtual || public.verify().is_err() {
             continue;
         }
+        if !epoch_physical_members.contains(&public.device_key_pub.0)
+            || revoked.contains(&public.device_key_pub.0)
+        {
+            continue;
+        }
         let bound = d
             .chat_binding()
             .ok()
             .flatten()
-            .filter(|b| known_transport_keys.contains(&b.transport_public_key))
+            .filter(|b| current_transport_keys.contains(&b.transport_public_key))
             .is_some_and(|b| b.verify(did, &public.device_key_pub).is_ok());
         if bound {
             out.insert(public.device_key_pub.0);
@@ -289,16 +308,30 @@ pub(super) async fn audit_epoch_stores(
     did: &str,
     epoch: &EpochSecret,
     is_genesis: bool,
+    extra_revoked: &BTreeSet<[u8; 32]>,
 ) -> Result<Audit> {
+    let (_, ep_rec) = super::epochs::epoch_record(mb, epoch.seq).await?;
+    crate::epoch::verify_public(epoch, &ep_rec.public)?;
+    ep_rec.verify_revocations(did)?;
+    let mut combined_revoked = extra_revoked.clone();
+    combined_revoked.extend(ep_rec.revocations.iter().map(|k| k.0));
+
     let all_transport = dir.device_transport_keys(did).await?;
     let current: BTreeSet<[u8; 32]> = all_transport
         .iter()
         .filter(|k| k.is_current())
         .map(|k| k.key)
         .collect();
-    let known_transport: BTreeSet<[u8; 32]> = all_transport.into_iter().map(|k| k.key).collect();
     let all_devices = mb.list_devices().await?;
-    let valid_revokers = valid_revoker_keys(did, &all_devices, &known_transport);
+    let raw_members = mb.list_epoch_members(epoch.seq).await?;
+    let epoch_physical = verified_physical_member_keys(epoch, &raw_members);
+    let valid_revokers = valid_revoker_keys(
+        did,
+        &all_devices,
+        &current,
+        &epoch_physical,
+        &combined_revoked,
+    );
     let (bundles, saw_unkeyed_malformed_bundle) =
         index_virtual_bundles(did, mb.list_virtual_device_records().await?);
     let mut out = Audit {
@@ -307,7 +340,7 @@ pub(super) async fn audit_epoch_stores(
         initial_publics: Vec::new(),
     };
     let mut seen = BTreeSet::new();
-    for raw in mb.list_epoch_members(epoch.seq).await? {
+    for raw in raw_members {
         let Ok(record) = raw.to_record() else {
             let device_key = raw.device_key_pubkey.array("key").ok().map(XVerifyingKey);
             out.excluded.push(ExcludedMember {
@@ -371,12 +404,14 @@ impl Labyrinth {
         } else {
             self.epoch_record(epoch.seq).await?.1.public.is_genesis()
         };
+        let all_revoked = self.all_revoked_keys();
         audit_epoch_stores(
             self.b.mailbox.as_ref(),
             self.b.directory.as_ref(),
             &self.did,
             epoch,
             is_genesis,
+            &all_revoked,
         )
         .await
     }
@@ -388,11 +423,22 @@ impl Labyrinth {
     /// in the same epoch without a rotation. A dropped chat binding is a
     /// legitimate exclusion and passes.
     pub(super) fn check_not_tampered(&self, seq: u64, audit: &Audit) -> Result<()> {
+        self.check_not_tampered_with_revoked(seq, audit, &BTreeSet::new())
+    }
+
+    pub(super) fn check_not_tampered_with_revoked(
+        &self,
+        seq: u64,
+        audit: &Audit,
+        chain_revoked: &BTreeSet<[u8; 32]>,
+    ) -> Result<()> {
         if self.verified.0 != seq {
             return Ok(());
         }
         let tampered = audit.excluded.iter().any(|x| {
             !matches!(x.reason, ExclusionReason::ChatDeviceNotCurrent)
+                && !(x.reason == ExclusionReason::UnsignedRevocation
+                    && x.device_key.is_some_and(|k| chain_revoked.contains(&k.0)))
                 && x.device_key.is_some_and(|k| self.verified.1.contains(&k.0))
         });
         let all_revoked = self.all_revoked_keys();
@@ -446,21 +492,37 @@ impl Labyrinth {
     /// rotated it out of `self.latest`, preventing a pre-marked `device`
     /// record from bypassing epoch rotation.
     pub async fn devices_bound_to(&self, chat_key: &[u8; 32]) -> Result<Vec<XVerifyingKey>> {
+        let epoch = self
+            .epochs
+            .get(&self.latest)
+            .ok_or(Error::NotFound("epoch"))?;
+        let (_, latest_rec) =
+            super::epochs::epoch_record(self.b.mailbox.as_ref(), self.latest).await?;
+        crate::epoch::verify_public(epoch, &latest_rec.public)?;
+        latest_rec.verify_revocations(&self.did)?;
+        let mut combined_revoked = self.all_revoked_keys();
+        combined_revoked.extend(latest_rec.revocations.iter().map(|k| k.0));
+
         let all_devices = self.b.mailbox.list_devices().await?;
-        let known_transport: BTreeSet<[u8; 32]> = self
+        let current_transport: BTreeSet<[u8; 32]> = self
             .b
             .directory
             .device_transport_keys(&self.did)
             .await?
             .into_iter()
+            .filter(|k| k.is_current())
             .map(|k| k.key)
             .collect();
-        let valid_revokers = valid_revoker_keys(&self.did, &all_devices, &known_transport);
-        let active_in_latest: BTreeSet<[u8; 32]> = self
-            .b
-            .mailbox
-            .list_epoch_members(self.latest)
-            .await?
+        let raw_members = self.b.mailbox.list_epoch_members(self.latest).await?;
+        let epoch_physical = verified_physical_member_keys(epoch, &raw_members);
+        let valid_revokers = valid_revoker_keys(
+            &self.did,
+            &all_devices,
+            &current_transport,
+            &epoch_physical,
+            &combined_revoked,
+        );
+        let active_in_latest: BTreeSet<[u8; 32]> = raw_members
             .into_iter()
             .filter_map(|m| m.device_key_pubkey.array::<32>("key").ok())
             .collect();

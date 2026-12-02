@@ -44,7 +44,7 @@ pub fn compute_archive_commitment(
 }
 
 /// Unsigned payload of a v2 sequencer receipt (`I13`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SequencerReceiptPayload {
     pub sequencer_did: String,
     pub conversation_id: String,
@@ -148,7 +148,7 @@ impl SequencerReceiptPayload {
 }
 
 /// Signed v2 ES256 sequencer receipt (`I13`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SignedSequencerReceipt {
     pub payload: SequencerReceiptPayload,
     pub key_id: String,
