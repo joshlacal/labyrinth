@@ -2,7 +2,7 @@
 
 This page says what Labyrinth is meant to protect, against whom, and what it leaves visible. Every claim points to the section of the [protocol profile](../reference/SPEC.md) that defines it. Where the protocol has a known weakness, it is listed here rather than left for a reader to find.
 
-> Labyrinth is an **unaudited pre-GA draft**. The properties below are design goals that the code implements and that the test suite exercises; they have not been confirmed by an independent audit, and the in-repository review notes record open findings.
+> Labyrinth ships in **Catbird 1.0 (Spaces Public Beta)** and has **not yet undergone an independent external audit**. The properties below are design goals that the code implements and that the test suite exercises; they have not been confirmed by an independent audit, and the in-repository review notes record open findings.
 
 ## Goals
 
