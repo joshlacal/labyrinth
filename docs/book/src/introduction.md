@@ -4,7 +4,7 @@ Catbird's chat is end-to-end encrypted with MLS (the Messaging Layer Security pr
 
 **Labyrinth** fills that gap. It is a Rust implementation of Meta's *Labyrinth Encrypted Message Storage Protocol*, version 1.1, adapted for Catbird's MLS chat on AT Protocol. It keeps an encrypted archive of chat history that only the account's own enrolled devices, or a recovery method the user set up, can open. The servers that store the archive see ciphertext and some metadata, which [the security model](overview/security-model.md) lists exactly.
 
-> **Status: pre-GA draft.** Nothing here has been independently audited. Wire formats, record lexicons and the public API may still change, and the crate is not published to crates.io. The in-repository status notes (dated 2026-11-07) record that the independent review of the current archive work had failed and a fourth fix round was in progress. Do not rely on Labyrinth to protect real data yet.
+> **Status: Catbird 1.0 Spaces Public Beta (unaudited).** Labyrinth ships in Catbird 1.0 alongside OpenMLS `0.10.0-rc.1` (`0x0010`), backing up `I13` receipt-bound chat history into AT Protocol Spaces. It has not yet been independently audited by an external third party.
 >
 > We do **not** claim wire compatibility with Meta's Messenger implementation. Meta publishes no test vectors; ours are in `tests/vectors/`.
 

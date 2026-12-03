@@ -8,7 +8,7 @@ Rust API documentation: <https://joshlacal.github.io/labyrinth/> (rustdoc, rebui
 
 MLS keeps chat messages end-to-end encrypted in transit, but it does not give a new or restored device the conversation's history. Labyrinth adds an encrypted per-account *mailbox* of key material (devices, epochs, recovery bundles) and an encrypted archive of messages that only the account's enrolled devices, or a recovery code, can open. Both live in atproto Spaces, which see only ciphertext: the mailbox in the account's personal Space, and history in each conversation's Space. Catbird's `mls-ds` delivery service stores no Labyrinth content. It is only the directory and sequencer (`docs/MLSDS_BACKEND.md`).
 
-**Status: pre-GA draft.** Nothing here has been audited, the wire formats and lexicons may still change, and the crate is not published. Do not rely on it to protect real data yet. The bookmark `clean-slate-2026-10-31` holds R0 (`6462096a`). The Task 4 archive work on top of it (latest reviewed cut `276c0972`) is unsealed. Its independent R3 review failed, and Fix Round 4 is in progress; see `docs/SPACE_CONVERSATIONS.md` and `docs/DECISIONS.md`.
+**Status: Catbird 1.0 Spaces Public Beta (unaudited).** Labyrinth powers encrypted message-history backup and multi-device recovery across Catbird 1.0 (`catbird-mls` and `CatbirdMLSCore v1.5.29`), storing `I13` receipt-bound ciphertext in AT Protocol Spaces with 40-character `GF(32)` recovery codes, Passkey PRF wrapping, and 6-digit `CPace + ML-KEM-768` device pairing. The crate is not published to crates.io and has not yet undergone an external third-party cryptographic audit; see `docs/SPACE_CONVERSATIONS.md` and `docs/DECISIONS.md`.
 
 ## Catbird profile vs. Messenger
 
