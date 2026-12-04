@@ -1,23 +1,16 @@
-name: Publish rustdoc
+name: Standalone rustdoc preview
 
-# Builds the rustdoc API site (scripts/build-docs-site.sh) and serves it with
-# GitHub Pages at https://joshlacal.github.io/labyrinth/.
-#
-# Pull requests build the site but never deploy it. Needs Settings > Pages >
-# Build and deployment > Source set to "GitHub Actions".
-
+# The Docs workflow publishes the combined book and API site. Run this
+# workflow manually to download a standalone API preview.
 'on':
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: rustdoc-pages-${{ github.event_name == 'pull_request' && github.ref || 'deploy' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: rustdoc-preview-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-site:
@@ -58,30 +51,9 @@ jobs:
         shell: bash
         working-directory: labyrinth
         run: scripts/build-docs-site.sh
-      - name: Package the site for GitHub Pages
-        shell: bash
-        run: |
-          set -euo pipefail
-          # GitHub Pages takes one tar file in an artifact named github-pages.
-          tar -cf "$RUNNER_TEMP/artifact.tar" -C "labyrinth/_site" .
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: github-pages
-          path: ${{ runner.temp }}/artifact.tar
+          name: rustdoc-preview
+          path: labyrinth/_site/
           retention-days: 1
           if-no-files-found: error
-
-  deploy:
-    name: Deploy to GitHub Pages
-    if: github.event_name != 'pull_request'
-    needs: build-site
-    runs-on: ubuntu-24.04
-    permissions:
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - id: deployment
-        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
