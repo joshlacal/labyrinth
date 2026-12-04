@@ -231,14 +231,9 @@ fn publish_failure_after_epoch_zero_keeps_the_client() {
             .is_none()
     );
     assert_eq!(lab.pending_directory_epoch(), Some(0));
-    // The mailbox's own publish still went through.
-    assert_eq!(
-        block_on(net.directory().latest(ALICE))
-            .unwrap()
-            .unwrap()
-            .seq,
-        0
-    );
+    // A genesis the publisher has not taken is not copied to the mailbox's
+    // public snapshot: that copy is create-only and would hold epoch 0 for good.
+    assert!(block_on(net.directory().latest(ALICE)).unwrap().is_none());
 
     // The client is whole: retry the publish and keep going.
     pub_down.set(false);
@@ -410,15 +405,12 @@ fn two_source_newer_head_supersedes_pending_before_revocation_sync() {
     ))
     .unwrap();
     let epoch_zero = stale.latest_public().unwrap();
-    block_on(
-        net.ds_publisher(ALICE)
-            .publish(&MailboxKeysRecord::from_public(
-                &epoch_zero,
-                None,
-                "2026-11-06T00:00:00Z".into(),
-            )),
-    )
-    .unwrap();
+    // Both directories take epoch 0 behind the client's back, so its own
+    // publication is still pending.
+    let epoch_zero_record =
+        MailboxKeysRecord::from_public(&epoch_zero, None, "2026-11-06T00:00:00Z".into());
+    block_on(net.ds_publisher(ALICE).publish(&epoch_zero_record)).unwrap();
+    block_on(net.mailbox(ALICE).publish_mailbox_keys(&epoch_zero_record)).unwrap();
 
     let stale_key = stale.device_public().device_key_pub;
     let mut responder = stale.otc_offer().unwrap();
@@ -456,15 +448,12 @@ fn two_source_agreed_newer_fork_does_not_clear_pending_publication() {
     ))
     .unwrap();
     let epoch_zero = stale.latest_public().unwrap();
-    block_on(
-        net.ds_publisher(ALICE)
-            .publish(&MailboxKeysRecord::from_public(
-                &epoch_zero,
-                None,
-                "2026-11-06T00:00:00Z".into(),
-            )),
-    )
-    .unwrap();
+    // Both directories take epoch 0 behind the client's back, so its own
+    // publication is still pending.
+    let epoch_zero_record =
+        MailboxKeysRecord::from_public(&epoch_zero, None, "2026-11-06T00:00:00Z".into());
+    block_on(net.ds_publisher(ALICE).publish(&epoch_zero_record)).unwrap();
+    block_on(net.mailbox(ALICE).publish_mailbox_keys(&epoch_zero_record)).unwrap();
 
     let mut responder = stale.otc_offer().unwrap();
     let typed = responder.code().as_str().to_owned();

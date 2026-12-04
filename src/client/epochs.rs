@@ -734,8 +734,23 @@ impl Labyrinth {
 
     /// Publishes a new epoch to the mailbox and every extra publisher.
     /// Every destination is tried; the first failure is returned.
+    ///
+    /// A genesis (epoch 0, or the restart after a purge) is the exception: it
+    /// goes to the extra publishers first and stops at the first refusal. The
+    /// mailbox copy is the public per-epoch snapshot, which is create-only.
+    /// Written before `mls-ds` has taken the head, the snapshot of a genesis
+    /// that is then refused and abandoned would hold that epoch number on the
+    /// PDS for good, and no later genesis at that number could match it
+    /// ([`Error::DirectoryFork`]). A head that only `mls-ds` holds can still
+    /// be purged, which raises the floor and restarts the chain above it.
     pub(super) async fn publish_keys(&self, public: &crate::mailbox::EpochPublic) -> Result<()> {
         let record = MailboxKeysRecord::from_public(public, None, self.now());
+        if public.is_genesis() {
+            for p in &self.b.publishers {
+                p.publish(&record).await?;
+            }
+            return self.b.mailbox.publish_mailbox_keys(&record).await;
+        }
         let mut result = self.b.mailbox.publish_mailbox_keys(&record).await;
         for p in &self.b.publishers {
             let r = p.publish(&record).await;
