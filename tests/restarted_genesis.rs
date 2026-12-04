@@ -20,7 +20,7 @@ use labyrinth::sign::{Ed25519Transport, TransportSigner};
 use labyrinth::store::memory::MemoryBackend;
 use labyrinth::store::space::host::MemorySpaceHost;
 use labyrinth::store::space::{MAILBOX_SKEY, MAILBOX_SPACE_TYPE, SpaceRpc, endpoint};
-use labyrinth::store::{KeyPublisher, MailboxDirectory};
+use labyrinth::store::{KeyPublisher, MailboxDirectory, MailboxStore};
 use labyrinth::virtual_device::Mechanism;
 use serde_json::json;
 
@@ -361,4 +361,134 @@ fn space_host_delete_space_removes_space_and_allows_recreation() {
     // Owner can immediately create a fresh mailbox Space at the same URI.
     block_on(alice.procedure(endpoint::CREATE_SPACE, &create_body))
         .expect("re-create after deleteSpace");
+}
+
+/// A genesis that `mls-ds` refuses (a device still waiting for approval, say) must not
+/// reach the PDS: the public per-epoch `mailboxKeys` snapshot is create-only, so a copy
+/// written there would hold the epoch number for good.
+#[test]
+fn a_genesis_refused_by_mls_ds_leaves_no_public_snapshot() {
+    block_on(async {
+        let net = MemoryBackend::new();
+        let clock = TestClock::default();
+        net.register_chat_device(ALICE, signer(1).transport_public_key());
+        let ds_down = Down::default();
+        ds_down.set(true);
+        let (mut alice, unfinished) = Labyrinth::initialize_with_report(
+            ALICE,
+            Box::new(signer(1)),
+            backends_for(&net, ALICE, &clock, Some(&ds_down)),
+        )
+        .await
+        .expect("genesis is created locally");
+        assert_eq!(
+            unfinished,
+            Some(Error::Backend("ds temporarily unreachable".into()))
+        );
+        assert!(
+            net.directory().latest(ALICE).await.unwrap().is_none(),
+            "nothing may be published to the PDS before mls-ds takes the head"
+        );
+
+        // Once mls-ds answers, the same genesis reaches both directories.
+        ds_down.set(false);
+        alice.finish_initialize().await.expect("retry publishes");
+        let comp = CompositeDirectory::new(Box::new(net.directory()), Box::new(net.ds_directory()));
+        assert_eq!(comp.latest(ALICE).await.unwrap().expect("anchored").seq, 0);
+    });
+}
+
+/// Builds released before the rule above could leave such a snapshot behind: the PDS
+/// took a genesis that `mls-ds` refused. `purgeMailbox` on an account with no head chain
+/// answers `restartEpochNumber = 0`, and a new genesis at 0 then collides with the
+/// orphan: `mls-ds` takes the new head, the PDS keeps the old one, and the strict
+/// directory reports a fork at the same number on both sides.
+///
+/// Purging again moves the restart past the orphan: the first restart left a head on
+/// `mls-ds`, so the floor rises to it and the next genesis starts one higher, at a
+/// number the PDS has never seen.
+#[test]
+fn start_fresh_over_an_orphaned_pds_genesis_forks_until_the_restart_moves_past_it() {
+    block_on(async {
+        let net = MemoryBackend::new();
+        let clock = TestClock::default();
+        net.register_chat_device(ALICE, signer(1).transport_public_key());
+        net.register_chat_device(ALICE, signer(2).transport_public_key());
+        net.register_chat_device(ALICE, signer(3).transport_public_key());
+
+        // 1. An orphan: a genesis made elsewhere, copied to this PDS only.
+        let elsewhere = MemoryBackend::new();
+        elsewhere.register_chat_device(ALICE, signer(1).transport_public_key());
+        Labyrinth::initialize(
+            ALICE,
+            Box::new(signer(1)),
+            backends_for(&elsewhere, ALICE, &clock, None),
+        )
+        .await
+        .expect("genesis elsewhere");
+        let orphan = elsewhere
+            .directory()
+            .latest(ALICE)
+            .await
+            .unwrap()
+            .expect("published elsewhere");
+        let orphan = MailboxKeysRecord::from_public(
+            &orphan,
+            None,
+            labyrinth::records::datetime_from_ms(clock.now_ms()),
+        );
+        net.mailbox(ALICE)
+            .publish_mailbox_keys(&orphan)
+            .await
+            .expect("orphan snapshot on the PDS");
+        let strict =
+            || CompositeDirectory::new(Box::new(net.directory()), Box::new(net.ds_directory()));
+        assert!(matches!(
+            strict().latest(ALICE).await,
+            Err(Error::DirectoryIncomplete {
+                pds_present: true,
+                ds_present: false
+            })
+        ));
+
+        // 2. Start fresh from a new install. No chain was ever on mls-ds, so it restarts at 0.
+        let restart = net.purge_ds_heads_monotonic(ALICE);
+        assert_eq!(restart, 0);
+        net.clear_mailbox_for_start_fresh_test(ALICE);
+        let (_collided, unfinished) = Labyrinth::initialize_at_with_report(
+            ALICE,
+            restart,
+            Box::new(signer(2)),
+            backends_for(&net, ALICE, &clock, None),
+        )
+        .await
+        .expect("restarted genesis is created locally");
+        assert_eq!(
+            unfinished,
+            Some(Error::DirectoryFork { pds: 0, ds: 0 }),
+            "the PDS keeps the orphaned epoch 0"
+        );
+
+        // 3. Start fresh again. The floor is now 0, so the chain restarts at 1.
+        let restart = net.purge_ds_heads_monotonic(ALICE);
+        assert_eq!(restart, 1);
+        net.clear_mailbox_for_start_fresh_test(ALICE);
+        let (fresh, unfinished) = Labyrinth::initialize_at_with_report(
+            ALICE,
+            restart,
+            Box::new(signer(3)),
+            backends_for(&net, ALICE, &clock, None),
+        )
+        .await
+        .expect("restarted genesis at epoch 1");
+        assert_eq!(unfinished, None);
+        assert_eq!(fresh.latest_epoch(), 1);
+        let anchored = strict()
+            .latest(ALICE)
+            .await
+            .expect("directories agree")
+            .expect("epoch 1 anchored");
+        assert_eq!(anchored.seq, 1);
+        assert!(anchored.is_genesis());
+    });
 }
