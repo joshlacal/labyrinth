@@ -6,7 +6,7 @@ A Rust implementation of Meta's **Labyrinth 1.1** encrypted message-history stor
 
 Rust API documentation: <https://joshlacal.github.io/labyrinth/> (rustdoc, rebuilt from `main`; start at `labyrinth`).
 
-MLS keeps chat messages end-to-end encrypted in transit, but it does not give a new or restored device the conversation's history. Labyrinth adds an encrypted per-account *mailbox* of key material (devices, epochs, recovery bundles) and an encrypted archive of messages that only the account's enrolled devices, or a recovery code, can open. Both live in atproto Spaces, which see only ciphertext: the mailbox in the account's personal Space, and history in each conversation's Space. Catbird's `mls-ds` delivery service stores no Labyrinth content. It is only the directory and sequencer (`docs/MLSDS_BACKEND.md`).
+MLS keeps chat messages end-to-end encrypted in transit, but it does not give a new or restored device the conversation's history. Labyrinth adds an encrypted per-account *mailbox* of key material (devices, epochs, recovery bundles) and an encrypted archive of messages that only the account's enrolled devices, or a recovery code, can open. Both live in atproto Spaces, which see only ciphertext: the mailbox in the account's personal Space, and history in each conversation's Space. Catbird’s delivery service maintains the device directory and sequences chat events. For version-3 recovery codes it also holds one encrypted recovery share per recovery method. A replacement device obtains that share as part of restoring its mailbox. [Delivery-service contract](docs/MLSDS_BACKEND.md)
 
 **Status: Catbird 1.0 Spaces Public Beta (unaudited).** Labyrinth powers encrypted message-history backup and multi-device recovery across Catbird 1.0 (`catbird-mls` and `CatbirdMLSCore v1.5.29`), storing `I13` receipt-bound ciphertext in AT Protocol Spaces with 40-character `GF(32)` recovery codes, Passkey PRF wrapping, and 6-digit `CPace + ML-KEM-768` device pairing. The crate is not published to crates.io and has not yet undergone an external third-party cryptographic audit; see `docs/SPACE_CONVERSATIONS.md` and `docs/DECISIONS.md`.
 
@@ -79,7 +79,7 @@ The tests include the AES-256-DNDK-GCM and CPace draft vectors, our own recovery
 
 ## Security caveats and limitations
 
-- **Unaudited draft.** The profile choices ([CB-n]) are provisional until the `clean-slate-2026-10-31` bookmark merges and atproto Spaces reach GA.
+- **Public beta.** The Catbird profile decisions ([CB-n]) describe the current Spaces beta. An independent cryptographic audit remains outstanding.
 - **Limitations kept from the paper** (SPEC §10): a backend that controls both the mailbox and the directory can hide newer epochs, and membership can be enumerated.
 - **Epoch truncation** is detected only when the `MailboxDirectory` is independent of the mailbox store ([CB-28]). `CompositeDirectory` cross-checks the PDS and mls-ds, so truncation needs the mailbox host and the other directory to collude.
 - **Public enrollment signal.** Publishing `mailboxKeys` in the public repo reveals that an account uses Labyrinth and when it rotates epochs ([CB-19]).
