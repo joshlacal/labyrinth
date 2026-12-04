@@ -4,7 +4,7 @@ Each account’s personal Space on its personal data server (PDS) holds its Laby
 
 The client side is catbird-mls `src/labyrinth/transport.rs` (`GatewayXrpcTransport`, `DsDirectoryStore`). The server side is mls-ds `server/src/handlers/labyrinth/` and `server/src/labyrinth/`.
 
-**Release status.** This contract supports the Catbird 1.0 Spaces public beta. The November 7 review recorded outstanding stress and gateway fault checks; binary and production qualification require separate runtime evidence. See the [current release status](../README.md) and [historical review decisions](DECISIONS.md).
+**Release status.** This contract supports the Catbird 1.0 Spaces public beta. The November 7 review recorded outstanding stress and gateway fault checks; binary and production qualification require separate runtime evidence. See the [current release status](https://github.com/joshlacal/labyrinth/blob/main/README.md) and [historical review decisions](DECISIONS.md).
 
 **Retired design.** This file used to hold the 2026-10-04 design that made mls-ds a full Labyrinth storage backend (`createDevice`, `createEpoch`, `getEpoch`, `appendOwnerBatch`, `createMek`, `appendBatch`, `listBatches`, `registerOrfState`, `putAttachmentRef`, the `labyrinthRelay` federation relay) and the October 23 Space-reference endpoints (`getThreadStorage`, `appendSpaceBatch`, `listSpaceBatches`). mls-ds serves none of them. Their lexicons are still in `lexicons/blue/catbird/labyrinth/`, but they are not a contract. The old design is in VCS history, and [DECISIONS.md](DECISIONS.md) records why it was chosen.
 
