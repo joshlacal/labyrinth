@@ -71,6 +71,17 @@ jobs:
           test -f "$site/index.html"
           rm -rf "$site/api"
           cp -R target/doc "$site/api"
+          # Preserve bookmarks into the original rustdoc-only site. Rustdoc pages
+          # refer to shared assets and sources relative to their crate directory.
+          for entry in target/doc/*; do
+            name=$(basename "$entry")
+            if [[ "$name" == index.html ]]; then continue; fi
+            test ! -e "$site/$name"
+            cp -R "$entry" "$site/$name"
+          done
+          test -f "$site/labyrinth/index.html"
+          test -f "$site/labyrinth_protocol/index.html"
+          test -f "$site/reference/api.html"
           test -f "$site/api/labyrinth/index.html"
           test -f "$site/api/labyrinth_protocol/index.html"
           # rustdoc has no page at its root; send it to the crate.

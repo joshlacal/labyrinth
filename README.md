@@ -4,7 +4,7 @@ A Rust implementation of Meta's **Labyrinth 1.1** encrypted message-history stor
 
 ## Documentation
 
-Rust API documentation: <https://joshlacal.github.io/labyrinth/> (rustdoc, rebuilt from `main`; start at `labyrinth`).
+The [Labyrinth guide](https://joshlacal.github.io/labyrinth/) covers backup, recovery and deployment. The [Rust API reference](https://joshlacal.github.io/labyrinth/api/labyrinth/) documents the client and storage interfaces. Both are built from `main`.
 
 MLS keeps chat messages end-to-end encrypted in transit, but it does not give a new or restored device the conversation's history. Labyrinth adds an encrypted per-account *mailbox* of key material (devices, epochs, recovery bundles) and an encrypted archive of messages that only the account's enrolled devices, or a recovery code, can open. Both live in atproto Spaces, which see only ciphertext: the mailbox in the account's personal Space, and history in each conversation's Space. Catbird’s delivery service maintains the device directory and sequences chat events. For version-3 recovery codes it also holds one encrypted recovery share per recovery method. A replacement device obtains that share as part of restoring its mailbox. [Delivery-service contract](docs/MLSDS_BACKEND.md)
 

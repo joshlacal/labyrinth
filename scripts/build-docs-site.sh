@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the rustdoc API site into _site/ (served at https://joshlacal.github.io/labyrinth/).
+# Build a standalone preview of the rustdoc API site into _site/.
 # Run from anywhere; sibling repos referenced by path dependencies must sit next to this repo.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
