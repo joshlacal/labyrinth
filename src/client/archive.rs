@@ -85,11 +85,21 @@ impl Labyrinth {
         {
             return Err(Error::BadSignature);
         }
-        receipt.original_sender_attestation.verify(
-            thread_id,
-            message_id,
-            &receipt.signed.payload.archive_commitment,
-        )?;
+        if receipt
+            .original_sender_attestation
+            .verify(
+                thread_id,
+                message_id,
+                &receipt.signed.payload.archive_commitment,
+            )
+            .is_err()
+        {
+            receipt.original_sender_attestation.verify_v1_fallback(
+                thread_id,
+                message_id,
+                &receipt.signed.payload.archive_commitment,
+            )?;
+        }
         labyrinth_protocol::verify_archived_item_commitment(&receipt.signed, frame_nonce, frame)
             .map_err(|_| Error::ReceiptCommitmentMismatch)?;
         self.verify_and_remember_receipt(thread_id, &receipt.signed)
