@@ -21,6 +21,7 @@ pub mod space;
 
 pub use keys::{
     ChatDeviceKey, MemberDeviceKey, ServerOrder, VouchAt, keys_valid_at, keys_valid_for,
+    keys_valid_for_device,
 };
 pub use memory::MemoryBackend;
 
@@ -302,6 +303,29 @@ pub trait MailboxStore: MaybeSend + MaybeSync {
 
     /// rkey = `hex(vdeviceId)`.
     async fn create_virtual_device(&self, vdevice: &VirtualDevice) -> Result<()>;
+    /// Atomically registers the virtual recovery `Device`, `VirtualDevice` bundle,
+    /// and mid-epoch `EpochMember` so a mid-write failure never leaves an orphaned
+    /// bundle without an `epochMember`.
+    async fn create_recovery_bundle(
+        &self,
+        device: &Device,
+        vdevice: &VirtualDevice,
+        member: &EpochMember,
+    ) -> Result<()> {
+        if self.get_epoch(member.epoch_number).await?.is_none() {
+            return Err(Error::NotFound("epoch"));
+        }
+        self.create_device(device).await?;
+        self.create_virtual_device(vdevice).await?;
+        let vdevice_id: Option<[u8; 16]> = vdevice.vdevice_id.0.as_slice().try_into().ok();
+        if let Err(err) = self.create_epoch_member(member).await {
+            if let Some(id) = vdevice_id {
+                let _ = self.delete_virtual_device(&id).await;
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
     async fn get_virtual_device(&self, vdevice_id: &[u8; 16]) -> Result<Option<VirtualDevice>>;
     async fn list_virtual_devices(&self) -> Result<Vec<VirtualDevice>>;
     /// Per-record tolerant listing of `virtualDevice` records so a single
@@ -749,13 +773,13 @@ pub trait ThreadStore: MaybeSend + MaybeSync {
         before_ms: Option<u64>,
         limit: usize,
     ) -> Result<Vec<Stored<Batch>>> {
-        let _ = limit;
         let range = TimeRange {
             from_ms: None,
             until_ms: before_ms,
         };
         let mut v = self.list_batches(thread_id, None, range).await?;
         v.sort_by_key(|b| core::cmp::Reverse(b.value.items.iter().map(|i| i.timestamp).max()));
+        truncate_batches_for_window(&mut v, before_ms, limit);
         Ok(v)
     }
 
@@ -766,7 +790,6 @@ pub trait ThreadStore: MaybeSend + MaybeSync {
         before_ms: Option<u64>,
         limit: usize,
     ) -> Result<(Vec<Stored<Batch>>, Vec<AuthorQuarantine>)> {
-        let _ = limit;
         let range = TimeRange {
             from_ms: None,
             until_ms: before_ms,
@@ -775,6 +798,7 @@ pub trait ThreadStore: MaybeSend + MaybeSync {
             .list_batches_quarantined(thread_id, None, range)
             .await?;
         v.sort_by_key(|b| core::cmp::Reverse(b.value.items.iter().map(|i| i.timestamp).max()));
+        truncate_batches_for_window(&mut v, before_ms, limit);
         Ok((v, quarantined))
     }
 
@@ -947,5 +971,32 @@ pub trait KeyPublisher: MaybeSend + MaybeSync {
     /// Remove every published epoch (account deletion, [CB-38]).
     async fn retract(&self) -> Result<()> {
         Err(Error::NotSupported("retract mailboxKeys"))
+    }
+}
+
+fn truncate_batches_for_window(
+    candidates: &mut Vec<Stored<Batch>>,
+    before_ms: Option<u64>,
+    limit: usize,
+) {
+    let target = limit.max(1).saturating_add(1);
+    let mut eligible = std::collections::BTreeSet::new();
+    for batch in candidates.iter() {
+        for item in &batch.value.items {
+            if before_ms.is_none_or(|until| item.timestamp < until) {
+                eligible.insert((item.timestamp, item.message_id.clone()));
+            }
+        }
+    }
+    if let Some((floor, _)) = (eligible.len() >= target)
+        .then(|| eligible.iter().rev().nth(target - 1))
+        .flatten()
+    {
+        let floor = *floor;
+        candidates.retain(|batch| {
+            batch.value.items.iter().any(|item| {
+                item.timestamp >= floor && before_ms.is_none_or(|until| item.timestamp < until)
+            })
+        });
     }
 }

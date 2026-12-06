@@ -25,10 +25,11 @@ impl State {
             return Err(Error::Forbidden);
         }
         redaction.verify(did, thread_id, message_id)?;
-        let current = self
-            .chat_devices
-            .get(did)
-            .is_some_and(|d| d.current.contains(&redaction.transport_public_key));
+        let current = self.chat_devices.get(did).is_some_and(|d| {
+            d.current
+                .iter()
+                .any(|(k, _)| *k == redaction.transport_public_key)
+        });
         if !current {
             return Err(Error::Forbidden);
         }

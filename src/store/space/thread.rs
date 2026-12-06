@@ -8,7 +8,7 @@
 //! history or ciphertext index (`G6`, `I14`).
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
 use atproto_spaces::star::ParsedStarRepo;
@@ -20,9 +20,10 @@ use serde_json::Value;
 use super::{
     ApplyWritesIn, ApplyWritesOut, AuthorizeSpaceSyncOut, GetRecordOut, LIST_LIMIT, ListRecordsOut,
     MAX_SPACE_CURSOR_BYTES, MAX_SPACE_LIST_ITEMS, MAX_SPACE_LIST_RESPONSE_BYTES, MAX_SPACE_PAGES,
-    MAX_SPACE_RESPONSE_BYTES, MAX_WRITES, MemberAccess, SpaceRef, SpaceRpc, WriteOp,
-    WriterRevFloors, WriterUpdate, decode, decode_body, encode, endpoint,
-    map_member_repo_space_error, map_space_error, uri_rkey,
+    MAX_SPACE_RESPONSE_BYTES, MAX_SPACE_SMALL_RESPONSE_BYTES, MAX_WRITES, MemberAccess, SpaceError,
+    SpaceRef, SpaceRpc, WriteOp, WriteResult, WriterRevFloors, WriterUpdate, decode, decode_body,
+    encode, endpoint, map_member_repo_space_error, map_space_error, max_record_response_bytes,
+    next_tid_from, uri_rkey,
 };
 use crate::attachment::{AttachmentCiphertextMeta, verify_attachment_ciphertext};
 use crate::deletion::Redaction;
@@ -315,7 +316,7 @@ impl SpaceThreadStore {
                 p.push(("cursor", c.clone()));
             }
             let body = transport
-                .query(endpoint::LIST_SPACES, &p)
+                .query_bounded(endpoint::LIST_SPACES, &p, MAX_SPACE_SMALL_RESPONSE_BYTES)
                 .await
                 .map_err(map_space_error)?;
             let page: ListSpacesOut = decode_body(&body)?;
@@ -382,7 +383,11 @@ impl SpaceThreadStore {
             serde_json::to_vec(&input).map_err(|e| Error::Backend(format!("encode: {e}")))?;
         let body = self
             .t
-            .procedure(endpoint::AUTHORIZE_SPACE_SYNC, &payload)
+            .procedure_bounded(
+                endpoint::AUTHORIZE_SPACE_SYNC,
+                &payload,
+                MAX_SPACE_SMALL_RESPONSE_BYTES,
+            )
             .await
             .map_err(map_space_error)?;
         decode_body(&body)
@@ -402,7 +407,11 @@ impl SpaceThreadStore {
             let payload =
                 serde_json::to_vec(&input).map_err(|e| Error::Backend(format!("encode: {e}")))?;
             self.t
-                .procedure(endpoint::PUT_MEMBERS, &payload)
+                .procedure_bounded(
+                    endpoint::PUT_MEMBERS,
+                    &payload,
+                    MAX_SPACE_SMALL_RESPONSE_BYTES,
+                )
                 .await
                 .map_err(map_space_error)?;
         }
@@ -423,7 +432,11 @@ impl SpaceThreadStore {
             let payload =
                 serde_json::to_vec(&input).map_err(|e| Error::Backend(format!("encode: {e}")))?;
             self.t
-                .procedure(endpoint::REMOVE_MEMBERS, &payload)
+                .procedure_bounded(
+                    endpoint::REMOVE_MEMBERS,
+                    &payload,
+                    MAX_SPACE_SMALL_RESPONSE_BYTES,
+                )
                 .await
                 .map_err(map_space_error)?;
         }
@@ -443,7 +456,7 @@ impl SpaceThreadStore {
             }
             let body = self
                 .t
-                .query(endpoint::LIST_MEMBERS, &p)
+                .query_bounded(endpoint::LIST_MEMBERS, &p, MAX_SPACE_SMALL_RESPONSE_BYTES)
                 .await
                 .map_err(map_space_error)?;
             let page: ListMembersOut = decode_body(&body)?;
@@ -501,13 +514,14 @@ impl SpaceThreadStore {
         }
     }
 
-    async fn get_record_authenticated_in_space<T: DeserializeOwned>(
-        &self,
+    pub(super) async fn get_record_authenticated_raw<T: DeserializeOwned>(
+        transport: &dyn SpaceRpc,
         space: &SpaceRef,
         repo: &str,
         collection: &str,
         rkey: &str,
         host_kem_did_key: &str,
+        err_map: fn(SpaceError) -> Error,
     ) -> Result<Option<(String, T)>> {
         let space_str = space.to_string();
         let enc = petrel_spaces::kem::encapsulate_p256(host_kem_did_key)
@@ -521,11 +535,15 @@ impl SpaceThreadStore {
             ("rkey", rkey.to_owned()),
         ];
         let req_headers = [("accept-signature".to_owned(), accept)];
-        match self
-            .t
-            .query_with_headers(endpoint::GET_RECORD, &p, &req_headers)
+        match transport
+            .query_with_headers_bounded(
+                endpoint::GET_RECORD,
+                &p,
+                &req_headers,
+                max_record_response_bytes(collection),
+            )
             .await
-            .map_err(map_member_repo_space_error)
+            .map_err(err_map)
         {
             Ok((resp_headers, body)) => {
                 let out: GetRecordOut = decode_body(&body)?;
@@ -557,12 +575,33 @@ impl SpaceThreadStore {
         }
     }
 
-    async fn fetch_repo_star_authenticated_raw(
+    async fn get_record_authenticated_in_space<T: DeserializeOwned>(
+        &self,
+        space: &SpaceRef,
+        repo: &str,
+        collection: &str,
+        rkey: &str,
+        host_kem_did_key: &str,
+    ) -> Result<Option<(String, T)>> {
+        Self::get_record_authenticated_raw(
+            self.t.as_ref(),
+            space,
+            repo,
+            collection,
+            rkey,
+            host_kem_did_key,
+            map_member_repo_space_error,
+        )
+        .await
+    }
+
+    pub(super) async fn fetch_repo_star_authenticated_with_err_map(
         transport: &dyn SpaceRpc,
         floors: &WriterRevFloors,
         space_str: &str,
         repo: &str,
         host_kem_did_key: &str,
+        err_map: fn(SpaceError) -> Error,
     ) -> Result<ParsedStarRepo> {
         let enc = petrel_spaces::kem::encapsulate_p256(host_kem_did_key)
             .map_err(|_| Error::BadPublicKey)?;
@@ -571,9 +610,14 @@ impl SpaceThreadStore {
         let p = [("space", space_str.to_owned()), ("repo", repo.to_owned())];
         let req_headers = [("accept-signature".to_owned(), accept)];
         let (resp_headers, body) = transport
-            .query_with_headers(endpoint::GET_REPO, &p, &req_headers)
+            .query_with_headers_bounded(
+                endpoint::GET_REPO,
+                &p,
+                &req_headers,
+                MAX_SPACE_RESPONSE_BYTES,
+            )
             .await
-            .map_err(map_member_repo_space_error)?;
+            .map_err(err_map)?;
         let headers = mac_headers(MacProfile::Commit, &resp_headers)?;
         let verified = petrel_spaces::verify_commit_mac(
             &enc.shared_secret,
@@ -609,6 +653,24 @@ impl SpaceThreadStore {
             atproto_spaces::SpacesError::MacMismatch(_) => Error::BadSignature,
             _ => Error::Malformed("STAR repository archive"),
         })
+    }
+
+    async fn fetch_repo_star_authenticated_raw(
+        transport: &dyn SpaceRpc,
+        floors: &WriterRevFloors,
+        space_str: &str,
+        repo: &str,
+        host_kem_did_key: &str,
+    ) -> Result<ParsedStarRepo> {
+        Self::fetch_repo_star_authenticated_with_err_map(
+            transport,
+            floors,
+            space_str,
+            repo,
+            host_kem_did_key,
+            map_member_repo_space_error,
+        )
+        .await
     }
 
     /// Fetches a foreign Space record and authenticates `(uri, cid)` via Nov-12 RFC 9421 +
@@ -672,17 +734,14 @@ impl SpaceThreadStore {
     }
 
     fn next_tid(&self) -> String {
-        const S32: &[u8; 32] = b"234567abcdefghijklmnopqrstuvwxyz";
-        let c = self.tid_counter.fetch_add(1, Ordering::Relaxed);
-        let us = (self.now_ms)().saturating_mul(1_000).wrapping_add(c);
-        let v = ((us & ((1u64 << 53) - 1)) << 10) | (c & 0x3ff);
-        (0..13)
-            .rev()
-            .map(|i| S32[((v >> (5 * i)) & 31) as usize] as char)
-            .collect()
+        next_tid_from((self.now_ms)(), &self.tid_counter)
     }
 
-    async fn apply(&self, space: &SpaceRef, writes: &[WriteOp]) -> Result<Vec<Option<String>>> {
+    async fn apply_results(
+        &self,
+        space: &SpaceRef,
+        writes: &[WriteOp],
+    ) -> Result<Vec<WriteResult>> {
         if writes.is_empty() {
             return Ok(Vec::new());
         }
@@ -702,11 +761,142 @@ impl SpaceThreadStore {
             serde_json::to_vec(&input).map_err(|e| Error::Backend(format!("encode: {e}")))?;
         let body = self
             .t
-            .procedure(endpoint::APPLY_WRITES, &payload)
+            .procedure_bounded(
+                endpoint::APPLY_WRITES,
+                &payload,
+                MAX_SPACE_SMALL_RESPONSE_BYTES,
+            )
             .await
             .map_err(map_member_repo_space_error)?;
         let out: ApplyWritesOut = decode_body(&body)?;
-        Ok(out.results.into_iter().map(|r| r.uri).collect())
+        Ok(out.results)
+    }
+
+    async fn apply(&self, space: &SpaceRef, writes: &[WriteOp]) -> Result<Vec<Option<String>>> {
+        Ok(self
+            .apply_results(space, writes)
+            .await?
+            .into_iter()
+            .map(|r| r.uri)
+            .collect())
+    }
+
+    async fn create_and_verify<T>(
+        &self,
+        space: &SpaceRef,
+        collection: &'static str,
+        rkey: String,
+        expected: &T,
+    ) -> Result<String>
+    where
+        T: Serialize + DeserializeOwned + PartialEq,
+    {
+        let space_str = space.to_string();
+        let auth = self.read_auth(&space_str).await?;
+        let encoded = encode(expected)?;
+        let results = self
+            .apply_results(
+                space,
+                &[WriteOp::Create {
+                    collection,
+                    rkey: Some(rkey.clone()),
+                    value: encoded.clone(),
+                }],
+            )
+            .await?;
+        let [
+            WriteResult {
+                uri: Some(uri),
+                cid: Some(cid_str),
+            },
+        ] = results.as_slice()
+        else {
+            return Err(Error::Backend(
+                "space applyWrites returned no create result".into(),
+            ));
+        };
+        let expected_uri = format!("{space_str}/{}/{collection}/{rkey}", self.did);
+        if uri != &expected_uri {
+            return Err(Error::BadSignature);
+        }
+        let parsed_cid: petrel_spaces::Cid = cid_str.parse().map_err(|_| Error::BadSignature)?;
+        petrel_spaces::verify_record_cid(&encoded, &parsed_cid).map_err(|_| Error::BadSignature)?;
+
+        match auth {
+            ReadAuth::Host(kem_key) => {
+                let (read_cid, read_val): (String, T) = self
+                    .get_record_authenticated_in_space(
+                        space, &self.did, collection, &rkey, &kem_key,
+                    )
+                    .await?
+                    .ok_or(Error::NotFound("record"))?;
+                if &read_cid != cid_str || &read_val != expected {
+                    return Err(Error::BadSignature);
+                }
+                let star = Self::fetch_repo_star_authenticated_raw(
+                    self.t.as_ref(),
+                    &self.floors,
+                    &space_str,
+                    &self.did,
+                    &kem_key,
+                )
+                .await?;
+                let expected_path = format!("{collection}/{rkey}");
+                let entry = star
+                    .records
+                    .iter()
+                    .find(|e| e.path == expected_path)
+                    .ok_or(Error::NotFound("record"))?;
+                if petrel_spaces::Cid::for_dag_cbor(&entry.record_dagcbor) != parsed_cid {
+                    return Err(Error::BadSignature);
+                }
+            }
+            ReadAuth::Transport => {
+                let (read_val, read_cid, raw_json): (T, Option<String>, Value) = self
+                    .get_from_with_cid_raw(space, &self.did, collection, &rkey)
+                    .await?
+                    .ok_or(Error::NotFound("record"))?;
+                if read_cid.as_deref() != Some(cid_str.as_str()) || &read_val != expected {
+                    return Err(Error::BadSignature);
+                }
+                petrel_spaces::verify_record_cid(&raw_json, &parsed_cid)
+                    .map_err(|_| Error::BadSignature)?;
+            }
+        }
+        Ok(rkey)
+    }
+
+    async fn get_from_with_cid_raw<T: DeserializeOwned>(
+        &self,
+        space: &SpaceRef,
+        repo: &str,
+        collection: &str,
+        rkey: &str,
+    ) -> Result<Option<(T, Option<String>, Value)>> {
+        let p = [
+            ("space", space.to_string()),
+            ("repo", repo.to_owned()),
+            ("collection", collection.to_owned()),
+            ("rkey", rkey.to_owned()),
+        ];
+        match self
+            .t
+            .query_bounded(
+                endpoint::GET_RECORD,
+                &p,
+                max_record_response_bytes(collection),
+            )
+            .await
+            .map_err(map_member_repo_space_error)
+        {
+            Ok(body) => {
+                let out: GetRecordOut = decode_body(&body)?;
+                let raw = out.value.clone();
+                Ok(Some((decode(out.value)?, out.cid, raw)))
+            }
+            Err(Error::NotFound("record" | "repo")) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     async fn get_from<T: DeserializeOwned>(
@@ -716,22 +906,10 @@ impl SpaceThreadStore {
         collection: &str,
         rkey: &str,
     ) -> Result<Option<T>> {
-        let p = [
-            ("space", space.to_string()),
-            ("repo", repo.to_owned()),
-            ("collection", collection.to_owned()),
-            ("rkey", rkey.to_owned()),
-        ];
-        match self
-            .t
-            .query(endpoint::GET_RECORD, &p)
-            .await
-            .map_err(map_member_repo_space_error)
-        {
-            Ok(body) => decode(decode_body::<GetRecordOut>(&body)?.value).map(Some),
-            Err(Error::NotFound("record" | "repo")) => Ok(None),
-            Err(e) => Err(e),
-        }
+        Ok(self
+            .get_from_with_cid_raw(space, repo, collection, rkey)
+            .await?
+            .map(|(v, _, _)| v))
     }
 
     /// Paginated `com.atproto.space.listWriters` (`#repoWrite` / `#repoRemoved`).
@@ -750,7 +928,7 @@ impl SpaceThreadStore {
             }
             let body = self
                 .t
-                .query(endpoint::LIST_WRITERS, &p)
+                .query_bounded(endpoint::LIST_WRITERS, &p, MAX_SPACE_RESPONSE_BYTES)
                 .await
                 .map_err(map_member_repo_space_error)?;
             if body.len() > MAX_SPACE_RESPONSE_BYTES {
@@ -880,7 +1058,7 @@ impl SpaceThreadStore {
             }
             let body = match self
                 .t
-                .query(endpoint::LIST_RECORDS, &p)
+                .query_bounded(endpoint::LIST_RECORDS, &p, MAX_SPACE_RESPONSE_BYTES)
                 .await
                 .map_err(map_member_repo_space_error)
             {
@@ -1025,15 +1203,8 @@ impl ThreadStore for SpaceThreadStore {
 
     async fn create_mek(&self, mek: &MekDistribution) -> Result<()> {
         let space = self.space_for(&mek.thread_id)?;
-        self.apply(
-            &space,
-            &[WriteOp::Create {
-                collection: nsid::MEK,
-                rkey: Some(mek.rkey()),
-                value: encode(mek)?,
-            }],
-        )
-        .await?;
+        self.create_and_verify(&space, nsid::MEK, mek.rkey(), mek)
+            .await?;
         Ok(())
     }
 
@@ -1112,23 +1283,9 @@ impl ThreadStore for SpaceThreadStore {
                     .or_else(|| i.sequencer_receipt.as_ref().map(|r| r.seq))
             })
             .unwrap_or(0);
-        let explicit_rkey = Some(format!("{first_seq:016x}-{dev8}-{}", self.next_tid()));
-        let uris = self
-            .apply(
-                &space,
-                &[WriteOp::Create {
-                    collection: nsid::BATCH,
-                    rkey: explicit_rkey,
-                    value: encode(batch)?,
-                }],
-            )
-            .await?;
-        match uris.as_slice() {
-            [Some(uri)] => uri_rkey(uri),
-            _ => Err(Error::Backend(
-                "space applyWrites returned no create result".into(),
-            )),
-        }
+        let rkey = format!("{first_seq:016x}-{dev8}-{}", self.next_tid());
+        self.create_and_verify(&space, nsid::BATCH, rkey, batch)
+            .await
     }
 
     async fn list_batches(
@@ -1590,9 +1747,16 @@ impl ThreadStore for SpaceThreadStore {
             .await?
             .ok_or(Error::NotFound("attachmentManifest"))?;
         let (cid, meta) = manifest.to_meta()?;
+        if meta.ciphertext_size == 0
+            || meta.ciphertext_size > crate::attachment::MAX_ATTACHMENT_CIPHERTEXT_SIZE
+        {
+            return Err(Error::Malformed("attachment ciphertext size out of bounds"));
+        }
+        let max_bytes = usize::try_from(meta.ciphertext_size)
+            .map_err(|_| Error::Malformed("attachment ciphertext size out of bounds"))?;
         let bytes = self
             .t
-            .get_blob(&space.to_string(), author_did, &cid)
+            .get_blob_bounded(&space.to_string(), author_did, &cid, max_bytes)
             .await
             .map_err(map_member_repo_space_error)?;
         verify_attachment_ciphertext(&bytes, &meta)?;

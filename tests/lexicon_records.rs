@@ -136,7 +136,8 @@ fn mailbox_records_round_trip() {
 
     // Virtual devices, with and without the passkey wrap.
     let code = RecoveryCode::generate().unwrap();
-    let (vrec, _) = virtual_device::create(DID, &code, &a, &e0, Mechanism::Passkey).unwrap();
+    let (vrec, _) =
+        virtual_device::create_at(DID, &code, &a, &e0, Mechanism::Passkey, &ts).unwrap();
     let wrap = PasskeyWrap {
         wrapped_code: passkey::wrap_code(&[4u8; 32], &code).unwrap(),
         credential_id: vec![7u8; 64],
@@ -420,7 +421,8 @@ fn gap_fields_validate() {
     let (p0, _) = open_genesis(DID, &a, &transport(1)).unwrap();
     let e0 = p0.assign_id(space_epoch_id(0));
     let code = RecoveryCode::generate().unwrap();
-    let (vrec, _) = virtual_device::create(DID, &code, &a, &e0, Mechanism::Keychain).unwrap();
+    let (vrec, _) =
+        virtual_device::create_at(DID, &code, &a, &e0, Mechanism::Keychain, &ts).unwrap();
     let mut vd = VirtualDevice::from_bundle(&vrec, None, ts.clone());
     vd.last_used_at = Some(datetime_from_ms(10));
     check(&lex, nsid::VIRTUAL_DEVICE, &vd);

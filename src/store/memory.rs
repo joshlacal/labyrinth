@@ -65,9 +65,9 @@ struct ThreadSpace {
 
 #[derive(Default)]
 struct ChatDevices {
-    current: Vec<[u8; 32]>,
-    /// Removed keys with their removal time (ms).
-    removed: Vec<([u8; 32], u64)>,
+    current: Vec<([u8; 32], Option<String>)>,
+    /// Removed keys with their removal time (ms) and optional device id.
+    removed: Vec<([u8; 32], u64, Option<String>)>,
 }
 
 #[derive(Default)]
@@ -236,6 +236,27 @@ impl MemoryBackend {
 
     /// Adds a leaf for `did`'s device `key` to `thread_id`.
     pub fn add_leaf(&self, thread_id: &str, did: &str, key: [u8; 32]) -> u64 {
+        self.add_leaf_inner(thread_id, did, key, None)
+    }
+
+    /// Adds a leaf bound to `device_id` for `did`'s device `key` to `thread_id`.
+    pub fn add_leaf_with_id(
+        &self,
+        thread_id: &str,
+        did: &str,
+        device_id: &str,
+        key: [u8; 32],
+    ) -> u64 {
+        self.add_leaf_inner(thread_id, did, key, Some(device_id.to_owned()))
+    }
+
+    fn add_leaf_inner(
+        &self,
+        thread_id: &str,
+        did: &str,
+        key: [u8; 32],
+        device_id: Option<String>,
+    ) -> u64 {
         let seq = self.append_chat_entry(thread_id);
         let mut s = self.lock();
         let t = s.threads.entry(thread_id.to_owned()).or_default();
@@ -247,6 +268,7 @@ impl MemoryBackend {
                 key,
                 joined_chat_seq: seq,
                 removed_chat_seq: None,
+                device_id,
             });
         seq
     }
@@ -273,8 +295,24 @@ impl MemoryBackend {
     pub fn register_chat_device(&self, did: &str, transport_pub: [u8; 32]) {
         let mut s = self.lock();
         let d = s.chat_devices.entry(did.to_owned()).or_default();
-        if !d.current.contains(&transport_pub) {
-            d.current.push(transport_pub);
+        if !d.current.iter().any(|(k, _)| *k == transport_pub) {
+            d.current.push((transport_pub, None));
+        }
+    }
+
+    /// Records a chat device of `did` bound to `device_id` in the MLS view.
+    pub fn register_chat_device_with_id(
+        &self,
+        did: &str,
+        device_id: &str,
+        transport_pub: [u8; 32],
+    ) {
+        let mut s = self.lock();
+        let d = s.chat_devices.entry(did.to_owned()).or_default();
+        if let Some(existing) = d.current.iter_mut().find(|(k, _)| *k == transport_pub) {
+            existing.1 = Some(device_id.to_owned());
+        } else {
+            d.current.push((transport_pub, Some(device_id.to_owned())));
         }
     }
 
@@ -282,16 +320,24 @@ impl MemoryBackend {
     pub fn set_chat_devices(&self, did: &str, keys: Vec<[u8; 32]>) {
         let mut s = self.lock();
         let d = s.chat_devices.entry(did.to_owned()).or_default();
-        d.current = keys;
+        d.current = keys.into_iter().map(|k| (k, None)).collect();
     }
 
     /// Removes a chat device from the current MLS view at `removed_at_ms`.
     pub fn remove_chat_device(&self, did: &str, transport_pub: [u8; 32], removed_at_ms: u64) {
         let mut s = self.lock();
         let d = s.chat_devices.entry(did.to_owned()).or_default();
-        d.current.retain(|k| *k != transport_pub);
-        if !d.removed.iter().any(|(k, _)| *k == transport_pub) {
-            d.removed.push((transport_pub, removed_at_ms));
+        let mut removed_id = None;
+        d.current.retain(|(k, id)| {
+            if *k == transport_pub {
+                removed_id = id.clone();
+                false
+            } else {
+                true
+            }
+        });
+        if !d.removed.iter().any(|(k, _, _)| *k == transport_pub) {
+            d.removed.push((transport_pub, removed_at_ms, removed_id));
         }
     }
 
@@ -428,10 +474,15 @@ impl MemoryBackend {
             .map(|d| {
                 d.current
                     .iter()
-                    .map(|k| ChatDeviceKey::current(*k))
-                    .chain(d.removed.iter().map(|(k, at)| ChatDeviceKey {
+                    .map(|(k, id)| ChatDeviceKey {
+                        key: *k,
+                        removed_at: None,
+                        device_id: id.clone(),
+                    })
+                    .chain(d.removed.iter().map(|(k, at, id)| ChatDeviceKey {
                         key: *k,
                         removed_at: Some(*at),
+                        device_id: id.clone(),
                     }))
                     .collect()
             })
@@ -705,6 +756,32 @@ impl MailboxStore for MemoryMailbox {
 
     async fn create_virtual_device(&self, vdevice: &VirtualDevice) -> Result<()> {
         self.with(|m| create(&mut m.vdevices, vdevice.rkey(), vdevice))
+    }
+
+    async fn create_recovery_bundle(
+        &self,
+        device: &Device,
+        vdevice: &VirtualDevice,
+        member: &EpochMember,
+    ) -> Result<()> {
+        let dev_key = hex::encode(&device.device_key_pubkey.0);
+        let vdev_key = vdevice.rkey();
+        let mem_key = member.rkey();
+        self.with(|m| {
+            if !m.epochs.contains_key(&space_epoch_id(member.epoch_number)) {
+                return Err(Error::NotFound("epoch"));
+            }
+            if m.devices.contains_key(&dev_key)
+                || m.vdevices.contains_key(&vdev_key)
+                || m.members.contains_key(&mem_key)
+            {
+                return Err(Error::Conflict);
+            }
+            m.devices.insert(dev_key, device.clone());
+            m.vdevices.insert(vdev_key, vdevice.clone());
+            m.members.insert(mem_key, member.clone());
+            Ok(())
+        })
     }
 
     async fn get_virtual_device(&self, vdevice_id: &[u8; 16]) -> Result<Option<VirtualDevice>> {

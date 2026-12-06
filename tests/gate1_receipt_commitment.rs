@@ -108,6 +108,7 @@ fn make_space_client(
             key: t.transport_public_key(),
             joined_chat_seq: 1,
             removed_chat_seq: None,
+            device_id: None,
         }],
     );
     block_on(Labyrinth::initialize(
@@ -208,6 +209,63 @@ impl MailboxDirectory for MissingRosterDirectory {
         thread_id: &str,
     ) -> labyrinth::Result<Option<SequencerReceiptKey>> {
         self.0.sequencer_receipt_key(thread_id).await
+    }
+}
+
+/// Simulates a hostile non-member writer bypassing local write-time roster checks
+/// so its injected Space repo can be verified as ignored by honest readers.
+struct SpoofedLeafDirectory {
+    inner: Box<dyn MailboxDirectory>,
+    spoofed_did: String,
+    spoofed_key: [u8; 32],
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl MailboxDirectory for SpoofedLeafDirectory {
+    async fn latest(
+        &self,
+        did: &str,
+    ) -> labyrinth::Result<Option<labyrinth::mailbox::EpochPublic>> {
+        self.inner.latest(did).await
+    }
+
+    async fn epoch(
+        &self,
+        did: &str,
+        seq: u64,
+    ) -> labyrinth::Result<Option<labyrinth::mailbox::EpochPublic>> {
+        self.inner.epoch(did, seq).await
+    }
+
+    async fn device_transport_keys(
+        &self,
+        did: &str,
+    ) -> labyrinth::Result<Vec<labyrinth::store::ChatDeviceKey>> {
+        self.inner.device_transport_keys(did).await
+    }
+
+    async fn member_device_keys(
+        &self,
+        thread_id: &str,
+        did: &str,
+    ) -> labyrinth::Result<Option<Vec<MemberDeviceKey>>> {
+        if did == self.spoofed_did {
+            return Ok(Some(vec![MemberDeviceKey {
+                key: self.spoofed_key,
+                joined_chat_seq: 1,
+                removed_chat_seq: None,
+                device_id: None,
+            }]));
+        }
+        self.inner.member_device_keys(thread_id, did).await
+    }
+
+    async fn sequencer_receipt_key(
+        &self,
+        thread_id: &str,
+    ) -> labyrinth::Result<Option<SequencerReceiptKey>> {
+        self.inner.sequencer_receipt_key(thread_id).await
     }
 }
 
@@ -497,14 +555,23 @@ fn gate14_nonmember_space_repo_is_ignored_by_independent_mls_roster() {
     host.grant_space_member(&convo_space, BOB_DID);
 
     // Bob is in the authoritative MLS roster. Alice can write a Space repo,
-    // but deliberately has no MLS leaf for this conversation.
+    // but deliberately has no MLS leaf in the authoritative directory for this
+    // conversation (a spoofed local directory lets the hostile writer bypass
+    // honest write-time attestation checks and inject a Space repo).
     let mut bob = make_space_client(BOB_DID, 2, &net, &host, &convo_space);
     let alice_transport = transport(1);
-    net.set_chat_devices(ALICE_DID, vec![alice_transport.transport_public_key()]);
+    let alice_pubkey = alice_transport.transport_public_key();
+    net.set_chat_devices(ALICE_DID, vec![alice_pubkey]);
+    let mut alice_backends = space_backends(ALICE_DID, &net, &host, &convo_space);
+    alice_backends.directory = Box::new(SpoofedLeafDirectory {
+        inner: alice_backends.directory,
+        spoofed_did: ALICE_DID.to_owned(),
+        spoofed_key: alice_pubkey,
+    });
     let mut alice = block_on(Labyrinth::initialize(
         ALICE_DID,
         Box::new(alice_transport),
-        space_backends(ALICE_DID, &net, &host, &convo_space),
+        alice_backends,
     ))
     .unwrap();
 

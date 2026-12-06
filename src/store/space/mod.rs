@@ -49,6 +49,35 @@ pub(super) const MAX_SPACE_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const MAX_SPACE_LIST_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 pub(super) const MAX_SPACE_CURSOR_BYTES: usize = 1_024;
 
+/// Maximum response body size for Space writes, control procedures, and small records (`256 KiB`).
+pub const MAX_SPACE_SMALL_RESPONSE_BYTES: usize = 256 * 1024;
+
+/// Maximum response body size for large single-record fetches (`batch`, `ownerBatch`, `mek`, `circleOwnerState`: `2 MiB`).
+pub const MAX_SPACE_RECORD_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum total response header bytes accepted on `query_with_headers_bounded` (`64 KiB`).
+pub const MAX_SPACE_HEADER_BYTES: usize = 64 * 1024;
+
+pub(super) fn max_record_response_bytes(collection: &str) -> usize {
+    match collection {
+        nsid::BATCH | nsid::OWNER_BATCH | nsid::MEK | nsid::CIRCLE_OWNER_STATE => {
+            MAX_SPACE_RECORD_RESPONSE_BYTES
+        }
+        _ => MAX_SPACE_SMALL_RESPONSE_BYTES,
+    }
+}
+
+pub(super) fn next_tid_from(now_ms: u64, counter: &std::sync::atomic::AtomicU64) -> String {
+    const S32: &[u8; 32] = b"234567abcdefghijklmnopqrstuvwxyz";
+    let c = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let us = now_ms.saturating_mul(1_000).wrapping_add(c);
+    let v = ((us & ((1u64 << 53) - 1)) << 10) | (c & 0x3ff);
+    (0..13)
+        .rev()
+        .map(|i| S32[((v >> (5 * i)) & 31) as usize] as char)
+        .collect()
+}
+
 /// The Space NSIDs the stores call.
 pub mod endpoint {
     pub const APPLY_WRITES: &str = "com.atproto.space.applyWrites";
@@ -385,6 +414,24 @@ pub trait SpaceRpc: MaybeSend + MaybeSync {
         params: &[(&str, String)],
     ) -> core::result::Result<Vec<u8>, SpaceError>;
 
+    /// Bounded [`Self::query`] rejecting responses strictly larger than `max_bytes`.
+    async fn query_bounded(
+        &self,
+        nsid: &str,
+        params: &[(&str, String)],
+        max_bytes: usize,
+    ) -> core::result::Result<Vec<u8>, SpaceError> {
+        let body = self.query(nsid, params).await?;
+        if body.len() > max_bytes {
+            return Err(SpaceError::named(
+                502,
+                "ResponseTooLarge",
+                format!("space response exceeds {max_bytes} bytes"),
+            ));
+        }
+        Ok(body)
+    }
+
     /// Query carrying request headers (such as `Accept-Signature` for RFC 9421 + HPKE
     /// `0xFFFF` Export MAC negotiation) and returning `(response_headers, body)`.
     async fn query_with_headers(
@@ -397,11 +444,58 @@ pub trait SpaceRpc: MaybeSend + MaybeSync {
         Ok((Vec::new(), body))
     }
 
+    /// Bounded [`Self::query_with_headers`] capping response headers and body size.
+    async fn query_with_headers_bounded(
+        &self,
+        nsid: &str,
+        params: &[(&str, String)],
+        headers: &[(String, String)],
+        max_bytes: usize,
+    ) -> core::result::Result<(Vec<(String, String)>, Vec<u8>), SpaceError> {
+        let (resp_headers, body) = self.query_with_headers(nsid, params, headers).await?;
+        let header_bytes = resp_headers.iter().try_fold(0usize, |acc, (k, v)| {
+            acc.checked_add(k.len())?.checked_add(v.len())
+        });
+        if header_bytes.is_none_or(|n| n > MAX_SPACE_HEADER_BYTES) {
+            return Err(SpaceError::named(
+                502,
+                "ResponseTooLarge",
+                format!("space response headers exceed {MAX_SPACE_HEADER_BYTES} bytes"),
+            ));
+        }
+        if body.len() > max_bytes {
+            return Err(SpaceError::named(
+                502,
+                "ResponseTooLarge",
+                format!("space response exceeds {max_bytes} bytes"),
+            ));
+        }
+        Ok((resp_headers, body))
+    }
+
     async fn procedure(
         &self,
         nsid: &str,
         payload: &[u8],
     ) -> core::result::Result<Vec<u8>, SpaceError>;
+
+    /// Bounded [`Self::procedure`] rejecting responses strictly larger than `max_bytes`.
+    async fn procedure_bounded(
+        &self,
+        nsid: &str,
+        payload: &[u8],
+        max_bytes: usize,
+    ) -> core::result::Result<Vec<u8>, SpaceError> {
+        let body = self.procedure(nsid, payload).await?;
+        if body.len() > max_bytes {
+            return Err(SpaceError::named(
+                502,
+                "ResponseTooLarge",
+                format!("space response exceeds {max_bytes} bytes"),
+            ));
+        }
+        Ok(body)
+    }
 
     async fn upload_blob(
         &self,
@@ -426,6 +520,25 @@ pub trait SpaceRpc: MaybeSend + MaybeSync {
             "MethodNotImplemented",
             "space.getBlob not configured",
         ))
+    }
+
+    /// Bounded [`Self::get_blob`] rejecting blobs strictly larger than `max_bytes`.
+    async fn get_blob_bounded(
+        &self,
+        space: &str,
+        did: &str,
+        cid: &str,
+        max_bytes: usize,
+    ) -> core::result::Result<Vec<u8>, SpaceError> {
+        let bytes = self.get_blob(space, did, cid).await?;
+        if bytes.len() > max_bytes {
+            return Err(SpaceError::named(
+                502,
+                "ResponseTooLarge",
+                format!("space response exceeds {max_bytes} bytes"),
+            ));
+        }
+        Ok(bytes)
     }
 
     /// Optional host `#atproto_kem` P-256 `did:key:zDn...` for RFC 9421 + HPKE `0xFFFF`
@@ -570,6 +683,10 @@ pub fn map_space_error(e: SpaceError) -> Error {
     let is_not_found_status = e.status == 404 || e.status == 400;
     match e.error.as_deref() {
         Some("MethodNotImplemented") if e.status == 501 => Error::NotSupported("Space endpoint"),
+        Some("ResponseTooLarge") => Error::Backend(
+            e.message
+                .unwrap_or_else(|| "space response exceeds limit".to_owned()),
+        ),
         Some("RecordAlreadyExists" | "InvalidSwap" | "ConcurrentWrite") => Error::Conflict,
         _ if e.status == 409 => Error::Conflict,
         Some("RecordNotFound" | "BlobNotFound") if is_not_found_status => Error::NotFound("record"),
@@ -714,6 +831,7 @@ pub struct SpaceMailboxStore {
     t: Arc<dyn SpaceRpc>,
     keys: Box<dyn KeyPublisher>,
     now_ms: crate::store::ClockFn,
+    tid_counter: std::sync::atomic::AtomicU64,
     page: usize,
     floors: WriterRevFloors,
     version_floors: OwnerStateVersionFloors,
@@ -733,6 +851,7 @@ impl SpaceMailboxStore {
             t: transport.into(),
             keys: Box::new(NoopKeyPublisher),
             now_ms: Arc::new(system_now_ms),
+            tid_counter: std::sync::atomic::AtomicU64::new(1),
             page: LIST_LIMIT,
             floors: WriterRevFloors::new(),
             version_floors: OwnerStateVersionFloors::new(),
@@ -816,7 +935,7 @@ impl SpaceMailboxStore {
         ];
         let body = self
             .t
-            .query(endpoint::LIST_SPACES, &p)
+            .query_bounded(endpoint::LIST_SPACES, &p, MAX_SPACE_SMALL_RESPONSE_BYTES)
             .await
             .map_err(map_space_error)?;
         #[derive(Deserialize)]
@@ -869,7 +988,11 @@ impl SpaceMailboxStore {
             serde_json::to_vec(&input).map_err(|e| Error::Backend(format!("encode: {e}")))?;
         let body = self
             .t
-            .procedure(endpoint::APPLY_WRITES, &payload)
+            .procedure_bounded(
+                endpoint::APPLY_WRITES,
+                &payload,
+                MAX_SPACE_SMALL_RESPONSE_BYTES,
+            )
             .await
             .map_err(map_space_error)?;
         let out: ApplyWritesOut = decode_body(&body)?;
@@ -885,11 +1008,11 @@ impl SpaceMailboxStore {
             .collect())
     }
 
-    async fn get_with_cid<T: DeserializeOwned>(
+    async fn get_with_cid_raw<T: DeserializeOwned>(
         &self,
         collection: &str,
         rkey: &str,
-    ) -> Result<Option<(T, Option<String>)>> {
+    ) -> Result<Option<(T, Option<String>, Value)>> {
         let p = [
             ("space", self.space.to_string()),
             ("repo", self.did.clone()),
@@ -898,17 +1021,33 @@ impl SpaceMailboxStore {
         ];
         match self
             .t
-            .query(endpoint::GET_RECORD, &p)
+            .query_bounded(
+                endpoint::GET_RECORD,
+                &p,
+                max_record_response_bytes(collection),
+            )
             .await
             .map_err(map_space_error)
         {
             Ok(body) => {
                 let out: GetRecordOut = decode_body(&body)?;
-                Ok(Some((decode(out.value)?, out.cid)))
+                let raw = out.value.clone();
+                Ok(Some((decode(out.value)?, out.cid, raw)))
             }
             Err(Error::NotFound("record" | "repo")) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    async fn get_with_cid<T: DeserializeOwned>(
+        &self,
+        collection: &str,
+        rkey: &str,
+    ) -> Result<Option<(T, Option<String>)>> {
+        Ok(self
+            .get_with_cid_raw(collection, rkey)
+            .await?
+            .map(|(value, cid, _)| (value, cid)))
     }
 
     async fn get<T: DeserializeOwned>(&self, collection: &str, rkey: &str) -> Result<Option<T>> {
@@ -929,7 +1068,11 @@ impl SpaceMailboxStore {
             serde_json::to_vec(&input).map_err(|e| Error::Backend(format!("encode: {e}")))?;
         match self
             .t
-            .procedure(endpoint::DELETE_RECORD, &payload)
+            .procedure_bounded(
+                endpoint::DELETE_RECORD,
+                &payload,
+                MAX_SPACE_SMALL_RESPONSE_BYTES,
+            )
             .await
             .map_err(map_space_error)
         {
@@ -963,7 +1106,7 @@ impl SpaceMailboxStore {
             }
             let body = match self
                 .t
-                .query(endpoint::LIST_RECORDS, &p)
+                .query_bounded(endpoint::LIST_RECORDS, &p, MAX_SPACE_RESPONSE_BYTES)
                 .await
                 .map_err(map_space_error)
             {
@@ -1457,13 +1600,15 @@ impl MailboxStore for SpaceMailboxStore {
 
     async fn list_epoch_members(&self, seq: u64) -> Result<Vec<EpochMember>> {
         let prefix = format!("{}-", space_epoch_id(seq));
-        Ok(self
-            .list::<EpochMember>(nsid::EPOCH_MEMBER)
-            .await?
-            .into_iter()
-            .filter(|(k, _)| k.starts_with(&prefix))
-            .map(|(_, m)| m)
-            .collect())
+        // Filter by epoch prefix before decoding so a malformed or squatted member record in
+        // another epoch cannot DoS auditing or restoring the requested epoch.
+        let mut out = Vec::new();
+        for (k, _, v) in self.list_raw_with_cid(nsid::EPOCH_MEMBER, true).await? {
+            if k.starts_with(&prefix) {
+                out.push(decode(v)?);
+            }
+        }
+        Ok(out)
     }
 
     async fn get_epoch_member(
@@ -1478,6 +1623,36 @@ impl MailboxStore for SpaceMailboxStore {
     async fn create_virtual_device(&self, vdevice: &VirtualDevice) -> Result<()> {
         self.create(nsid::VIRTUAL_DEVICE, vdevice.rkey(), vdevice)
             .await
+    }
+
+    async fn create_recovery_bundle(
+        &self,
+        device: &Device,
+        vdevice: &VirtualDevice,
+        member: &EpochMember,
+    ) -> Result<()> {
+        if self.get_epoch(member.epoch_number).await?.is_none() {
+            return Err(Error::NotFound("epoch"));
+        }
+        let writes = [
+            WriteOp::Create {
+                collection: nsid::DEVICE,
+                rkey: Some(hex::encode(&device.device_key_pubkey.0)),
+                value: encode(device)?,
+            },
+            WriteOp::Create {
+                collection: nsid::VIRTUAL_DEVICE,
+                rkey: Some(vdevice.rkey()),
+                value: encode(vdevice)?,
+            },
+            WriteOp::Create {
+                collection: nsid::EPOCH_MEMBER,
+                rkey: Some(member.rkey()),
+                value: encode(member)?,
+            },
+        ];
+        self.apply(&writes).await?;
+        Ok(())
     }
 
     async fn get_virtual_device(&self, vdevice_id: &[u8; 16]) -> Result<Option<VirtualDevice>> {
@@ -1542,19 +1717,85 @@ impl MailboxStore for SpaceMailboxStore {
     }
 
     async fn append_owner_batch(&self, batch: &OwnerBatch) -> Result<String> {
-        let uris = self
-            .apply(&[WriteOp::Create {
+        let space_str = self.space.to_string();
+        let rkey = next_tid_from((self.now_ms)(), &self.tid_counter);
+        let encoded = encode(batch)?;
+        let results = self
+            .apply_results(&[WriteOp::Create {
                 collection: nsid::OWNER_BATCH,
-                rkey: None,
-                value: encode(batch)?,
+                rkey: Some(rkey.clone()),
+                value: encoded.clone(),
             }])
             .await?;
-        match uris.as_slice() {
-            [Some(uri)] => uri_rkey(uri),
-            _ => Err(Error::Backend(
+        let [
+            WriteResult {
+                uri: Some(uri),
+                cid: Some(cid_str),
+            },
+        ] = results.as_slice()
+        else {
+            return Err(Error::Backend(
                 "space applyWrites returned no create result".into(),
-            )),
+            ));
+        };
+        let expected_uri = format!("{space_str}/{}/{}/{rkey}", self.did, nsid::OWNER_BATCH);
+        if uri != &expected_uri {
+            return Err(Error::BadSignature);
         }
+        let parsed_cid: petrel_spaces::Cid = cid_str.parse().map_err(|_| Error::BadSignature)?;
+        petrel_spaces::verify_record_cid(&encoded, &parsed_cid).map_err(|_| Error::BadSignature)?;
+
+        if let Some(kem_key) = self
+            .t
+            .host_kem_did_key(&space_str)
+            .await
+            .map_err(map_space_error)?
+        {
+            let (read_cid, read_batch): (String, OwnerBatch) =
+                SpaceThreadStore::get_record_authenticated_raw(
+                    self.t.as_ref(),
+                    &self.space,
+                    &self.did,
+                    nsid::OWNER_BATCH,
+                    &rkey,
+                    &kem_key,
+                    map_space_error,
+                )
+                .await?
+                .ok_or(Error::NotFound("record"))?;
+            if &read_cid != cid_str || &read_batch != batch {
+                return Err(Error::BadSignature);
+            }
+            let star = SpaceThreadStore::fetch_repo_star_authenticated_with_err_map(
+                self.t.as_ref(),
+                &self.floors,
+                &space_str,
+                &self.did,
+                &kem_key,
+                map_space_error,
+            )
+            .await?;
+            let expected_path = format!("{}/{rkey}", nsid::OWNER_BATCH);
+            let entry = star
+                .records
+                .iter()
+                .find(|e| e.path == expected_path)
+                .ok_or(Error::NotFound("record"))?;
+            if petrel_spaces::Cid::for_dag_cbor(&entry.record_dagcbor) != parsed_cid {
+                return Err(Error::BadSignature);
+            }
+        } else {
+            let (read_batch, read_cid, raw_json): (OwnerBatch, Option<String>, Value) = self
+                .get_with_cid_raw(nsid::OWNER_BATCH, &rkey)
+                .await?
+                .ok_or(Error::NotFound("record"))?;
+            if read_cid.as_deref() != Some(cid_str.as_str()) || &read_batch != batch {
+                return Err(Error::BadSignature);
+            }
+            petrel_spaces::verify_record_cid(&raw_json, &parsed_cid)
+                .map_err(|_| Error::BadSignature)?;
+        }
+        Ok(rkey)
     }
 
     async fn list_owner_batches(
@@ -1596,9 +1837,16 @@ impl MailboxStore for SpaceMailboxStore {
             .await?
             .ok_or(Error::NotFound("attachmentManifest"))?;
         let (cid, meta) = manifest.to_meta()?;
+        if meta.ciphertext_size == 0
+            || meta.ciphertext_size > crate::attachment::MAX_ATTACHMENT_CIPHERTEXT_SIZE
+        {
+            return Err(Error::Malformed("attachment ciphertext size out of bounds"));
+        }
+        let max_bytes = usize::try_from(meta.ciphertext_size)
+            .map_err(|_| Error::Malformed("attachment ciphertext size out of bounds"))?;
         let bytes = self
             .t
-            .get_blob(&self.space.to_string(), &self.did, &cid)
+            .get_blob_bounded(&self.space.to_string(), &self.did, &cid, max_bytes)
             .await
             .map_err(map_space_error)?;
         verify_attachment_ciphertext(&bytes, &meta)?;
@@ -1656,17 +1904,7 @@ impl MailboxStore for SpaceMailboxStore {
             });
         }
         for chunk in writes.chunks(MAX_WRITES) {
-            match self.apply(chunk).await {
-                Ok(_) => {}
-                Err(Error::NotFound("record")) => {
-                    for op in chunk {
-                        if let WriteOp::Delete { collection, rkey } = op {
-                            self.delete_record_idempotent(collection, rkey).await?;
-                        }
-                    }
-                }
-                Err(e) => return Err(e),
-            }
+            self.apply(chunk).await?;
         }
         Ok(())
     }

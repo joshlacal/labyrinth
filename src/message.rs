@@ -36,7 +36,7 @@ const KIND_ATTRIBUTED_FRAME: u8 = 0x03;
 ///
 /// This is retained beside the sequencer receipt, never included in the
 /// blinded commitment that it signs.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct OriginalSenderArchiveAttestation {
     pub sender_did: String,
     pub sender_device_id: String,
@@ -46,6 +46,34 @@ pub struct OriginalSenderArchiveAttestation {
 
 impl OriginalSenderArchiveAttestation {
     pub fn sign(
+        sender_did: String,
+        sender_device_id: String,
+        thread_id: &str,
+        message_id: &str,
+        archive_commitment: &[u8; 32],
+        signer: &dyn TransportSigner,
+    ) -> Self {
+        let pk = signer.transport_public_key();
+        let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript_v2(
+            &sender_did,
+            &sender_device_id,
+            &pk,
+            thread_id,
+            message_id,
+            archive_commitment,
+        );
+        let sig = signer.sign_transport(&transcript);
+        Self {
+            sender_did,
+            sender_device_id,
+            sender_transport_public_key: pk,
+            signature: sig,
+        }
+    }
+
+    /// Test-only helper producing a legacy v1 attestation transcript.
+    #[doc(hidden)]
+    pub fn sign_v1_for_test(
         sender_did: String,
         sender_device_id: String,
         thread_id: &str,
@@ -65,6 +93,30 @@ impl OriginalSenderArchiveAttestation {
     }
 
     pub fn verify(
+        &self,
+        thread_id: &str,
+        message_id: &str,
+        archive_commitment: &[u8; 32],
+    ) -> Result<()> {
+        if self.sender_did.is_empty() || self.sender_device_id.is_empty() {
+            return Err(Error::Malformed("original sender archive identity"));
+        }
+        let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript_v2(
+            &self.sender_did,
+            &self.sender_device_id,
+            &self.sender_transport_public_key,
+            thread_id,
+            message_id,
+            archive_commitment,
+        );
+        verify_transport(
+            &self.sender_transport_public_key,
+            &transcript,
+            &self.signature,
+        )
+    }
+
+    pub(crate) fn verify_v1_fallback(
         &self,
         thread_id: &str,
         message_id: &str,
@@ -116,7 +168,7 @@ fn with_archive_transcript<R>(
 }
 
 /// Sequencer receipt carried alongside a sealed or owner-archived item (`I13`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ArchivedReceipt {
     pub signed: labyrinth_protocol::receipt::SignedSequencerReceipt,
     pub generation: u64,

@@ -8,8 +8,8 @@ use super::members::{Audit, ExcludedMember, ExclusionReason, verify_epoch_member
 use super::{Backends, Labyrinth};
 use crate::device::{ChatBinding, DevicePublic, DeviceRevocation, DeviceSecrets};
 use crate::epoch::{
-    EpochMemberRecord, EpochRecord, EpochSecret, OpenedEpoch, backward_chain, forward_chain,
-    open_genesis_at, open_next_with_additions, verify_member, verify_public,
+    EpochKeys as _, EpochMemberRecord, EpochRecord, EpochSecret, OpenedEpoch, backward_chain,
+    forward_chain, open_genesis_at, open_next_with_additions, verify_member, verify_public,
 };
 use crate::hpke::hawk::HawkEncSecret;
 use crate::mailbox::EpochPublic;
@@ -219,6 +219,7 @@ enum StepOutcome {
 
 async fn step_forward(
     mb: &dyn MailboxStore,
+    dir: &dyn MailboxDirectory,
     did: &str,
     prev: &EpochSecret,
     me: &DevicePublic,
@@ -241,7 +242,9 @@ async fn step_forward(
     let Some(record) = next.value.to_record().ok().filter(|r| r.public.seq == seq) else {
         return Ok(squat("the epoch record does not parse"));
     };
-    let prev_public = epoch_record(mb, prev.seq).await?.1.public;
+    let (_, prev_record) = epoch_record(mb, prev.seq).await?;
+    verify_public(prev, &prev_record.public)?;
+    let prev_public = prev_record.public;
     if record.public.verify(did, Some(&prev_public)).is_err() {
         return Ok(squat(
             "it is not signed by the previous epoch's mailbox key",
@@ -255,8 +258,12 @@ async fn step_forward(
         Err(Error::Malformed("space record")) => None,
         Err(e) => return Err(e),
     };
-    let Some(opener) = opener_raw
-        .and_then(|d| d.to_public().ok())
+    let Some(opener_dev) = opener_raw else {
+        return Ok(squat("its opener has no valid physical device record"));
+    };
+    let Some(opener) = opener_dev
+        .to_public()
+        .ok()
         .filter(|p| p.verify().is_ok() && !p.is_virtual && p.device_key_pub == record.opened_by)
     else {
         return Ok(squat("its opener has no valid physical device record"));
@@ -266,12 +273,28 @@ async fn step_forward(
     }
     // In Gate 3 atomic enrollment (`open_next_enrolling`), a newly enrolled
     // physical device opens `E+1` directly using `E`'s mailbox signing key;
-    // it was not yet a member of `E`, whereas normal rotations have `opener_prev`.
+    // when `opener_prev` is absent, require a verified `ChatBinding` matching
+    // `record.public.attestation.transport_public_key` in the directory AND
+    // prove `opener` is a verified initial member of `E+1`.
     let opener_prev = member(mb, prev.seq, &opener.device_key_pub).await?;
-    if let Some(ref op_prev) = opener_prev
-        && verify_member(prev, op_prev, opener.is_virtual).is_err()
-    {
-        return Ok(squat("its opener's previous epoch membership failed MAC"));
+    if let Some(ref op_prev) = opener_prev {
+        if verify_member(prev, op_prev, opener.is_virtual).is_err() {
+            return Ok(squat("its opener's previous epoch membership failed MAC"));
+        }
+    } else {
+        let Some(binding) = opener_dev.chat_binding().ok().flatten().filter(|b| {
+            b.verify(did, &opener.device_key_pub).is_ok()
+                && b.transport_public_key == record.public.attestation.transport_public_key
+        }) else {
+            return Ok(squat("its non-member opener lacks a verified chat binding"));
+        };
+        let known_transport = dir.device_transport_keys(did).await?;
+        if !known_transport
+            .iter()
+            .any(|k| k.key == binding.transport_public_key)
+        {
+            return Err(Error::Unattested);
+        }
     }
     let mine = member(mb, seq, &me.device_key_pub)
         .await?
@@ -284,7 +307,27 @@ async fn step_forward(
         opener_prev_member: opener_prev.as_ref(),
     };
     match forward_chain(did, prev, &prev_public, &opened, storage, me.is_virtual) {
-        Ok(e) => Ok(StepOutcome::Valid(Box::new(e))),
+        Ok(e) => {
+            if opener_prev.is_none() {
+                let Some(opener_curr) = member(mb, seq, &opener.device_key_pub).await? else {
+                    return Ok(squat(
+                        "its non-member opener is not a member of the new epoch",
+                    ));
+                };
+                if opener_curr.encrypted_entropy.is_none()
+                    || verify_member(&e, &opener_curr, false).is_err()
+                {
+                    return Ok(squat("its non-member opener failed new-epoch MAC"));
+                }
+                if verify_epoch_members_hash(mb, &e, &record.public)
+                    .await
+                    .is_err()
+                {
+                    return Ok(squat("its initial member hash does not verify"));
+                }
+            }
+            Ok(StepOutcome::Valid(Box::new(e)))
+        }
         Err(_) => Ok(squat("the entropy addressed to this device does not open")),
     }
 }
@@ -293,6 +336,7 @@ async fn step_forward(
 /// Returns every epoch reached, `start` first.
 pub(super) async fn chain_forward(
     mb: &dyn MailboxStore,
+    dir: &dyn MailboxDirectory,
     did: &str,
     start: EpochSecret,
     me: &DevicePublic,
@@ -302,7 +346,7 @@ pub(super) async fn chain_forward(
     let mut out = vec![start];
     loop {
         let prev = out.last().expect("non-empty");
-        match step_forward(mb, did, prev, me, storage, revoked).await? {
+        match step_forward(mb, dir, did, prev, me, storage, revoked).await? {
             StepOutcome::Absent => return Ok(out),
             StepOutcome::Valid(e) => out.push(*e),
             StepOutcome::Squatted { seq, reason } => {
@@ -401,7 +445,7 @@ pub(super) async fn chain_forward_healing_squats(
     let mut heals = 0usize;
     loop {
         let prev = out.last().expect("non-empty").clone();
-        match step_forward(mb, did, &prev, me, storage, revoked).await? {
+        match step_forward(mb, dir, did, &prev, me, storage, revoked).await? {
             StepOutcome::Absent => return Ok(out),
             StepOutcome::Valid(e) => out.push(*e),
             StepOutcome::Squatted { seq, reason } => {
@@ -409,13 +453,15 @@ pub(super) async fn chain_forward_healing_squats(
                     return Err(Error::EpochSquatted { seq, reason });
                 }
                 ensure_seq_unanchored_in_directory(dir, did, seq, prev.seq).await?;
-                match step_forward(mb, did, &prev, me, storage, revoked).await? {
+                match step_forward(mb, dir, did, &prev, me, storage, revoked).await? {
                     StepOutcome::Absent => return Ok(out),
                     StepOutcome::Valid(e) => out.push(*e),
-                    StepOutcome::Squatted { .. } => {
-                        mb.delete_squatted_epoch(seq).await?;
-                        heals += 1;
-                    }
+                    StepOutcome::Squatted { .. } => match mb.delete_squatted_epoch(seq).await {
+                        Ok(()) | Err(Error::NotFound("record")) => {
+                            heals += 1;
+                        }
+                        Err(e) => return Err(e),
+                    },
                 }
             }
         }
@@ -434,18 +480,25 @@ pub(super) async fn clear_unanchored_invalid_successor(
         .seq
         .checked_add(1)
         .ok_or(Error::Malformed("epoch sequence overflow"))?;
-    match is_epoch_header_or_opener_invalid(mb, did, prev_public, next_seq).await? {
-        None | Some(false) => return Ok(()),
-        Some(true) => {}
+    for _ in 0..4 {
+        match is_epoch_header_or_opener_invalid(mb, did, prev_public, next_seq).await? {
+            None | Some(false) => return Ok(()),
+            Some(true) => {}
+        }
+        ensure_seq_unanchored_in_directory(dir, did, next_seq, prev_public.seq).await?;
+        if !matches!(
+            is_epoch_header_or_opener_invalid(mb, did, prev_public, next_seq).await?,
+            Some(true)
+        ) {
+            return Ok(());
+        }
+        match mb.delete_squatted_epoch(next_seq).await {
+            Ok(()) => return Ok(()),
+            Err(Error::NotFound("record")) => continue,
+            Err(e) => return Err(e),
+        }
     }
-    ensure_seq_unanchored_in_directory(dir, did, next_seq, prev_public.seq).await?;
-    if matches!(
-        is_epoch_header_or_opener_invalid(mb, did, prev_public, next_seq).await?,
-        Some(true)
-    ) {
-        mb.delete_squatted_epoch(next_seq).await?;
-    }
-    Ok(())
+    Err(Error::Conflict)
 }
 
 /// SPEC §10 epoch-integrity check ([CB-28]): the account's published latest epoch
@@ -844,6 +897,7 @@ impl Labyrinth {
             .ok_or(Error::NotFound("epoch"))?;
         let reached = chain_forward(
             self.b.mailbox.as_ref(),
+            self.b.directory.as_ref(),
             &self.did,
             start,
             self.device.public(),
@@ -877,11 +931,16 @@ impl Labyrinth {
         .await?;
         let all_revoked = self.all_revoked_keys();
         let mut discovered_revocations = BTreeSet::new();
-        let mut latest_audit = None;
+        let mut verified_records = Vec::with_capacity(reached.len());
         for epoch in &reached {
             let (_, rec) = epoch_record(self.b.mailbox.as_ref(), epoch.seq).await?;
+            verify_public(epoch, &rec.public)?;
             rec.verify_revocations(&self.did)?;
             discovered_revocations.extend(rec.revocations.iter().map(|k| k.0));
+            verified_records.push(rec);
+        }
+        let mut latest_audit = None;
+        for (epoch, rec) in reached.iter().zip(verified_records.iter()) {
             let audit = self.audit_epoch(epoch).await?;
             let is_disallowed_revoked = |key: &[u8; 32]| {
                 if self.revoked.contains(key) {
@@ -911,7 +970,7 @@ impl Labyrinth {
                     reason: "it re-admits a device this client revoked",
                 });
             }
-            self.check_not_tampered(epoch.seq, &audit)?;
+            self.check_not_tampered_with_revoked(epoch.seq, &audit, &discovered_revocations)?;
             audit.verify_members_hash(epoch.seq, &rec.public)?;
             latest_audit = Some(audit);
         }
@@ -1007,6 +1066,7 @@ impl Labyrinth {
                 .ok_or(Error::NotFound("epoch"))?;
             match step_forward(
                 self.b.mailbox.as_ref(),
+                self.b.directory.as_ref(),
                 &self.did,
                 &prev,
                 self.device.public(),
@@ -1027,6 +1087,7 @@ impl Labyrinth {
                 }
                 StepOutcome::Valid(next_epoch) => {
                     let (_, rec) = epoch_record(self.b.mailbox.as_ref(), next_epoch.seq).await?;
+                    verify_public(next_epoch.as_ref(), &rec.public)?;
                     rec.verify_revocations(&self.did)?;
                     let audit = self.audit_epoch(&next_epoch).await?;
                     let served_revoked = confirmed_epoch_member_keys(&audit)
@@ -1077,6 +1138,7 @@ impl Labyrinth {
             .ok_or(Error::NotFound("epoch"))?;
         match step_forward(
             self.b.mailbox.as_ref(),
+            self.b.directory.as_ref(),
             &self.did,
             &prev,
             self.device.public(),
@@ -1088,6 +1150,7 @@ impl Labyrinth {
             StepOutcome::Absent => return Ok(false),
             StepOutcome::Valid(next_epoch) => {
                 let (_, rec) = epoch_record(self.b.mailbox.as_ref(), next_epoch.seq).await?;
+                verify_public(next_epoch.as_ref(), &rec.public)?;
                 rec.verify_revocations(&self.did)?;
                 let audit = self.audit_epoch(&next_epoch).await?;
                 audit.verify_members_hash(next_epoch.seq, &rec.public)?;
@@ -1128,17 +1191,30 @@ impl Labyrinth {
             .await
             && my_dev.revoked_at.is_some()
         {
+            let (_, prev_rec) = epoch_record(self.b.mailbox.as_ref(), prev.seq).await?;
+            verify_public(&prev, &prev_rec.public)?;
+            prev_rec.verify_revocations(&self.did)?;
+            let mut combined_revoked = all_revoked.clone();
+            combined_revoked.extend(prev_rec.revocations.iter().map(|k| k.0));
             let all_devices = self.b.mailbox.list_devices().await?;
-            let known_transport: BTreeSet<[u8; 32]> = self
+            let current_transport: BTreeSet<[u8; 32]> = self
                 .b
                 .directory
                 .device_transport_keys(&self.did)
                 .await?
                 .into_iter()
+                .filter(|k| k.is_current())
                 .map(|k| k.key)
                 .collect();
-            let valid_revokers =
-                super::members::valid_revoker_keys(&self.did, &all_devices, &known_transport);
+            let raw_members = self.b.mailbox.list_epoch_members(prev.seq).await?;
+            let epoch_physical = super::members::verified_physical_member_keys(&prev, &raw_members);
+            let valid_revokers = super::members::valid_revoker_keys(
+                &self.did,
+                &all_devices,
+                &current_transport,
+                &epoch_physical,
+                &combined_revoked,
+            );
             if matches!(
                 super::members::check_signed_revocation(
                     &self.did,
@@ -1152,53 +1228,66 @@ impl Labyrinth {
             }
         }
 
-        // Cross-check the directory (`CompositeDirectory` = PDS + `mls-ds`) BEFORE
-        // deleting from the mailbox Space: if either directory source already anchors
-        // `seq` (or is incomplete/divergent), never delete `epoch/<seq>`.
-        ensure_seq_unanchored_in_directory(self.b.directory.as_ref(), &self.did, seq, self.latest)
+        for _ in 0..4 {
+            // Cross-check the directory (`CompositeDirectory` = PDS + `mls-ds`) BEFORE
+            // deleting from the mailbox Space: if either directory source already anchors
+            // `seq` (or is incomplete/divergent), never delete `epoch/<seq>`.
+            ensure_seq_unanchored_in_directory(
+                self.b.directory.as_ref(),
+                &self.did,
+                seq,
+                self.latest,
+            )
             .await?;
 
-        // Re-verify one final time right before deletion so a sibling rotation
-        // that landed while querying the directory is never clobbered.
-        match step_forward(
-            self.b.mailbox.as_ref(),
-            &self.did,
-            &prev,
-            self.device.public(),
-            &self.device.storage,
-            &all_revoked,
-        )
-        .await?
-        {
-            StepOutcome::Absent => return Ok(false),
-            StepOutcome::Valid(next_epoch) => {
-                let (_, rec) = epoch_record(self.b.mailbox.as_ref(), next_epoch.seq).await?;
-                rec.verify_revocations(&self.did)?;
-                let audit = self.audit_epoch(&next_epoch).await?;
-                audit.verify_members_hash(next_epoch.seq, &rec.public)?;
-                let served_revoked = confirmed_epoch_member_keys(&audit)
-                    .map(|m| m.0)
-                    .chain(
-                        audit
-                            .excluded
-                            .iter()
-                            .filter_map(|m| m.device_key.map(|k| k.0)),
-                    )
-                    .any(|k| all_revoked.contains(&k));
-                if !served_revoked {
-                    self.sync_epochs().await?;
-                    return Ok(false);
+            // Re-verify right before deletion (and on every concurrent-delete retry)
+            // so a sibling rotation that landed in the race window is never clobbered.
+            match step_forward(
+                self.b.mailbox.as_ref(),
+                self.b.directory.as_ref(),
+                &self.did,
+                &prev,
+                self.device.public(),
+                &self.device.storage,
+                &all_revoked,
+            )
+            .await?
+            {
+                StepOutcome::Absent => return Ok(false),
+                StepOutcome::Valid(next_epoch) => {
+                    let (_, rec) = epoch_record(self.b.mailbox.as_ref(), next_epoch.seq).await?;
+                    verify_public(next_epoch.as_ref(), &rec.public)?;
+                    rec.verify_revocations(&self.did)?;
+                    let audit = self.audit_epoch(&next_epoch).await?;
+                    audit.verify_members_hash(next_epoch.seq, &rec.public)?;
+                    let served_revoked = confirmed_epoch_member_keys(&audit)
+                        .map(|m| m.0)
+                        .chain(
+                            audit
+                                .excluded
+                                .iter()
+                                .filter_map(|m| m.device_key.map(|k| k.0)),
+                        )
+                        .any(|k| all_revoked.contains(&k));
+                    if !served_revoked {
+                        self.sync_epochs().await?;
+                        return Ok(false);
+                    }
+                    return Err(Error::EpochSquatted {
+                        seq,
+                        reason: "it re-admits a device this client revoked",
+                    });
                 }
-                return Err(Error::EpochSquatted {
-                    seq,
-                    reason: "it re-admits a device this client revoked",
-                });
+                StepOutcome::Squatted { .. } => {}
             }
-            StepOutcome::Squatted { .. } => {}
-        }
 
-        self.b.mailbox.delete_squatted_epoch(seq).await?;
-        Ok(true)
+            match self.b.mailbox.delete_squatted_epoch(seq).await {
+                Ok(()) => return Ok(true),
+                Err(Error::NotFound("record")) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Error::Conflict)
     }
 
     /// SPEC §10 mitigation for a backend that hides newer epochs: fails with
@@ -1502,6 +1591,7 @@ impl Labyrinth {
 
             let reached = chain_forward(
                 self.b.mailbox.as_ref(),
+                self.b.directory.as_ref(),
                 &self.did,
                 base_secret,
                 self.device.public(),
@@ -1520,6 +1610,7 @@ impl Labyrinth {
             let mut latest_audit = None;
             for ep in &reached {
                 let (_, rec) = epoch_record(self.b.mailbox.as_ref(), ep.seq).await?;
+                verify_public(ep, &rec.public)?;
                 rec.verify_revocations(&self.did)?;
                 chain_revoked.extend(rec.revocations.iter().map(|k| k.0));
                 let audit = self.audit_epoch(ep).await?;
@@ -1688,12 +1779,14 @@ impl Labyrinth {
             let Ok((record, _)) = vdev.to_bundle_for_did(&self.did) else {
                 continue;
             };
-            if super::enroll::vdevice_stale_at_ms(record.mechanism, &vdev, now)
-                .ok()
-                .flatten()
-                .is_some_and(|stale_at| now >= stale_at)
-            {
-                expired.insert(record.public.device_key_pub.0);
+            match super::enroll::vdevice_stale_at_ms(record.mechanism, &vdev, now) {
+                Ok(Some(stale_at)) if now >= stale_at => {
+                    expired.insert(record.public.device_key_pub.0);
+                }
+                Err(_) if matches!(record.mechanism, Mechanism::Keychain | Mechanism::Passkey) => {
+                    expired.insert(record.public.device_key_pub.0);
+                }
+                Ok(_) | Err(_) => {}
             }
         }
         Ok(expired)
@@ -1719,6 +1812,7 @@ impl Labyrinth {
         }
         let mb = self.b.mailbox.as_ref();
         let (_, prev_record) = epoch_record(mb, prev.seq).await?;
+        verify_public(&prev, &prev_record.public)?;
         prev_record.verify_revocations(&self.did)?;
         let audit = self.audit_epoch(&prev).await?;
         self.check_not_tampered(prev.seq, &audit)?;
@@ -1840,7 +1934,7 @@ impl Labyrinth {
         if !cumulative_revoked.is_empty() {
             new.record.sign_revocations(
                 &self.did,
-                &self.device.device_key,
+                &pending.mailbox_keys().sig_secret,
                 cumulative_revoked.iter().copied().map(XVerifyingKey),
             )?;
         }

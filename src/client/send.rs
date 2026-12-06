@@ -313,11 +313,8 @@ impl Labyrinth {
             {
                 return Err(Error::BadSignature);
             }
-            receipt.original_sender_attestation.verify(
-                thread_id,
-                message_id,
-                &receipt.signed.payload.archive_commitment,
-            )?;
+            self.verify_original_sender_attestation(thread_id, message_id, receipt)
+                .await?;
             if *verify_commitment {
                 labyrinth_protocol::verify_archived_item_commitment(
                     &receipt.signed,
@@ -405,6 +402,7 @@ impl Labyrinth {
             Some(m) => m,
             None => {
                 let (_, keys) = self.my_keys(self.latest).await?;
+                self.seed_store_writer_floors();
                 let mut written = None;
                 for attempt in 0..FLUSH_CONFLICT_MAX_ATTEMPTS {
                     let mut m = Mek::generate(&heads)?;
@@ -420,17 +418,44 @@ impl Labyrinth {
                         Err(Error::Conflict) if attempt + 1 < FLUSH_CONFLICT_MAX_ATTEMPTS => {
                             super::owner_state::conflict_backoff_jitter();
                         }
-                        Err(err) => return Err(err),
+                        Err(err) => {
+                            self.replace_store_writer_floors();
+                            return Err(err);
+                        }
                     }
                 }
-                let (m, rec) = written.ok_or(Error::Conflict)?;
+                let Some((m, rec)) = written else {
+                    self.replace_store_writer_floors();
+                    return Err(Error::Conflict);
+                };
                 self.meks
                     .entry(thread_id.to_owned())
                     .or_default()
                     .push(m.clone());
+                let prev_floors = self.writer_floors.clone();
+                match self.merged_writer_floors() {
+                    Ok(merged) => {
+                        self.writer_floors = merged;
+                        self.replace_store_writer_floors();
+                    }
+                    Err(err) => {
+                        if let Some(v) = self.meks.get_mut(thread_id) {
+                            v.pop();
+                        }
+                        self.replace_store_writer_floors();
+                        return Err(err);
+                    }
+                }
                 // [CB-30] Persist exported state immediately after publishing a new MEK,
                 // before `flush_sender` / `flush` can fail or the app can be killed.
-                self.checkpoint_state()?;
+                if let Err(err) = self.checkpoint_state() {
+                    if let Some(v) = self.meks.get_mut(thread_id) {
+                        v.pop();
+                    }
+                    self.writer_floors = prev_floors;
+                    self.replace_store_writer_floors();
+                    return Err(err);
+                }
                 out.mek_written = Some(rec);
                 m
             }
@@ -628,6 +653,7 @@ impl Labyrinth {
         if items.iter().any(|item| item.mek_id != mek_id) {
             return Err(Error::Malformed("pending sender batch mixes MEKs"));
         }
+        self.seed_store_writer_floors();
         let mut flushed_rkey = None;
         for attempt in 0..FLUSH_CONFLICT_MAX_ATTEMPTS {
             let items = self
@@ -644,10 +670,17 @@ impl Labyrinth {
                 Err(Error::Conflict) if attempt + 1 < FLUSH_CONFLICT_MAX_ATTEMPTS => {
                     super::owner_state::conflict_backoff_jitter();
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    self.replace_store_writer_floors();
+                    return Err(err);
+                }
             }
         }
-        let rkey = flushed_rkey.ok_or(Error::Conflict)?;
+        let Some(rkey) = flushed_rkey else {
+            self.replace_store_writer_floors();
+            return Err(Error::Conflict);
+        };
+        self.sync_store_writer_floors()?;
         let count = self.outbox.remove(thread_id).map_or(0, |v| v.len());
         self.outbox_rosters.remove(thread_id);
         Ok(Some(FlushedBatch {
@@ -672,6 +705,7 @@ impl Labyrinth {
         if items.iter().any(|item| item.epoch_seq != self.latest) {
             return Err(Error::WrongEpoch);
         }
+        self.seed_store_writer_floors();
         let mut flushed_rkey = None;
         for attempt in 0..FLUSH_CONFLICT_MAX_ATTEMPTS {
             let items = self
@@ -688,10 +722,17 @@ impl Labyrinth {
                 Err(Error::Conflict) if attempt + 1 < FLUSH_CONFLICT_MAX_ATTEMPTS => {
                     super::owner_state::conflict_backoff_jitter();
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    self.replace_store_writer_floors();
+                    return Err(err);
+                }
             }
         }
-        let rkey = flushed_rkey.ok_or(Error::Conflict)?;
+        let Some(rkey) = flushed_rkey else {
+            self.replace_store_writer_floors();
+            return Err(Error::Conflict);
+        };
+        self.sync_store_writer_floors()?;
         let count = self.owner_outbox.remove(thread_id).map_or(0, |v| v.len());
         Ok(Some(FlushedBatch {
             thread_id: thread_id.to_owned(),

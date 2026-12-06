@@ -144,13 +144,15 @@ fn thread_readers_fail_closed_without_a_host_kem_key() {
     let host = MemorySpaceHost::new();
     let space = conversation(&host);
     block_on(writer(&host, ALICE, &space).append_batch(&batch())).unwrap();
+    block_on(writer(&host, BOB, &space).append_batch(&batch())).unwrap();
 
     let bob = SpaceThreadStore::new(
         Arc::new(Relay::new(host.client(BOB), false)) as Arc<dyn SpaceRpc>,
         BOB,
     );
     bob.set_thread_space(THREAD, space.clone());
-    block_on(bob.append_batch(&batch())).unwrap();
+    let e = block_on(bob.append_batch(&batch())).unwrap_err();
+    assert!(auth_failure(&e), "append_batch: {e}");
 
     let e = block_on(bob.list_batches(THREAD, None, TimeRange::ALL)).unwrap_err();
     assert!(auth_failure(&e), "list_batches: {e}");

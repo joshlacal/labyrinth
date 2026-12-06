@@ -412,7 +412,15 @@ mod tests {
     fn create_open_round_trip() {
         let did = "did:plc:vdev";
         let (me, epoch, code) = setup();
-        let (rec, member) = create(did, &code, &me, &epoch, Mechanism::Code).unwrap();
+        let (rec, member) = create_at(
+            did,
+            &code,
+            &me,
+            &epoch,
+            Mechanism::Code,
+            "2026-11-01T00:00:00.000Z",
+        )
+        .unwrap();
         verify_member(&epoch, &member, true).unwrap();
         let r = open(&rec, &code, did).unwrap();
         assert_eq!(r.epoch.seq(), 2);
@@ -426,7 +434,15 @@ mod tests {
     fn every_encrypted_field_is_bound_to_its_aad() {
         let did = "did:plc:vdev";
         let (me, epoch, code) = setup();
-        let (rec, _) = create(did, &code, &me, &epoch, Mechanism::Code).unwrap();
+        let (rec, _) = create_at(
+            did,
+            &code,
+            &me,
+            &epoch,
+            Mechanism::Code,
+            "2026-11-01T00:00:00.000Z",
+        )
+        .unwrap();
         fn field(r: &mut VirtualDeviceRecord, i: usize) -> &mut Vec<u8> {
             match i {
                 0 => &mut r.encrypted_device_key_priv,

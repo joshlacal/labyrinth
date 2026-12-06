@@ -7,8 +7,13 @@ pub const RECEIPT_DOMAIN_V2: &[u8] = b"catbird-mls-sequencer-receipt-v2\0";
 /// Required DID verification-method fragment for sequencer receipt signing keys.
 pub const RECEIPT_VERIFICATION_FRAGMENT: &str = "#mls-receipt-1";
 
-/// Domain label for the original sender's archive attestation.
+/// Domain label for the original sender's archive attestation (legacy v1).
 pub const ORIGINAL_SENDER_ARCHIVE_DOMAIN: &[u8] = b"catbird.labyrinth.original_sender_archive.v1\0";
+
+/// Domain label for v2 original-sender archive attestations binding
+/// `(sender_did, sender_device_id, sender_transport_public_key, thread_id, message_id, archive_commitment)`.
+pub const ORIGINAL_SENDER_ARCHIVE_DOMAIN_V2: &[u8] =
+    b"catbird.labyrinth.original_sender_archive.v2\0";
 
 /// XEdDSA self-signature prefix over `epochHead`.
 pub const EPOCH_SELF_SIG_PREFIX: &[u8] = b"minos.unstructured_signature.epoch_self:";
@@ -58,6 +63,36 @@ pub fn original_sender_archive_transcript(
             + archive_commitment.len(),
     );
     out.extend_from_slice(ORIGINAL_SENDER_ARCHIVE_DOMAIN);
+    push_len_prefixed(&mut out, thread_id.as_bytes());
+    push_len_prefixed(&mut out, message_id.as_bytes());
+    out.extend_from_slice(archive_commitment);
+    out
+}
+
+/// Canonical v2 original-sender archive transcript binding `(sender_did, sender_device_id,
+/// sender_transport_public_key, thread_id, message_id, archive_commitment)`.
+pub fn original_sender_archive_transcript_v2(
+    sender_did: &str,
+    sender_device_id: &str,
+    sender_transport_public_key: &[u8; 32],
+    thread_id: &str,
+    message_id: &str,
+    archive_commitment: &[u8; 32],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        ORIGINAL_SENDER_ARCHIVE_DOMAIN_V2.len()
+            + 4 * 4
+            + sender_did.len()
+            + sender_device_id.len()
+            + 32
+            + thread_id.len()
+            + message_id.len()
+            + archive_commitment.len(),
+    );
+    out.extend_from_slice(ORIGINAL_SENDER_ARCHIVE_DOMAIN_V2);
+    push_len_prefixed(&mut out, sender_did.as_bytes());
+    push_len_prefixed(&mut out, sender_device_id.as_bytes());
+    out.extend_from_slice(sender_transport_public_key);
     push_len_prefixed(&mut out, thread_id.as_bytes());
     push_len_prefixed(&mut out, message_id.as_bytes());
     out.extend_from_slice(archive_commitment);

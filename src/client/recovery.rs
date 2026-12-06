@@ -12,9 +12,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::members::{check_signed_revocation, valid_revoker_keys};
+use super::members::{check_signed_revocation, valid_revoker_keys, verified_physical_member_keys};
 use super::{Labyrinth, RotationReport};
-use crate::epoch::verify_member;
+use crate::epoch::{verify_member, verify_public};
 use crate::records::ms_from_datetime;
 use crate::sign::XVerifyingKey;
 use crate::virtual_device::Mechanism;
@@ -23,6 +23,9 @@ use crate::{Error, Result};
 /// Inactivity after which an automatically stored bundle becomes stale:
 /// 180 days.
 pub const AUTO_RECOVERY_TTL_MS: u64 = 180 * 24 * 60 * 60 * 1000;
+
+/// Maximum forward clock skew tolerated on virtual-device `createdAt` timestamps (`5m`).
+pub const MAX_CLOCK_SKEW_MS: u64 = 5 * 60 * 1000;
 
 /// When a bundle of `mechanism`, created at `created_ms` and last used at
 /// `last_used_ms`, becomes stale; `None` if it never does.
@@ -72,17 +75,34 @@ impl Labyrinth {
             .epochs
             .get(&self.latest)
             .ok_or(Error::NotFound("epoch"))?;
+        let (_, latest_rec) = super::epochs::epoch_record(mb, self.latest).await?;
+        verify_public(epoch, &latest_rec.public)?;
+        latest_rec.verify_revocations(&self.did)?;
         let now_ms = self.b.clock.now_ms();
         let all_devices = mb.list_devices().await?;
-        let known_transport: BTreeSet<[u8; 32]> = self
+        let current_transport: BTreeSet<[u8; 32]> = self
             .b
             .directory
             .device_transport_keys(&self.did)
             .await
-            .map(|keys| keys.into_iter().map(|k| k.key).collect())
+            .map(|keys| {
+                keys.into_iter()
+                    .filter(|k| k.is_current())
+                    .map(|k| k.key)
+                    .collect()
+            })
             .unwrap_or_default();
-        let valid_revokers = valid_revoker_keys(&self.did, &all_devices, &known_transport);
-        let all_revoked = self.all_revoked_keys();
+        let raw_members = mb.list_epoch_members(self.latest).await?;
+        let epoch_physical = verified_physical_member_keys(epoch, &raw_members);
+        let mut all_revoked = self.all_revoked_keys();
+        all_revoked.extend(latest_rec.revocations.iter().map(|k| k.0));
+        let valid_revokers = valid_revoker_keys(
+            &self.did,
+            &all_devices,
+            &current_transport,
+            &epoch_physical,
+            &all_revoked,
+        );
 
         let mut bundles = BTreeMap::new();
         for entry in mb.list_virtual_device_records().await? {
@@ -93,6 +113,9 @@ impl Labyrinth {
             let Ok(created_at_ms) = ms_from_datetime(&v.created_at) else {
                 continue;
             };
+            if created_at_ms > now_ms.saturating_add(MAX_CLOCK_SKEW_MS) {
+                continue;
+            }
             let key = rec.public.device_key_pub.0;
             match bundles.entry(key) {
                 std::collections::btree_map::Entry::Occupied(mut e) => {
@@ -106,7 +129,7 @@ impl Labyrinth {
 
         let mut out = Vec::new();
         let mut seen = BTreeSet::new();
-        for raw_member in mb.list_epoch_members(self.latest).await? {
+        for raw_member in raw_members {
             let Ok(member) = raw_member.to_record() else {
                 continue;
             };
@@ -132,6 +155,7 @@ impl Labyrinth {
             {
                 continue;
             }
+            let clamped_created_ms = (*created_at_ms).min(now_ms);
             // `lastUsedAt` is an unsigned hint: malformed, pre-creation, or
             // future-dated values are ignored so a store cannot stretch TTL
             // past `created_at_ms + AUTO_RECOVERY_TTL_MS`.
@@ -139,7 +163,11 @@ impl Labyrinth {
                 .last_used_at
                 .as_deref()
                 .and_then(|ts| ms_from_datetime(ts).ok())
-                .filter(|&ts| ts >= *created_at_ms && ts <= now_ms);
+                .filter(|&ts| ts >= clamped_created_ms && ts <= now_ms);
+            let Ok(stale_at_ms) = super::enroll::vdevice_stale_at_ms(rec.mechanism, v, now_ms)
+            else {
+                continue;
+            };
             let signed_revoked = matches!(
                 check_signed_revocation(
                     &self.did,
@@ -154,9 +182,9 @@ impl Labyrinth {
                 vdevice_id: rec.vdevice_id,
                 mechanism: rec.mechanism,
                 device_key: rec.public.device_key_pub,
-                created_at_ms: *created_at_ms,
+                created_at_ms: clamped_created_ms,
                 last_used_at_ms,
-                stale_at_ms: recovery_stale_at(rec.mechanism, *created_at_ms, last_used_at_ms),
+                stale_at_ms,
                 revoked,
             });
         }
