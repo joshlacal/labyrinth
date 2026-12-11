@@ -23,7 +23,7 @@ What gets archived is the canonical chat frame (`MLSMessagePayload` JSON) togeth
 Every archived message carries two pieces of evidence:
 
 - the **sequencer receipt**: an ES256 signature from the conversation's sequencer over the conversation, group, epoch, sender device, entry ID, archive commitment, sequence number and time. It names its exact verification method, `{sequencerDid}#mls-receipt-N`. It provides **order**, not sender identity;
-- the **original-sender attestation**: the sender device's Ed25519 signature over the thread ID, message ID and archive commitment. It provides **identity**.
+- the **original-sender attestation**: the sender device's Ed25519 signature over its DID, device ID, transport key, thread ID, message ID and archive commitment. Readers also recognize earlier attestations and check the device's key and membership at the receipt position. It provides **identity**.
 
 The first valid receipt for a conversation durably switches it to *receipts required*. Retired receipt keys are kept by key ID, and a key ID can never be reused with different bytes, so removing a key from the sequencer's DID document never lets receiptless history back in.
 

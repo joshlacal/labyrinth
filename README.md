@@ -70,7 +70,7 @@ let history = alice.load_thread("conv-1", TimeRange::ALL).await?;
 
 ```bash
 cargo test --release                  # release mode keeps the ML-KEM and recovery-code tests fast
-cargo test --release --all-features   # `space` is the only feature, and it is on by default
+cargo test --release --all-features   # also enable the sim and plant_p16 fault-injection paths
 cargo clippy --all-targets --all-features -- -D warnings
 cargo fmt --check
 ```

@@ -37,7 +37,7 @@ A sender accepts a peer's head only if the attesting key belongs to one of that 
 
 ### Publication and pinning
 
-Each new head is published to the account's **public** PDS repo (`blue.catbird.labyrinth.mailboxKeys/<12-digit epoch>`, then `self`) and to mls-ds's append-only chain. A locally opened epoch stays *pending* until both sources hold exactly the same head, and the client retries on session open and sync ([CB-19]).
+For a genesis, including a restart above a purge floor, the client publishes to the configured extra destinations (mls-ds in Catbird) before it writes the create-only PDS snapshot. A refusal leaves the PDS epoch number available for a retry. A rotation tries the mailbox first and then each extra destination. Each new head is published to the account's **public** PDS repo (`blue.catbird.labyrinth.mailboxKeys/<12-digit epoch>`, then `self`) and to mls-ds's append-only chain. A locally opened epoch stays *pending* until both sources hold exactly the same head, and the client retries on session open and sync ([CB-19]).
 
 Each device **pins**, per peer DID, the newest `(epochNumber, epochHead, signingPubkey)` it has accepted ([CB-29]):
 
