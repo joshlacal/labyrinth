@@ -504,7 +504,7 @@ fn recent_mailbox_keys_stop_at_a_restarted_genesis() {
         let clock = TestClock::default();
         net.register_chat_device(ALICE, signer(1).transport_public_key());
 
-        let mut alice = Labyrinth::initialize(
+        let alice = Labyrinth::initialize(
             ALICE,
             Box::new(signer(1)),
             backends_for(&net, ALICE, &clock, None),
