@@ -492,3 +492,53 @@ fn start_fresh_over_an_orphaned_pds_genesis_forks_until_the_restart_moves_past_i
         assert!(anchored.is_genesis());
     });
 }
+
+/// A restarted chain has no epoch below its genesis. The recent-keys window
+/// (Circles wraps to "current and previous") must end at that genesis instead
+/// of failing with `NotFound("epoch")` for the purged predecessor, and must
+/// still reach back across rotations made after the restart.
+#[test]
+fn recent_mailbox_keys_stop_at_a_restarted_genesis() {
+    block_on(async {
+        let net = MemoryBackend::new();
+        let clock = TestClock::default();
+        net.register_chat_device(ALICE, signer(1).transport_public_key());
+
+        let mut alice = Labyrinth::initialize(
+            ALICE,
+            Box::new(signer(1)),
+            backends_for(&net, ALICE, &clock, None),
+        )
+        .await
+        .expect("initial genesis at 0");
+        assert_eq!(alice.latest_epoch(), 0);
+
+        let restart_epoch = net.purge_ds_heads_monotonic(ALICE);
+        assert_eq!(restart_epoch, 1);
+        net.clear_mailbox_for_start_fresh_test(ALICE);
+        let (mut fresh, unfinished) = Labyrinth::initialize_at_with_report(
+            ALICE,
+            restart_epoch,
+            Box::new(signer(1)),
+            backends_for(&net, ALICE, &clock, None),
+        )
+        .await
+        .expect("restarted genesis at epoch 1");
+        assert!(unfinished.is_none());
+        assert_eq!(fresh.latest_epoch(), 1);
+
+        let pairs = fresh
+            .current_and_previous_mailbox_keys()
+            .await
+            .expect("window ends at the restarted genesis");
+        assert_eq!(pairs.iter().map(|p| p.0).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(pairs[0].1, fresh.latest_public().unwrap().head);
+
+        fresh.rotate_epoch().await.expect("rotate 1 -> 2");
+        let window = fresh
+            .recent_mailbox_keys(8)
+            .await
+            .expect("window after a post-restart rotation");
+        assert_eq!(window.iter().map(|p| p.0).collect::<Vec<_>>(), vec![2, 1]);
+    });
+}

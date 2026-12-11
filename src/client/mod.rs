@@ -681,7 +681,13 @@ impl Labyrinth {
             let seq = latest - (offset as u64);
             let keys = self.mailbox_keys_for(seq).await?;
             let (_, record) = self.epoch_record(seq).await?;
+            let genesis = record.public.is_genesis();
             out.push((seq, record.public.head, keys));
+            // A chain restarted after a purge ("Start fresh") begins with an
+            // unchained genesis above 0; nothing below it exists any more.
+            if genesis {
+                break;
+            }
         }
         Ok(out)
     }
