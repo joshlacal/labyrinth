@@ -78,8 +78,8 @@ For each outgoing MLS application message:
 ### Read
 
 - `list_threads()` lists the conversations this account has history in.
-- `load_thread_page(thread_id, cursor)` returns history newest-first, one page at a time; `load_thread(thread_id, range)` loads a time range; `load_message(thread_id, message_id)` loads one.
-- Each result is a `ThreadHistory`. `messages` are verified and safe to show. `rejected` holds witness copies that contradict an accepted copy, and `quarantined` names authors whose records failed checks; never show either to the user. `space_readable` is false when the conversation Space refused the read, in which case only owner-archived copies are included.
+- `load_thread_page(thread_id, before, limit)` returns a `ThreadPage` with newest-first `history`. Start with `before = None`, then pass the returned `next` cursor until it is `None`; `load_thread(thread_id, range)` loads a time range; `load_message(thread_id, message_id)` loads one.
+- The range and single-message calls return `ThreadHistory` directly. A page exposes it in `ThreadPage.history`. `messages` are verified and safe to show. `rejected` holds witness copies that contradict an accepted copy, and `quarantined` names authors whose records failed checks; never show either to the user. `space_readable` is false when the conversation Space refused the read, in which case only owner-archived copies are included.
 
 ### Devices
 
