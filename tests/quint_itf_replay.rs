@@ -483,7 +483,10 @@ fn replay_labyrinth_backup_itf() {
                 let dev = devices.get_mut(actor).unwrap();
                 let cleared =
                     block_on(dev.clear_squatted_epoch(seq)).expect("clear_squatted_epoch");
-                assert!(cleared, "state {idx}: expected squat at {seq} to be cleared");
+                assert!(
+                    cleared,
+                    "state {idx}: expected squat at {seq} to be cleared"
+                );
                 assert_eq!(dev.latest_epoch(), expected_alice_epoch);
             }
             "BobAdvanceDirectory" => {
@@ -523,7 +526,11 @@ fn replay_labyrinth_backup_itf() {
                     forged.seq = bob.latest_epoch();
                     net.tamper_pds_latest(
                         BOB,
-                        MailboxKeysRecord::from_public(&forged, None, datetime_from_ms(clock.now_ms())),
+                        MailboxKeysRecord::from_public(
+                            &forged,
+                            None,
+                            datetime_from_ms(clock.now_ms()),
+                        ),
                     );
                     let err = block_on(comp.latest(BOB)).expect_err("forked PDS must fail closed");
                     assert!(
@@ -572,24 +579,26 @@ fn replay_labyrinth_backup_itf() {
                 } else {
                     50
                 };
-                let seq_msg = sequenced
-                    .entry(msg_id.to_owned())
-                    .or_insert_with(|| {
-                        sequence_msg(
-                            &net,
-                            &sequencer,
-                            sender_did,
-                            sender_seed,
-                            msg_id,
-                            clock.now_ms(),
-                        )
-                    });
+                let seq_msg = sequenced.entry(msg_id.to_owned()).or_insert_with(|| {
+                    sequence_msg(
+                        &net,
+                        &sequencer,
+                        sender_did,
+                        sender_seed,
+                        msg_id,
+                        clock.now_ms(),
+                    )
+                });
 
                 // Ensure Bob's PDS isn't left tampered during honest archive sends.
                 let honest_bob = bob.latest_public().unwrap();
                 net.tamper_pds_latest(
                     BOB,
-                    MailboxKeysRecord::from_public(&honest_bob, None, datetime_from_ms(clock.now_ms())),
+                    MailboxKeysRecord::from_public(
+                        &honest_bob,
+                        None,
+                        datetime_from_ms(clock.now_ms()),
+                    ),
                 );
 
                 if is_alice {
@@ -635,21 +644,23 @@ fn replay_labyrinth_backup_itf() {
                 let honest_bob = bob.latest_public().unwrap();
                 net.tamper_pds_latest(
                     BOB,
-                    MailboxKeysRecord::from_public(&honest_bob, None, datetime_from_ms(clock.now_ms())),
+                    MailboxKeysRecord::from_public(
+                        &honest_bob,
+                        None,
+                        datetime_from_ms(clock.now_ms()),
+                    ),
                 );
 
-                let seq_msg = sequenced
-                    .entry(msg_id.to_owned())
-                    .or_insert_with(|| {
-                        sequence_msg(
-                            &net,
-                            &sequencer,
-                            orig_did,
-                            orig_seed,
-                            msg_id,
-                            clock.now_ms(),
-                        )
-                    });
+                let seq_msg = sequenced.entry(msg_id.to_owned()).or_insert_with(|| {
+                    sequence_msg(
+                        &net,
+                        &sequencer,
+                        orig_did,
+                        orig_seed,
+                        msg_id,
+                        clock.now_ms(),
+                    )
+                });
 
                 if conflicting {
                     let rejected_set = itf_set_str(&state["witness_conflict_rejected"]);
@@ -726,8 +737,7 @@ fn replay_labyrinth_backup_itf() {
                     .get(msg_id)
                     .map(|m| m.ts)
                     .unwrap_or_else(|| clock.now_ms());
-                block_on(dev.delete_for_me(THREAD, msg_id, ts, None, &[]))
-                    .expect("delete_for_me");
+                block_on(dev.delete_for_me(THREAD, msg_id, ts, None, &[])).expect("delete_for_me");
             }
             "SetSpaceDenial" => {
                 let access = op["arg_str"].as_str().unwrap();
@@ -748,12 +758,7 @@ fn replay_labyrinth_backup_itf() {
                     for msg_id in &owner_archived {
                         if let Some(m) = sequenced.get(msg_id) {
                             block_on(dev.archive_owner_committed(
-                                THREAD,
-                                &m.id,
-                                m.ts,
-                                &m.nonce,
-                                &m.frame,
-                                &m.receipt,
+                                THREAD, &m.id, m.ts, &m.nonce, &m.frame, &m.receipt,
                             ))
                             .expect("archive_owner_committed");
                         }
@@ -976,7 +981,8 @@ fn replay_circle_owner_state_itf() {
                 };
                 let mut base = target_slot.merge(&merged_before).expect("base merge");
                 let cleared = base.cleared_acl_version(actor).unwrap_or(0);
-                let needs_rotation = !history_for_new_members || cleared >= base.current_key_version;
+                let needs_rotation =
+                    !history_for_new_members || cleared >= base.current_key_version;
                 if needs_rotation {
                     base.current_key_version += 1;
                     base.joined_at_version_by_did
@@ -1072,7 +1078,10 @@ fn replay_circle_owner_state_itf() {
             .expect("get_circle_owner_state")
             .expect("circle owner state present");
         assert_eq!(loaded.current_key_version, m12.current_key_version);
-        assert_eq!(loaded.joined_at_version_by_did, m12.joined_at_version_by_did);
+        assert_eq!(
+            loaded.joined_at_version_by_did,
+            m12.joined_at_version_by_did
+        );
         assert_eq!(loaded.pending_ops, m12.pending_ops);
         last_cid = loaded_cid.or(Some(new_cid));
     }
