@@ -41,12 +41,12 @@ To read a committed message (SPEC §7.4), a client:
 4. verifies the original-sender attestation against archived `MemberDeviceKeyBinding` entries first, falling back to live directory lookups only if absent;
 5. opens the ciphertext, checks the archive commitment and removes the padding.
 
-`load_thread` returns `ThreadHistory` with per-writer `shard_statuses` and `missing_receipt_seqs`, merging verified `ownerBatch` copies whenever `space_readable == false` or conversation-Space batches have missing `I13` sequence gaps (`CB-45`). `Labyrinth::checkpoint_thread_to_owner_mailbox` writes idempotent `ownerBatch` checkpoints, and `load_thread_page` returns history newest-first, one page at a time.
+`load_thread` returns `ThreadHistory` with per-writer `shard_statuses` and `missing_receipt_seqs`, merging verified `ownerBatch` copies whenever `space_readable == false`, conversation-Space batches have missing `I13` sequence gaps, or any peer shard is unreachable/quarantined (`CB-45`). `Labyrinth::checkpoint_thread_to_owner_mailbox` writes idempotent `ownerBatch` checkpoints, and `load_thread_page` returns history newest-first, one page at a time.
 
 ## Leaving and removal
 
 - **Voluntary leave.** Before leaving, the client re-archives every copy it can read into owner batches in its personal mailbox, and copies its attachment manifests there. It deletes nothing from the conversation Space, because its records may be the only copy the remaining members have ([CB-22]).
-- **Removal.** When the Space starts refusing the account (`Forbidden`), queued and locally cached messages fall back to owner batches before local conversation state is deleted. Only a real `Forbidden`, or a locally authenticated removal (a verified MLS Commit removed this device), sends a client to the owner fallback; a missing Space is an error, never a fallback.
+- **Removal & unreachable peer shards.** When a Space starts refusing the account (`Forbidden`) or a verified MLS Commit removes this device, queued and locally cached messages fall back to owner batches before local conversation state is deleted. During multi-shard restore, an unreachable or offline peer shard is recorded in `shard_statuses`/`quarantined` and rescued from verified `ownerBatch` checkpoints rather than aborting the whole conversation (`CB-45`).
 
 ## Attachments
 
