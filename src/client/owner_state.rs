@@ -11,7 +11,7 @@
 //! from the personal mailbox [`crate::epoch::EpochSecret::root`], with AAD
 //! binding `(accountDid, collectionNsid, rkey, epochSeq)`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -93,6 +93,122 @@ impl ReadState {
     }
 }
 
+/// Per-member ACL CRDT state executed directly by [`CircleOwnerState::merge`],
+/// [`CircleOwnerState::mark_acl_remove_pending`], and
+/// [`CircleOwnerState::record_acl_tombstone_cleared`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemberAclState<'a> {
+    pub cleared_ver: Option<u64>,
+    pub active_tombstone: Option<(&'a str, u64)>,
+    pub joined_at_ver: Option<u64>,
+}
+
+/// Pure join-semilattice merge for one member DID's ACL state, called directly by
+/// [`CircleOwnerState::merge`].
+pub fn merge_member_acl_state<'a>(
+    a: MemberAclState<'a>,
+    b: MemberAclState<'a>,
+) -> MemberAclState<'a> {
+    let cleared_ver = match (a.cleared_ver, b.cleared_ver) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    };
+
+    let mut active_tombstone: Option<(&'a str, u64)> = None;
+    for (val, birth_ver) in [a.active_tombstone, b.active_tombstone]
+        .into_iter()
+        .flatten()
+    {
+        if cleared_ver.is_some_and(|c| birth_ver <= c) {
+            continue;
+        }
+        match active_tombstone {
+            Some((cur_val, cur_ver)) => {
+                if (birth_ver, tombstone_rank(val), val)
+                    > (cur_ver, tombstone_rank(cur_val), cur_val)
+                {
+                    active_tombstone = Some((val, birth_ver));
+                }
+            }
+            None => active_tombstone = Some((val, birth_ver)),
+        }
+    }
+
+    let mut joined_at_ver: Option<u64> = None;
+    for ver in [a.joined_at_ver, b.joined_at_ver].into_iter().flatten() {
+        if cleared_ver.is_some_and(|c| ver <= c) {
+            continue;
+        }
+        if active_tombstone.is_some_and(|(_, birth_ver)| birth_ver >= ver) {
+            continue;
+        }
+        joined_at_ver = Some(joined_at_ver.map_or(ver, |cur| cur.max(ver)));
+    }
+    if let (Some(join_ver), Some((_, birth_ver))) = (joined_at_ver, active_tombstone)
+        && join_ver > birth_ver
+    {
+        active_tombstone = None;
+    }
+
+    MemberAclState {
+        cleared_ver,
+        active_tombstone,
+        joined_at_ver,
+    }
+}
+
+/// Pure transition kernel for [`CircleOwnerState::mark_acl_remove_pending`].
+/// Returns `(next_current_key_version, next_tombstone_val, next_tombstone_birth_ver)`.
+pub fn mark_member_acl_remove_pending(
+    current_key_version: u64,
+    cleared_ver: Option<u64>,
+    existing_tombstone: Option<(&str, u64)>,
+    rotated: bool,
+) -> (u64, &str, u64) {
+    let next_kv = match cleared_ver {
+        Some(c) if current_key_version <= c => c.saturating_add(1),
+        _ => current_key_version,
+    };
+    let next_val = if rotated {
+        ACL_REMOVE_PENDING_ROTATED
+    } else {
+        ACL_REMOVE_PENDING
+    };
+    match existing_tombstone {
+        Some((cur_val, prev_b)) if prev_b > next_kv => (next_kv, cur_val, prev_b),
+        Some((cur_val, prev_b)) if prev_b == next_kv => {
+            let chosen =
+                if (tombstone_rank(next_val), next_val) > (tombstone_rank(cur_val), cur_val) {
+                    next_val
+                } else {
+                    cur_val
+                };
+            (next_kv, chosen, prev_b)
+        }
+        _ => (next_kv, next_val, next_kv),
+    }
+}
+
+/// Pure transition kernel for [`CircleOwnerState::record_acl_tombstone_cleared`].
+/// Computes the monotonic settled version watermark for a cleared member removal.
+pub fn settle_member_acl_version(current_key_version: u64, state: MemberAclState<'_>) -> u64 {
+    current_key_version
+        .max(state.active_tombstone.map_or(0, |(_, b)| b))
+        .max(state.joined_at_ver.unwrap_or(0))
+        .max(state.cleared_ver.unwrap_or(0))
+}
+
+/// Pure record-timestamp-independent semilattice join for non-ACL `pending_ops` values,
+/// called directly by [`CircleOwnerState::merge`].
+pub fn join_pending_op_value<'a>(a: Option<&'a str>, b: Option<&'a str>) -> Option<&'a str> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(if y > x { y } else { x }),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
 /// Decrypted payload of `blue.catbird.labyrinth.circleOwnerState` (`rkey = circleId`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -161,6 +277,24 @@ impl CircleOwnerState {
         Some(ver)
     }
 
+    /// Extract one member DID's current [`MemberAclState`] projection.
+    pub fn member_acl_state(&self, did: &str) -> MemberAclState<'_> {
+        let active_tombstone = self
+            .pending_ops
+            .get(&Self::acl_tombstone_key(did))
+            .map(|val| {
+                let birth = self
+                    .active_tombstone_birth_version(did)
+                    .unwrap_or(self.current_key_version);
+                (val.as_str(), birth)
+            });
+        MemberAclState {
+            cleared_ver: self.cleared_acl_version(did),
+            active_tombstone,
+            joined_at_ver: self.joined_at_version_by_did.get(did).copied(),
+        }
+    }
+
     /// Validate structural invariants.
     pub fn validate(&self) -> Result<()> {
         if self.circle_id.is_empty() || self.circle_id.len() > 256 {
@@ -206,42 +340,21 @@ impl CircleOwnerState {
     /// Record an `__acl__:<did>` removal tombstone, suppressing any active
     /// `joinedAtVersionByDid` or non-tombstone `pendingOps` entry for `did`.
     pub fn mark_acl_remove_pending(&mut self, did: &str, rotated: bool) {
-        if let Some(cleared_ver) = self.cleared_acl_version(did)
-            && self.current_key_version <= cleared_ver
-        {
-            self.current_key_version = cleared_ver.saturating_add(1);
-        }
-        self.joined_at_version_by_did.remove(did);
-        self.pending_ops.remove(did);
         let key = Self::acl_tombstone_key(did);
         let ver_key = Self::acl_tombstone_ver_key(did);
-        let next = if rotated {
-            ACL_REMOVE_PENDING_ROTATED
-        } else {
-            ACL_REMOVE_PENDING
-        };
-        let prev_birth = self.active_tombstone_birth_version(did);
-        match (prev_birth, self.pending_ops.get(&key).map(String::as_str)) {
-            (Some(prev_b), Some(_)) if prev_b > self.current_key_version => {
-                // Existing tombstone is at a strictly higher key version; preserve it and its birth version.
-                self.pending_ops.insert(ver_key, prev_b.to_string());
-            }
-            (Some(prev_b), Some(cur_val)) if prev_b == self.current_key_version => {
-                // Same key version: keep the higher-ranked tombstone (`:rotated` dominates unrotated).
-                if (tombstone_rank(next), next) > (tombstone_rank(cur_val), cur_val) {
-                    self.pending_ops.insert(key, next.to_owned());
-                }
-                self.pending_ops.insert(ver_key, prev_b.to_string());
-            }
-            _ => {
-                // No active tombstone, or `self.current_key_version > prev_birth`:
-                // record the fresh removal at `self.current_key_version` without carrying over
-                // a stale `:rotated` marker from an older key version.
-                self.pending_ops.insert(key, next.to_owned());
-                self.pending_ops
-                    .insert(ver_key, self.current_key_version.to_string());
-            }
-        }
+        let existing = self.member_acl_state(did);
+        let (next_kv, next_val, next_birth) = mark_member_acl_remove_pending(
+            self.current_key_version,
+            existing.cleared_ver,
+            existing.active_tombstone,
+            rotated,
+        );
+        let next_val = next_val.to_owned();
+        self.current_key_version = next_kv;
+        self.joined_at_version_by_did.remove(did);
+        self.pending_ops.remove(did);
+        self.pending_ops.insert(key, next_val);
+        self.pending_ops.insert(ver_key, next_birth.to_string());
     }
 
     /// Monotonically settle an active removal tombstone for `did`, replacing
@@ -249,9 +362,8 @@ impl CircleOwnerState {
     /// pre-removal or pre-clear sibling snapshots cannot resurrect `did` or
     /// re-open the settled tombstone.
     pub fn record_acl_tombstone_cleared(&mut self, did: &str) -> bool {
-        let birth_ver = self.active_tombstone_birth_version(did).unwrap_or(0);
-        let join_ver = self.joined_at_version_by_did.get(did).copied().unwrap_or(0);
-        let prev_cleared = self.cleared_acl_version(did);
+        let settle_ver =
+            settle_member_acl_version(self.current_key_version, self.member_acl_state(did));
         let removed_tombstone = self
             .pending_ops
             .remove(&Self::acl_tombstone_key(did))
@@ -262,11 +374,6 @@ impl CircleOwnerState {
         if !removed_tombstone && !removed_member && !removed_op {
             return false;
         }
-        let settle_ver = self
-            .current_key_version
-            .max(birth_ver)
-            .max(join_ver)
-            .max(prev_cleared.unwrap_or(0));
         self.pending_ops
             .insert(Self::acl_cleared_tombstone_key(did), settle_ver.to_string());
         true
@@ -300,69 +407,37 @@ impl CircleOwnerState {
             return Err(Error::Malformed("circleOwnerState spaceUri mismatch"));
         }
 
-        let mut cleared_vers: BTreeMap<String, u64> = BTreeMap::new();
-        for (k, v) in self.pending_ops.iter().chain(other.pending_ops.iter()) {
-            if let Some(did) = k.strip_prefix(ACL_CLEARED_TOMBSTONE_PREFIX) {
-                let ver = parse_acl_version_str(v)?;
-                cleared_vers
-                    .entry(did.to_owned())
-                    .and_modify(|cur| *cur = (*cur).max(ver))
-                    .or_insert(ver);
-            }
-        }
-
-        let mut active_tombstones: BTreeMap<String, (String, u64)> = BTreeMap::new();
+        let mut all_dids: BTreeSet<&str> = BTreeSet::new();
         for src in [self, other] {
-            for (k, v) in &src.pending_ops {
-                if let Some(did) = k.strip_prefix(ACL_TOMBSTONE_PREFIX) {
-                    let birth_ver = src
-                        .active_tombstone_birth_version(did)
-                        .unwrap_or(src.current_key_version);
-                    if cleared_vers.get(did).is_some_and(|&c| birth_ver <= c) {
-                        continue;
-                    }
-                    active_tombstones
-                        .entry(did.to_owned())
-                        .and_modify(|(cur_val, cur_ver)| {
-                            let incoming_rank = tombstone_rank(v);
-                            let existing_rank = tombstone_rank(cur_val);
-                            if (birth_ver, incoming_rank, v.as_str())
-                                > (*cur_ver, existing_rank, cur_val.as_str())
-                            {
-                                *cur_val = v.clone();
-                                *cur_ver = birth_ver;
-                            }
-                        })
-                        .or_insert_with(|| (v.clone(), birth_ver));
+            for did in src.joined_at_version_by_did.keys() {
+                all_dids.insert(did.as_str());
+            }
+            for k in src.pending_ops.keys() {
+                if let Some(did) = k
+                    .strip_prefix(ACL_CLEARED_TOMBSTONE_PREFIX)
+                    .or_else(|| k.strip_prefix(ACL_TOMBSTONE_PREFIX))
+                {
+                    all_dids.insert(did);
                 }
             }
         }
 
+        let mut cleared_vers: BTreeMap<String, u64> = BTreeMap::new();
+        let mut active_tombstones: BTreeMap<String, (String, u64)> = BTreeMap::new();
         let mut joined_at_version_by_did: BTreeMap<String, u64> = BTreeMap::new();
-        for (did, &ver) in self
-            .joined_at_version_by_did
-            .iter()
-            .chain(other.joined_at_version_by_did.iter())
-        {
-            if cleared_vers.get(did).is_some_and(|&c| ver <= c) {
-                continue;
+        for did in all_dids {
+            let merged =
+                merge_member_acl_state(self.member_acl_state(did), other.member_acl_state(did));
+            if let Some(c) = merged.cleared_ver {
+                cleared_vers.insert(did.to_owned(), c);
             }
-            if active_tombstones
-                .get(did)
-                .is_some_and(|(_, birth_ver)| *birth_ver >= ver)
-            {
-                continue;
+            if let Some((val, birth_ver)) = merged.active_tombstone {
+                active_tombstones.insert(did.to_owned(), (val.to_owned(), birth_ver));
             }
-            joined_at_version_by_did
-                .entry(did.clone())
-                .and_modify(|cur| *cur = (*cur).max(ver))
-                .or_insert(ver);
+            if let Some(join_ver) = merged.joined_at_ver {
+                joined_at_version_by_did.insert(did.to_owned(), join_ver);
+            }
         }
-        active_tombstones.retain(|did, (_, birth_ver)| {
-            !joined_at_version_by_did
-                .get(did)
-                .is_some_and(|&join_ver| join_ver > *birth_ver)
-        });
 
         let is_internal_acl_key = |k: &str| {
             k.starts_with(ACL_TOMBSTONE_PREFIX)
@@ -383,14 +458,11 @@ impl CircleOwnerState {
                 } else if cleared_vers.contains_key(k) {
                     continue;
                 }
-                pending_ops
-                    .entry(k.clone())
-                    .and_modify(|cur| {
-                        if v.as_str() > cur.as_str() {
-                            *cur = v.clone();
-                        }
-                    })
-                    .or_insert_with(|| v.clone());
+                let next =
+                    join_pending_op_value(pending_ops.get(k).map(String::as_str), Some(v.as_str()))
+                        .unwrap_or(v.as_str())
+                        .to_owned();
+                pending_ops.insert(k.clone(), next);
             }
         }
         for (did, ver) in cleared_vers {
