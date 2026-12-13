@@ -11,7 +11,7 @@
 //! from the personal mailbox [`crate::epoch::EpochSecret::root`], with AAD
 //! binding `(accountDid, collectionNsid, rkey, epochSeq)`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -220,20 +220,28 @@ impl CircleOwnerState {
         } else {
             ACL_REMOVE_PENDING
         };
-        match self.pending_ops.get(&key).map(String::as_str) {
-            Some(ACL_REMOVE_PENDING_ROTATED) => {}
+        let prev_birth = self.active_tombstone_birth_version(did);
+        match (prev_birth, self.pending_ops.get(&key).map(String::as_str)) {
+            (Some(prev_b), Some(_)) if prev_b > self.current_key_version => {
+                // Existing tombstone is at a strictly higher key version; preserve it and its birth version.
+                self.pending_ops.insert(ver_key, prev_b.to_string());
+            }
+            (Some(prev_b), Some(cur_val)) if prev_b == self.current_key_version => {
+                // Same key version: keep the higher-ranked tombstone (`:rotated` dominates unrotated).
+                if (tombstone_rank(next), next) > (tombstone_rank(cur_val), cur_val) {
+                    self.pending_ops.insert(key, next.to_owned());
+                }
+                self.pending_ops.insert(ver_key, prev_b.to_string());
+            }
             _ => {
+                // No active tombstone, or `self.current_key_version > prev_birth`:
+                // record the fresh removal at `self.current_key_version` without carrying over
+                // a stale `:rotated` marker from an older key version.
                 self.pending_ops.insert(key, next.to_owned());
+                self.pending_ops
+                    .insert(ver_key, self.current_key_version.to_string());
             }
         }
-        let birth = self
-            .pending_ops
-            .get(&ver_key)
-            .and_then(|v| parse_acl_version_str(v).ok())
-            .map_or(self.current_key_version, |cur| {
-                cur.max(self.current_key_version)
-            });
-        self.pending_ops.insert(ver_key, birth.to_string());
     }
 
     /// Monotonically settle an active removal tombstone for `did`, replacing
@@ -264,18 +272,22 @@ impl CircleOwnerState {
         true
     }
 
-    /// Monotonic merge of two [`CircleOwnerState`] snapshots for the same Circle:
+    /// Monotonic join-semilattice merge of two [`CircleOwnerState`] snapshots for the same Circle:
     ///
     /// - `currentKeyVersion = max(a, b)`
     /// - `__acl_cleared__:<did>` tracks `max(cleared_ver)` so settled removals suppress
     ///   both stale pre-removal `joinedAtVersionByDid[d] <= cleared_ver` and stale
     ///   pre-clear `__acl__:<did>` tombstones at `<= cleared_ver`, while permitting
     ///   re-adds (`joinedAtVersionByDid[d] > cleared_ver`) and newer removals (`> cleared_ver`).
-    /// - Active `__acl__:<did>` tombstones (`birth_ver > cleared_ver`) win over concurrent
-    ///   re-adds or non-tombstone `pendingOps` entries (`aclRemovePending:rotated` dominates
-    ///   `aclRemovePending`).
-    /// - `joinedAtVersionByDid[d] = max(a, b)` for active members so a stale sibling
-    ///   device cannot downgrade a re-added member's join floor and expose prior history.
+    /// - Active `__acl__:<did>` tombstones (`birth_ver > cleared_ver`) are ordered
+    ///   lexicographically by `(birth_ver, tombstone_rank(val), val)` with `(val, birth_ver)`
+    ///   updated atomically so a stale `:rotated` tombstone never promotes a newer unrotated removal.
+    /// - Against an active `joinedAtVersionByDid[d]`, tombstones dominate on `birth_ver >= join_ver`
+    ///   (blocking stale joins and concurrent same-version add/remove), while a strictly newer
+    ///   re-add (`join_ver > birth_ver`) supersedes the older tombstone so 3-way joins remain
+    ///   unconditionally associative.
+    /// - Non-ACL `pending_ops` collisions resolve via a record-timestamp-independent per-key
+    ///   semilattice join (`max` on value string).
     pub fn merge(&self, other: &Self) -> Result<Self> {
         self.validate()?;
         other.validate()?;
@@ -300,7 +312,6 @@ impl CircleOwnerState {
         }
 
         let mut active_tombstones: BTreeMap<String, (String, u64)> = BTreeMap::new();
-        let mut tombstoned_dids: BTreeSet<String> = BTreeSet::new();
         for src in [self, other] {
             for (k, v) in &src.pending_ops {
                 if let Some(did) = k.strip_prefix(ACL_TOMBSTONE_PREFIX) {
@@ -310,16 +321,17 @@ impl CircleOwnerState {
                     if cleared_vers.get(did).is_some_and(|&c| birth_ver <= c) {
                         continue;
                     }
-                    tombstoned_dids.insert(did.to_owned());
                     active_tombstones
                         .entry(did.to_owned())
                         .and_modify(|(cur_val, cur_ver)| {
                             let incoming_rank = tombstone_rank(v);
                             let existing_rank = tombstone_rank(cur_val);
-                            if (incoming_rank, v.as_str()) > (existing_rank, cur_val.as_str()) {
+                            if (birth_ver, incoming_rank, v.as_str())
+                                > (*cur_ver, existing_rank, cur_val.as_str())
+                            {
                                 *cur_val = v.clone();
+                                *cur_ver = birth_ver;
                             }
-                            *cur_ver = (*cur_ver).max(birth_ver);
                         })
                         .or_insert_with(|| (v.clone(), birth_ver));
                 }
@@ -332,10 +344,13 @@ impl CircleOwnerState {
             .iter()
             .chain(other.joined_at_version_by_did.iter())
         {
-            if tombstoned_dids.contains(did) {
+            if cleared_vers.get(did).is_some_and(|&c| ver <= c) {
                 continue;
             }
-            if cleared_vers.get(did).is_some_and(|&c| ver <= c) {
+            if active_tombstones
+                .get(did)
+                .is_some_and(|(_, birth_ver)| *birth_ver >= ver)
+            {
                 continue;
             }
             joined_at_version_by_did
@@ -343,10 +358,11 @@ impl CircleOwnerState {
                 .and_modify(|cur| *cur = (*cur).max(ver))
                 .or_insert(ver);
         }
-
-        let self_ms = ms_from_datetime(&self.updated_at)?;
-        let other_ms = ms_from_datetime(&other.updated_at)?;
-        let other_newer = (other_ms, &other.updated_at) > (self_ms, &self.updated_at);
+        active_tombstones.retain(|did, (_, birth_ver)| {
+            !joined_at_version_by_did
+                .get(did)
+                .is_some_and(|&join_ver| join_ver > *birth_ver)
+        });
 
         let is_internal_acl_key = |k: &str| {
             k.starts_with(ACL_TOMBSTONE_PREFIX)
@@ -355,35 +371,26 @@ impl CircleOwnerState {
         };
 
         let mut pending_ops: BTreeMap<String, String> = BTreeMap::new();
-        for (k, v) in &self.pending_ops {
-            if is_internal_acl_key(k)
-                || tombstoned_dids.contains(k)
-                || (cleared_vers.contains_key(k) && !joined_at_version_by_did.contains_key(k))
-            {
-                continue;
-            }
-            pending_ops.insert(k.clone(), v.clone());
-        }
-        for (k, v) in &other.pending_ops {
-            if is_internal_acl_key(k)
-                || tombstoned_dids.contains(k)
-                || (cleared_vers.contains_key(k) && !joined_at_version_by_did.contains_key(k))
-            {
-                continue;
-            }
-            match pending_ops.get_mut(k) {
-                Some(cur) => {
-                    if other_newer
-                        || (self_ms == other_ms
-                            && self.updated_at == other.updated_at
-                            && v.as_str() > cur.as_str())
-                    {
-                        *cur = v.clone();
+        for src in [self, other] {
+            for (k, v) in &src.pending_ops {
+                if is_internal_acl_key(k) || active_tombstones.contains_key(k) {
+                    continue;
+                }
+                if let Some(&win_ver) = joined_at_version_by_did.get(k) {
+                    if src.joined_at_version_by_did.get(k) != Some(&win_ver) {
+                        continue;
                     }
+                } else if cleared_vers.contains_key(k) {
+                    continue;
                 }
-                None => {
-                    pending_ops.insert(k.clone(), v.clone());
-                }
+                pending_ops
+                    .entry(k.clone())
+                    .and_modify(|cur| {
+                        if v.as_str() > cur.as_str() {
+                            *cur = v.clone();
+                        }
+                    })
+                    .or_insert_with(|| v.clone());
             }
         }
         for (did, ver) in cleared_vers {
@@ -1152,5 +1159,272 @@ mod tests {
         let after_re_remove = left.merge(&s_v4_remove).unwrap();
         assert!(!after_re_remove.joined_at_version_by_did.contains_key(bob));
         assert!(after_re_remove.has_acl_tombstone(bob));
+    }
+
+    #[test]
+    fn stale_v1_rotated_tombstone_never_promotes_v2_unrotated_removal() {
+        let circle_id = "circle-tomb-order";
+        let space_uri = "at:space/did:plc:alice/blue.catbird.circle.encrypted/circle-tomb-order";
+        let bob = "did:plc:bob";
+
+        // A: new unrotated removal at key version 2.
+        let mut a = CircleOwnerState {
+            circle_id: circle_id.to_owned(),
+            space_uri: space_uri.to_owned(),
+            current_key_version: 2,
+            joined_at_version_by_did: BTreeMap::new(),
+            pending_ops: BTreeMap::new(),
+            updated_at: "2026-11-15T10:02:00.000Z".to_owned(),
+        };
+        a.mark_acl_remove_pending(bob, false);
+        assert_eq!(
+            a.pending_ops
+                .get(&CircleOwnerState::acl_tombstone_key(bob))
+                .map(String::as_str),
+            Some(ACL_REMOVE_PENDING)
+        );
+        assert_eq!(a.active_tombstone_birth_version(bob), Some(2));
+
+        // B: stale rotated tombstone from key version 1.
+        let mut b = CircleOwnerState {
+            circle_id: circle_id.to_owned(),
+            space_uri: space_uri.to_owned(),
+            current_key_version: 1,
+            joined_at_version_by_did: BTreeMap::new(),
+            pending_ops: BTreeMap::new(),
+            updated_at: "2026-11-15T10:01:00.000Z".to_owned(),
+        };
+        b.mark_acl_remove_pending(bob, true);
+        assert_eq!(
+            b.pending_ops
+                .get(&CircleOwnerState::acl_tombstone_key(bob))
+                .map(String::as_str),
+            Some(ACL_REMOVE_PENDING_ROTATED)
+        );
+        assert_eq!(b.active_tombstone_birth_version(bob), Some(1));
+
+        // C: settled removal watermark at key version 1.
+        let mut c = b.clone();
+        c.updated_at = "2026-11-15T10:01:30.000Z".to_owned();
+        assert!(c.record_acl_tombstone_cleared(bob));
+        assert_eq!(c.cleared_acl_version(bob), Some(1));
+
+        // Direct 2-way merge: v2 unrotated MUST NOT be promoted to `:rotated` by stale v1 `:rotated`.
+        let ab = a.merge(&b).unwrap();
+        let ba = b.merge(&a).unwrap();
+        assert_eq!(ab, ba);
+        assert_eq!(
+            ab.pending_ops
+                .get(&CircleOwnerState::acl_tombstone_key(bob))
+                .map(String::as_str),
+            Some(ACL_REMOVE_PENDING),
+            "stale v1 :rotated tombstone must never promote newer unrotated v2 removal"
+        );
+        assert_eq!(ab.active_tombstone_birth_version(bob), Some(2));
+
+        // 3-way associativity on (A, B, C): (A ⊔ B) ⊔ C == A ⊔ (B ⊔ C).
+        let lhs = ab.merge(&c).unwrap();
+        let rhs = a.merge(&b.merge(&c).unwrap()).unwrap();
+        assert_eq!(lhs, rhs);
+        assert_eq!(
+            lhs.pending_ops
+                .get(&CircleOwnerState::acl_tombstone_key(bob))
+                .map(String::as_str),
+            Some(ACL_REMOVE_PENDING)
+        );
+        assert_eq!(lhs.active_tombstone_birth_version(bob), Some(2));
+        assert_eq!(lhs.cleared_acl_version(bob), Some(1));
+    }
+
+    #[test]
+    fn mark_acl_remove_pending_does_not_carry_stale_rotated_across_key_versions() {
+        let bob = "did:plc:bob";
+        let mut state = CircleOwnerState {
+            circle_id: "circle-mark".to_owned(),
+            space_uri: "at:space/did:plc:alice/blue.catbird.circle.encrypted/circle-mark"
+                .to_owned(),
+            current_key_version: 1,
+            joined_at_version_by_did: BTreeMap::new(),
+            pending_ops: BTreeMap::new(),
+            updated_at: "2026-11-15T10:00:00.000Z".to_owned(),
+        };
+        // v1 removal marked rotated.
+        state.mark_acl_remove_pending(bob, true);
+        assert_eq!(
+            state
+                .pending_ops
+                .get(&CircleOwnerState::acl_tombstone_key(bob))
+                .map(String::as_str),
+            Some(ACL_REMOVE_PENDING_ROTATED)
+        );
+        assert_eq!(state.active_tombstone_birth_version(bob), Some(1));
+
+        // Same version v1 with rotated=false preserves existing `:rotated`.
+        state.mark_acl_remove_pending(bob, false);
+        assert_eq!(
+            state
+                .pending_ops
+                .get(&CircleOwnerState::acl_tombstone_key(bob))
+                .map(String::as_str),
+            Some(ACL_REMOVE_PENDING_ROTATED)
+        );
+        assert_eq!(state.active_tombstone_birth_version(bob), Some(1));
+
+        // Key advances to v2; a fresh unrotated v2 removal MUST overwrite stale v1 `:rotated`.
+        state.current_key_version = 2;
+        state.mark_acl_remove_pending(bob, false);
+        assert_eq!(
+            state
+                .pending_ops
+                .get(&CircleOwnerState::acl_tombstone_key(bob))
+                .map(String::as_str),
+            Some(ACL_REMOVE_PENDING)
+        );
+        assert_eq!(state.active_tombstone_birth_version(bob), Some(2));
+
+        // Rotating at v2 upgrades v2 tombstone to `:rotated`.
+        state.mark_acl_remove_pending(bob, true);
+        assert_eq!(
+            state
+                .pending_ops
+                .get(&CircleOwnerState::acl_tombstone_key(bob))
+                .map(String::as_str),
+            Some(ACL_REMOVE_PENDING_ROTATED)
+        );
+        assert_eq!(state.active_tombstone_birth_version(bob), Some(2));
+    }
+
+    #[test]
+    fn non_acl_pending_ops_join_is_associative_across_unrelated_timestamp_bumps() {
+        let mk = |ops: &[(&str, &str)], ts: &str| CircleOwnerState {
+            circle_id: "circle-ops".to_owned(),
+            space_uri: "at:space/did:plc:alice/blue.catbird.circle.encrypted/circle-ops".to_owned(),
+            current_key_version: 1,
+            joined_at_version_by_did: BTreeMap::new(),
+            pending_ops: ops
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+            updated_at: ts.to_owned(),
+        };
+
+        // 3-replica counterexample (R1, R2, R3):
+        // R1 = {k1: "b", t=2}, R2 = {k1: "a", t=1}, R3 = {k2: "y", t=3}.
+        let r1 = mk(&[("k1", "b")], "2026-11-15T10:02:00.000Z");
+        let r2 = mk(&[("k1", "a")], "2026-11-15T10:01:00.000Z");
+        let r3 = mk(&[("k2", "y")], "2026-11-15T10:03:00.000Z");
+
+        let lhs = r1.merge(&r2).unwrap().merge(&r3).unwrap();
+        let rhs = r1.merge(&r2.merge(&r3).unwrap()).unwrap();
+        assert_eq!(lhs, rhs);
+        assert_eq!(lhs.pending_ops.get("k1").map(String::as_str), Some("b"));
+        assert_eq!(lhs.pending_ops.get("k2").map(String::as_str), Some("y"));
+    }
+
+    #[test]
+    fn circle_owner_state_merge_exhaustive_all_triples_semilattice() {
+        let circle_id = "circle-all-triples";
+        let space_uri = "at:space/did:plc:alice/blue.catbird.circle.encrypted/circle-all-triples";
+        let legacy_uri =
+            "at://did:plc:alice/space/blue.catbird.circle.encrypted/circle-all-triples";
+        let bob = "did:plc:bob";
+        let timestamps = [
+            "2026-11-15T10:00:00.000Z",
+            "2026-11-15T10:01:00.000Z",
+            "2026-11-15T10:02:00.000Z",
+        ];
+
+        // Construct a rich domain covering:
+        // - cleared_ver in {None, Some(1), Some(2)}
+        // - no entry, joined at v in 1..=3, unrotated tombstone at b in 1..=3, rotated tombstone at b in 1..=3
+        // - optional non-ACL pending_ops on both `bob` and an unrelated key `k1` / `k2`
+        // - both legacy and canonical spaceUri forms + varying timestamps
+        let mut states = Vec::new();
+        for clr in [None, Some(1u64), Some(2u64)] {
+            let min_kv = clr.unwrap_or(1);
+            for kv in min_kv..=3u64 {
+                let ts = timestamps[(kv as usize - 1) % timestamps.len()];
+                let uri = if kv == 1 && clr.is_none() {
+                    legacy_uri
+                } else {
+                    space_uri
+                };
+                let mk_base = || {
+                    let mut pending_ops = BTreeMap::new();
+                    if let Some(c) = clr {
+                        pending_ops.insert(
+                            CircleOwnerState::acl_cleared_tombstone_key(bob),
+                            c.to_string(),
+                        );
+                    }
+                    CircleOwnerState {
+                        circle_id: circle_id.to_owned(),
+                        space_uri: uri.to_owned(),
+                        current_key_version: kv,
+                        joined_at_version_by_did: BTreeMap::new(),
+                        pending_ops,
+                        updated_at: ts.to_owned(),
+                    }
+                };
+                states.push(mk_base());
+
+                // Unrelated non-ACL pending_ops variants.
+                let mut with_k1 = mk_base();
+                with_k1.pending_ops.insert(
+                    "k1".to_owned(),
+                    if kv % 2 == 0 { "b" } else { "a" }.to_owned(),
+                );
+                states.push(with_k1);
+
+                let start_ev = clr.map_or(1, |c| c + 1);
+                for ev in start_ev..=kv {
+                    let mut joined = mk_base();
+                    joined.joined_at_version_by_did.insert(bob.to_owned(), ev);
+                    states.push(joined.clone());
+
+                    let mut joined_with_op = joined;
+                    joined_with_op
+                        .pending_ops
+                        .insert(bob.to_owned(), format!("rewrap-v{ev}"));
+                    states.push(joined_with_op);
+
+                    for rot in [false, true] {
+                        let mut tomb = mk_base();
+                        tomb.current_key_version = ev;
+                        tomb.mark_acl_remove_pending(bob, rot);
+                        tomb.current_key_version = kv;
+                        states.push(tomb);
+                    }
+                }
+            }
+        }
+
+        // Normalize singletons once when checking idempotence on canonical form;
+        // verify commutativity, idempotence, absorption, and full N^3 associativity.
+        for a in &states {
+            let aa = a.merge(a).unwrap();
+            assert_eq!(aa.merge(&aa).unwrap(), aa, "idempotence failed for {a:?}");
+            for b in &states {
+                let ab = a.merge(b).unwrap();
+                let ba = b.merge(a).unwrap();
+                assert_eq!(ab, ba, "commutativity failed for a={a:?}, b={b:?}");
+                assert_eq!(ab.merge(&ab).unwrap(), ab, "idempotence failed for ab");
+                assert_eq!(ab.merge(a).unwrap(), ab, "absorption failed for (a⊔b)⊔a");
+            }
+        }
+
+        for a in &states {
+            for b in &states {
+                let ab = a.merge(b).unwrap();
+                for c in &states {
+                    let lhs = ab.merge(c).unwrap();
+                    let rhs = a.merge(&b.merge(c).unwrap()).unwrap();
+                    assert_eq!(
+                        lhs, rhs,
+                        "associativity failed:\n  a = {a:?}\n  b = {b:?}\n  c = {c:?}\n  lhs = {lhs:?}\n  rhs = {rhs:?}"
+                    );
+                }
+            }
+        }
     }
 }
