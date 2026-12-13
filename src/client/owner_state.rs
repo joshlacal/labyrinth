@@ -116,12 +116,12 @@ pub fn merge_member_acl_state<'a>(
     };
 
     let mut active_tombstone: Option<(&'a str, u64)> = None;
-    for (val, birth_ver) in [a.active_tombstone, b.active_tombstone]
-        .into_iter()
-        .flatten()
-    {
+    let mut consider_tombstone = |entry: Option<(&'a str, u64)>| {
+        let Some((val, birth_ver)) = entry else {
+            return;
+        };
         if cleared_ver.is_some_and(|c| birth_ver <= c) {
-            continue;
+            return;
         }
         match active_tombstone {
             Some((cur_val, cur_ver)) => {
@@ -133,18 +133,25 @@ pub fn merge_member_acl_state<'a>(
             }
             None => active_tombstone = Some((val, birth_ver)),
         }
-    }
+    };
+    consider_tombstone(a.active_tombstone);
+    consider_tombstone(b.active_tombstone);
 
     let mut joined_at_ver: Option<u64> = None;
-    for ver in [a.joined_at_ver, b.joined_at_ver].into_iter().flatten() {
+    let mut consider_join = |entry: Option<u64>| {
+        let Some(ver) = entry else {
+            return;
+        };
         if cleared_ver.is_some_and(|c| ver <= c) {
-            continue;
+            return;
         }
         if active_tombstone.is_some_and(|(_, birth_ver)| birth_ver >= ver) {
-            continue;
+            return;
         }
         joined_at_ver = Some(joined_at_ver.map_or(ver, |cur| cur.max(ver)));
-    }
+    };
+    consider_join(a.joined_at_ver);
+    consider_join(b.joined_at_ver);
     if let (Some(join_ver), Some((_, birth_ver))) = (joined_at_ver, active_tombstone)
         && join_ver > birth_ver
     {
