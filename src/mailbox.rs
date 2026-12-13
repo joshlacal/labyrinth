@@ -32,19 +32,19 @@ impl MailboxKeys {
     pub fn derive(epoch_root: &[u8; 32], seq: u64) -> Self {
         let mut seq_buf = [0u8; 20];
         let seq_str = fmt_u64_stack(seq, &mut seq_buf);
-        let kdf_label = |prefix: &[u8]| -> [u8; 32] {
+        let kdf_label = |prefix: &[u8]| -> zeroize::Zeroizing<[u8; 32]> {
             let mut info = [0u8; 96];
             let len = prefix.len() + seq_str.len();
             info[..prefix.len()].copy_from_slice(prefix);
             info[prefix.len()..len].copy_from_slice(seq_str);
-            kdf32(epoch_root, Some(&MINOS_SALT), &info[..len])
+            zeroize::Zeroizing::new(kdf32(epoch_root, Some(&MINOS_SALT), &info[..len]))
         };
         let auth_seed = kdf_label(b"minos.kdf.export_root_key.auth_keypair:epoch_number=");
         let enc_seed = kdf_label(b"minos.kdf.export_root_key.encryption_keypair:epoch_number=");
         let sig_priv = kdf_label(b"minos.kdf.export_root_key.signing_keypair:epoch_number=");
         let (auth_secret, auth_public) = hawk_derive_auth(&auth_seed);
         let (enc_secret, enc_public) = hawk_derive_enc(&enc_seed);
-        let sig_secret = XSigningKey::from_bytes(sig_priv);
+        let sig_secret = XSigningKey::from_bytes(*sig_priv);
         let sig_public = sig_secret.public();
         Self {
             auth_secret,

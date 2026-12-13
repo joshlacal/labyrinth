@@ -189,7 +189,7 @@ impl ArchivedReceipt {
 }
 
 /// What an owner record holds once opened.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum OwnerContent {
     /// An archived message frame.
     Frame(Vec<u8>),
@@ -206,6 +206,30 @@ pub enum OwnerContent {
     /// this record's `messageId` on every device of the account; only the
     /// copies from `author` when it is set.
     Tombstone { author: Option<String> },
+}
+
+impl core::fmt::Debug for OwnerContent {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Frame(frame) => f
+                .debug_tuple("Frame")
+                .field(&format_args!("<redacted {}B>", frame.len()))
+                .finish(),
+            Self::AttributedFrame { sender_did, frame } => f
+                .debug_struct("AttributedFrame")
+                .field("sender_did", sender_did)
+                .field("frame", &format_args!("<redacted {}B>", frame.len()))
+                .finish(),
+            Self::CommittedFrame { frame, .. } => f
+                .debug_struct("CommittedFrame")
+                .field("frame_nonce", &"<redacted>")
+                .field("frame", &format_args!("<redacted {}B>", frame.len()))
+                .finish(),
+            Self::Tombstone { author } => {
+                f.debug_struct("Tombstone").field("author", author).finish()
+            }
+        }
+    }
 }
 
 /// One owner-encrypted message (`defs#ownerMessage`).

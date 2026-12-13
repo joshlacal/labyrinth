@@ -3,10 +3,16 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore: ['docs/**', '**/*.md']
   pull_request:
+    paths-ignore: ['docs/**', '**/*.md']
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -19,10 +25,10 @@ jobs:
       - name: Check out Petrel and the Spaces compatibility crate
         run: |
           git init -q ../Petrel
-          git -C ../Petrel fetch -q --depth 1 https://github.com/joshlacal/Petrel 0e6e0af40d13d0e5961434b94b120fba45bb3251
+          git -C ../Petrel fetch -q --depth 1 https://github.com/joshlacal/Petrel 5e67a9da6379853b96a81febe3348ad337c07e5b
           git -C ../Petrel checkout -q FETCH_HEAD
           git init -q ../catbird-atproto
-          git -C ../catbird-atproto fetch -q --depth 1 https://github.com/joshlacal/catbird-atproto 8089d162141807a62887bf76c93943dc2de78808
+          git -C ../catbird-atproto fetch -q --depth 1 https://github.com/joshlacal/catbird-atproto 4b74ef3d7dbe40d3850d88dfe72a6bb43460c439
           git -C ../catbird-atproto checkout -q FETCH_HEAD
       - uses: dtolnay/rust-toolchain@stable
         with:

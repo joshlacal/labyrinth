@@ -1,0 +1,31 @@
+# Scoped mutation testing configuration for labyrinth security-critical CRDTs & owner state.
+examine_globs = ["src/client/owner_state.rs"]
+
+# Compile and run only lib + targeted killer test binary (skip compiling 40+ unrelated integration binaries).
+# Skip the 4.5s brute-force N^3 exhaustive test on every mutant; owner_state::tests + mutants_owner_state_killers cover all branches in <1s.
+additional_cargo_args = [
+    "--lib",
+    "--test", "mutants_owner_state_killers",
+]
+additional_cargo_test_args = ["--", "owner_state", "--skip", "exhaustive_all_triples"]
+
+# Provably equivalent / non-functional mutants documented with 1-line justifications:
+exclude_re = [
+    # CAS backoff jitter sleep duration only affects wall-clock sleep length (1..8ms) and is non-functional.
+    "conflict_backoff_jitter",
+    # On the final failed CAS attempt (attempt + 1 == CAS_MAX_ATTEMPTS), sleeping once more before returning Err(Conflict) is functionally equivalent.
+    "replace match guard attempt \\+ 1 < CAS_MAX_ATTEMPTS with true",
+    "replace < with <= in Labyrinth::(merge_circle_owner_state|clear_circle_acl_tombstone)",
+    "replace < with <= in Labyrinth::advance_read_state",
+    # Only gates CAS backoff jitter sleep scheduling on failed attempts; semantically non-functional.
+    "src/client/owner_state\\.rs:842:36: replace < with (==|>) in Labyrinth::advance_read_state",
+    "replace \\+ with \\* in Labyrinth::(advance_read_state|merge_circle_owner_state|clear_circle_acl_tombstone)",
+    # Caching optimization: sync_epochs_for_archive is idempotent when epoch_seq == self.latest.
+    "replace > with >= in Labyrinth::root_for_owner_state_epoch",
+    # Equal-key/equal-value tie-breakers produce identical (&str, u64) or String outputs on >= vs >.
+    "replace > with >= in (merge_member_acl_state|mark_member_acl_remove_pending|join_pending_op_value|newer_datetime)",
+    # Line 148 already filtered out birth_ver >= ver, so join_ver > birth_ver is invariant whenever both are Some.
+    "src/client/owner_state\\.rs:156:21: replace > with >= in merge_member_acl_state",
+    # Redundant early guard immediately repeated identically by ReadState::new at line 779 with zero intervening side effects.
+    "src/client/owner_state\\.rs:776:39: replace \\|\\| with && in Labyrinth::advance_read_state",
+]

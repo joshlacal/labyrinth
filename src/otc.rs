@@ -53,8 +53,9 @@ pub const SID_LEN: usize = 16;
 /// Length of the CPace ISK.
 pub const ISK_LEN: usize = 64;
 
-/// A 6-digit one-time code. Secret: zeroized on drop, redacted in `Debug`.
-#[derive(Clone, Zeroize, ZeroizeOnDrop, PartialEq, Eq)]
+/// A 6-digit one-time code. Secret: zeroized on drop, redacted in `Debug`,
+/// compared in constant time.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct OneTimeCode([u8; CODE_DIGITS]);
 
 impl OneTimeCode {
@@ -121,6 +122,13 @@ impl core::fmt::Debug for OneTimeCode {
         f.write_str("OneTimeCode(<redacted>)")
     }
 }
+
+impl PartialEq for OneTimeCode {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ct_eq(&other.0).into()
+    }
+}
+impl Eq for OneTimeCode {}
 
 /// Generate a fresh [`OneTimeCode`].
 pub fn generate_code() -> Result<OneTimeCode> {
