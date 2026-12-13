@@ -8,36 +8,32 @@ Labyrinth has three kinds of state, and each lives in a different place so that 
              │                                                (no I/O of its own)  │
              └───────┬──────────────────────┬───────────────────────┬──────────────┘
                      │ store traits         │                       │
-        ┌────────────▼───────────┐ ┌────────▼──────────────┐ ┌──────▼─────────────────┐
-        │ Personal mailbox Space │ │ Conversation Space    │ │ Directory (two copies) │
-        │ on the account's PDS   │ │ one per conversation  │ │  • public PDS repo:    │
-        │  devices, epochs,      │ │  each member's own    │ │    mailboxKeys         │
-        │  recovery bundles,     │ │  repo holds its MEKs, │ │  • mls-ds: epoch-head  │
-        │  owner archive,        │ │  message batches,     │ │    chain, chat device  │
-        │  read state            │ │  unsends, attachments │ │    keys, leaf history  │
-        └────────────────────────┘ └───────────────────────┘ └────────────────────────┘
-                 private                 members only                  public
+        ┌────────────▼───────────┐ ┌────────▼────────────────┐ ┌──────▼─────────────────┐
+        │ Personal mailbox Space │ │ Owner-authority shards  │ │ Directory (two copies) │
+        │ PDS / atproto-spacesd  │ │ PDS / atproto-spacesd   │ │  • public PDS repo:    │
+        │  devices, epochs,      │ │  each writer hosts its  │ │    mailboxKeys         │
+        │  recovery bundles,     │ │  own MEKs, batches,     │ │  • labyrinth-witness:  │
+        │  owner archive,        │ │  unsends, attachments   │ │    epoch & custodian   │
+        │  bindings, read state  │ │  (Ed25519 read cap)     │ │    witness chain       │
+        └────────────────────────┘ └─────────────────────────┘ └────────────────────────┘
+                 private                 capability-read               public
 ```
 
 ## The three kinds of state
 
-**1. The personal mailbox.** Every account (an atproto DID) has exactly one mailbox, stored in a personal Space on its own PDS at `at:space/<did>/blue.catbird.labyrinth.mailbox/self`. It holds the account's Labyrinth devices, its chain of *epochs* (the account-wide keys that rotate whenever a device is removed), encrypted *recovery bundles*, an encrypted *owner archive* of history the account can no longer read from a conversation, and encrypted multi-device state such as read position. Only the account's own devices can write here.
+**1. The personal mailbox.** Every account (an atproto DID) has exactly one mailbox, stored in a personal Space on its own PDS or `#atproto_spaces` sidecar (`atproto-spacesd`) at `at:space/<did>/blue.catbird.labyrinth.mailbox/self`. It holds the account's Labyrinth devices, its chain of *epochs* (the account-wide keys that rotate whenever a device is removed), encrypted *recovery bundles*, an encrypted *owner archive* of history (including periodic `ownerBatch` checkpoints, `CB-45`), archived `SequencerReceiptKeyBinding` / `MemberDeviceKeyBinding` metadata (`CB-44`), and encrypted multi-device state such as read position. Only the account's own devices can write here.
 
-**2. Conversation history.** Each MLS conversation has one Space, `at:space/{sequencerDid}/blue.catbird.labyrinth.conversation/{conversationId}-{generation}`, created by the conversation's sequencer with a membership policy derived from the authenticated MLS membership. Every member writes into **its own repo** inside that Space: the message encryption keys (MEKs) it distributed, immutable batches of encrypted messages, signed unsends and attachment manifests. Members read each other's repos with a short-lived Space credential. When an account leaves or is removed, the Space stops issuing it credentials.
+**2. Owner-authority conversation shards (`CB-45`, `CB-46`).** Each writer stores its outbound MEK distributions, immutable batches of encrypted messages, signed unsends, and attachment manifests in its own owner-authority shard `at:space/{writerDid}/blue.catbird.labyrinth.conversation/{conversationId}-{generation}` hosted on its PDS or `atproto-spacesd`. Rather than uploading plaintext member lists into Space ACLs, members derive a deterministic Ed25519 capability keypair from the generation secret (`catbird.labyrinth.space-read-cap.v1`) and authenticate `com.atproto.space.authorizeSpaceSync` directly against each peer writer's Space host.
 
-**3. The directory.** To encrypt history so that a peer can read it, a sender needs that peer's current mailbox public keys. Each account publishes them twice: as `blue.catbird.labyrinth.mailboxKeys` records in its **public** PDS repo, and on mls-ds's append-only epoch-head chain. Readers use `CompositeDirectory`, which accepts a peer's keys only when both copies agree exactly. A single dishonest host therefore cannot substitute or roll back someone's keys.
+**3. The directory (`CB-47`).** To encrypt history so that a peer can read it, a sender needs that peer's current mailbox public keys. Each account publishes them twice: as `blue.catbird.labyrinth.mailboxKeys` records in its **public** PDS repo, and on `#labyrinth_witness`'s (`labyrinth-witness`) append-only epoch-head chain. Readers use `CompositeDirectory`, which accepts a peer's keys only when both copies agree exactly (with offline-tolerant own-chain verification on cold restore when the witness is unreachable).
 
-## What mls-ds does and does not do
+## Decoupled services (`CB-44` – `CB-48`)
 
-mls-ds is Catbird's MLS delivery service. For Labyrinth it does two things:
+`mls-ds` is **only** the MLS delivery service and `I13` receipt sequencer. It orders MLS entries, signs `I13` ES256 receipts, and serves MLS chat device / conversation-leaf views (`blue.catbird.chat.*`), with zero Labyrinth handlers, zero Space tables, and zero `labyrinth-protocol` dependency. The remaining non-MLS responsibilities are isolated in three standalone services:
 
-- **Directory.** It keeps each account's append-only chain of public epoch heads, the complete history of each account's chat-device signing keys, and each conversation's per-leaf join and removal history. These answer "was this device a member at the time?" when verifying old messages.
-- **Sequencer.** It orders MLS entries and signs an `I13` *sequencer receipt* for each one. The receipt is an ES256 (P-256) signature naming the conversation, group, epoch, sender device, a *blinded* commitment to the archived frame, a sequence number and a timestamp. Archived history carries these receipts so that order survives even when the sender is gone.
-
-mls-ds's Labyrinth endpoints are listed in [the mls-ds contract](../reference/MLSDS_BACKEND.md). Members keep their archive records, MEKs, owner batches, recovery bundles and attachment blobs on their own PDS, not on mls-ds. Two things sit closer to mls-ds than that summary suggests:
-
-- **It is the authority of each conversation Space it sequences.** It issues Space credentials to active members and records each writer's repository heads. Its Space host also implements `com.atproto.space.putRecord`, which can store a writer's records (up to 1 MiB each) in the delivery service's own database. Those are the same encrypted records a member would otherwise keep on its PDS, with the same visible metadata.
-- **It holds the server share of version-3 recovery codes**, encrypted under a key kept outside its database. See [Recovery](recovery.md).
+- **`atproto-spacesd` (`#atproto_spaces`)**: content-blind Proposal 0016 Space sidecar for vanilla PDSes (personal mailboxes and owner-authority conversation shards).
+- **`labyrinth-witness` (`#labyrinth_witness`)**: standalone monotonic epoch-head and `RecoveryCustodianBinding` transparency witness (`CompositeDirectory` second copy).
+- **`labyrinth-recovery` (`#labyrinth_recovery`)**: standalone rate-limited, HPKE-sealed v3 recovery-share custodian with an fsynced external tombstone log. See [Recovery](recovery.md).
 
 ## Inside the crate
 
@@ -53,9 +49,11 @@ The protocol layers do no I/O. The client talks to storage only through four asy
 | `store` | The storage traits (`MailboxStore`, `ThreadStore`, `MailboxDirectory`, `KeyPublisher`), an in-memory backend, the public `mailboxKeys` publisher, and the Space stores |
 | `client` | `Labyrinth`, the high-level client a chat app calls, and `CompositeDirectory` |
 | `deletion`, `attachment`, `fingerprint` | Signed unsends, attachment ciphertext checks, safety numbers |
-| `labyrinth-protocol` (workspace crate) | Shared verifiers for `I13` receipts and the epoch-head chain, used by both clients and mls-ds |
+| `labyrinth-protocol` (workspace crate) | Shared zero-secrets verifiers for `I13` receipts, epoch-head chains, `SequencerReceiptKeyBinding`, `MemberDeviceKeyBinding`, `RecoveryCustodianBinding`, and `derive_space_read_capability` |
+| `labyrinth-witness` (workspace crate) | Standalone HTTP + SQLite epoch-head & `RecoveryCustodianBinding` witness service (`#labyrinth_witness`) |
+| `labyrinth-recovery` (workspace crate) | Standalone HTTP + SQLite + external-tombstone HPKE v3 recovery-share custodian (`#labyrinth_recovery`) |
 
 ## Where the code that calls it lives
 
 - Client side: catbird-mls `src/labyrinth/` (session wiring, the mls-ds transport) and `src/client/native_archive*.rs` (the production archive and the authenticated Space reader).
-- Server side: mls-ds `server/src/handlers/labyrinth/` and `server/src/labyrinth/`.
+- Server side: `atproto-spacesd` (`catbird-atproto/atproto-spacesd`), `labyrinth-witness` (`labyrinth/labyrinth-witness`), `labyrinth-recovery` (`labyrinth/labyrinth-recovery`), plus `mls-ds` strictly for MLS delivery and `I13` receipt signing.

@@ -4,7 +4,7 @@
 
 Labyrinth stores history in two modes (SPEC §7).
 
-**Sender mode (normal).** While an account is a member of a conversation, it archives the messages it sends into its own repo in the conversation's Space. Each message is encrypted once, under a key derived from a **message encryption key (MEK)**, and signed with the sender's chat-device key. The MEK itself is encrypted to every recipient account's current mailbox key and stored once, next to the messages, in the sender's repo ([CB-15], [CB-21]). Storing each message once per conversation, instead of once per recipient, is Catbird's main departure from Messenger.
+**Sender mode (normal).** While an account is a member of a conversation, it archives the messages it sends into its own owner-authority conversation shard (`at:space/{writerDid}/blue.catbird.labyrinth.conversation/{conversationId}-{generation}`) on its PDS or `#atproto_spaces` sidecar (`CB-45`). Each message is encrypted once, under a key derived from a **message encryption key (MEK)**, and signed with the sender's chat-device key. The MEK itself is encrypted to every recipient account's current mailbox key and stored once, next to the messages, in the sender's shard ([CB-15], [CB-21]). Storing each message once per conversation, instead of once per recipient, is Catbird's main departure from Messenger.
 
 **Owner mode (fallback).** When an account can no longer write to the conversation Space, because it left or was removed, it re-encrypts the history it holds into its **own personal mailbox** under a per-epoch, per-thread key (§7.1). Only that account can read these copies.
 
@@ -25,7 +25,7 @@ Every archived message carries two pieces of evidence:
 - the **sequencer receipt**: an ES256 signature from the conversation's sequencer over the conversation, group, epoch, sender device, entry ID, archive commitment, sequence number and time. It names its exact verification method, `{sequencerDid}#mls-receipt-N`. It provides **order**, not sender identity;
 - the **original-sender attestation**: the sender device's Ed25519 signature over its DID, device ID, transport key, thread ID, message ID and archive commitment. Readers also recognize earlier attestations and check the device's key and membership at the receipt position. It provides **identity**.
 
-The first valid receipt for a conversation durably switches it to *receipts required*. Retired receipt keys are kept by key ID, and a key ID can never be reused with different bytes, so removing a key from the sequencer's DID document never lets receiptless history back in.
+The first valid receipt for a conversation durably switches it to *receipts required*. Clients persist epoch-scoped `SequencerReceiptKeyBinding` (including multi-DS migration ranges via `record_sequencer_migration`) and `MemberDeviceKeyBinding` records in `LBYS` state and encrypted mailbox metadata (`ThreadBindings`, `[CB-44]`), checking them before live directory lookups so historical receipts and sender attestations verify offline even if an earlier or current `mls-ds` is dead or retired. Retired receipt keys are kept by key ID, and a key ID can never be reused with different bytes.
 
 ## Witness copies
 
@@ -37,11 +37,11 @@ To read a committed message (SPEC §7.4), a client:
 
 1. finds the MEK by its ID and opens it under the mailbox key of the epoch it was addressed to;
 2. checks the AAD fields against the record;
-3. verifies the sequencer receipt under the exact retained key it names;
-4. verifies the original-sender attestation, and that the sender's device key and conversation leaf were active at the receipt's position;
+3. verifies the sequencer receipt against archived `SequencerReceiptKeyBinding` entries covering the message's epoch first (zero DS calls), falling back to live directory resolution only when no archived binding exists;
+4. verifies the original-sender attestation against archived `MemberDeviceKeyBinding` entries first, falling back to live directory lookups only if absent;
 5. opens the ciphertext, checks the archive commitment and removes the padding.
 
-`load_thread_page` returns history newest-first, one page at a time; each message appears on exactly one page with all its accepted copies.
+`load_thread` returns `ThreadHistory` with per-writer `shard_statuses` and `missing_receipt_seqs`, merging verified `ownerBatch` copies whenever `space_readable == false` or conversation-Space batches have missing `I13` sequence gaps (`CB-45`). `Labyrinth::checkpoint_thread_to_owner_mailbox` writes idempotent `ownerBatch` checkpoints, and `load_thread_page` returns history newest-first, one page at a time.
 
 ## Leaving and removal
 

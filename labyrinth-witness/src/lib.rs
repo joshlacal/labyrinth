@@ -1,0 +1,1541 @@
+//! Standalone Labyrinth epoch-head and `RecoveryCustodianBinding` transparency
+//! witness service (`#labyrinth_witness`, `CB-47`, `CB-48`).
+
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{RawQuery, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+use chrono::{SecondsFormat, Utc};
+use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
+use labyrinth_protocol::{
+    EpochPublicHeader, ProtocolError, RecoveryCustodianBinding, transcripts::push_len_prefixed,
+    verify_epoch_public_chain,
+};
+use rand::RngCore as _;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{Value, json};
+use tokio::sync::oneshot;
+
+pub const WITNESS_EPOCH_DOMAIN_V1: &[u8] = b"CATBIRD-LABYRINTH-WITNESS-EPOCH-V1\0";
+pub const WITNESS_CUSTODIAN_DOMAIN_V1: &[u8] = b"CATBIRD-LABYRINTH-WITNESS-CUSTODIAN-V1\0";
+const MAX_EPOCH_NUMBER: u64 = 1 << 40;
+const MAX_CHAIN_HEADERS: usize = 1024;
+
+#[derive(Debug, thiserror::Error)]
+pub enum WitnessError {
+    #[error("{code}: {message}")]
+    Api {
+        status: StatusCode,
+        code: &'static str,
+        message: String,
+    },
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+impl WitnessError {
+    fn api(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self::Api {
+            status,
+            code,
+            message: message.into(),
+        }
+    }
+    fn invalid(message: impl Into<String>) -> Self {
+        Self::api(StatusCode::BAD_REQUEST, "InvalidRequest", message)
+    }
+    fn conflict(code: &'static str, message: impl Into<String>) -> Self {
+        Self::api(StatusCode::CONFLICT, code, message)
+    }
+    fn not_found(code: &'static str, message: impl Into<String>) -> Self {
+        Self::api(StatusCode::NOT_FOUND, code, message)
+    }
+    fn internal() -> Self {
+        Self::api(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "InternalServerError",
+            "internal witness server error",
+        )
+    }
+}
+
+impl IntoResponse for WitnessError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Api {
+                status,
+                code,
+                message,
+            } => (status, Json(json!({ "error": code, "message": message }))).into_response(),
+            Self::Sqlite(_) | Self::Io(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "error": "InternalServerError",
+                    "message": "internal witness storage error",
+                })),
+            )
+                .into_response(),
+        }
+    }
+}
+
+pub type Result<T, E = WitnessError> = core::result::Result<T, E>;
+
+/// ATProto `$bytes` wrapper accepting padded/unpadded standard or URL-safe base64.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AtBytes(pub Vec<u8>);
+
+impl Serialize for AtBytes {
+    fn serialize<S: Serializer>(&self, s: S) -> core::result::Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Repr<'a> {
+            #[serde(rename = "$bytes")]
+            bytes: &'a str,
+        }
+        let encoded = STANDARD_NO_PAD.encode(&self.0);
+        Repr { bytes: &encoded }.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for AtBytes {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> core::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Obj {
+                #[serde(rename = "$bytes")]
+                bytes: String,
+            },
+            Raw(String),
+        }
+        let encoded = match Repr::deserialize(d)? {
+            Repr::Obj { bytes } => bytes,
+            Repr::Raw(s) => s,
+        };
+        let decoded = STANDARD_NO_PAD
+            .decode(encoded.trim())
+            .or_else(|_| STANDARD.decode(encoded.trim()))
+            .or_else(|_| URL_SAFE_NO_PAD.decode(encoded.trim()))
+            .or_else(|_| URL_SAFE.decode(encoded.trim()))
+            .map_err(|_| serde::de::Error::custom("invalid base64 in $bytes"))?;
+        Ok(Self(decoded))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TransportAttestationWire {
+    pub transport_pubkey: AtBytes,
+    pub sig: AtBytes,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EpochPublicWire {
+    pub epoch_number: u64,
+    pub auth_pubkey: AtBytes,
+    pub encryption_pubkey: AtBytes,
+    pub signing_pubkey: AtBytes,
+    pub members_hash: AtBytes,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_epoch_head: Option<AtBytes>,
+    pub epoch_head: AtBytes,
+    pub self_sig: AtBytes,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_sig: Option<AtBytes>,
+    pub attestation: TransportAttestationWire,
+}
+
+fn fixed<const N: usize>(bytes: &[u8], field: &str) -> Result<[u8; N]> {
+    bytes
+        .try_into()
+        .map_err(|_| WitnessError::invalid(format!("{field} must be {N} bytes")))
+}
+
+impl EpochPublicWire {
+    pub fn to_protocol_header(&self) -> Result<EpochPublicHeader> {
+        if self.epoch_number > MAX_EPOCH_NUMBER {
+            return Err(WitnessError::invalid("epochNumber exceeds 2^40"));
+        }
+        Ok(EpochPublicHeader {
+            seq: self.epoch_number,
+            auth_pubkey: fixed(&self.auth_pubkey.0, "authPubkey")?,
+            encryption_pubkey: self.encryption_pubkey.0.clone(),
+            signing_pubkey: fixed(&self.signing_pubkey.0, "signingPubkey")?,
+            members_hash: fixed(&self.members_hash.0, "membersHash")?,
+            prev_head: self
+                .previous_epoch_head
+                .as_ref()
+                .map(|b| fixed(&b.0, "previousEpochHead"))
+                .transpose()?,
+            head: fixed(&self.epoch_head.0, "epochHead")?,
+            self_sig: fixed(&self.self_sig.0, "selfSig")?,
+            prev_sig: self
+                .prev_sig
+                .as_ref()
+                .map(|b| fixed(&b.0, "prevSig"))
+                .transpose()?,
+            attestation_pubkey: fixed(
+                &self.attestation.transport_pubkey.0,
+                "attestation.transportPubkey",
+            )?,
+            attestation_sig: fixed(&self.attestation.sig.0, "attestation.sig")?,
+        })
+    }
+}
+
+fn is_bare_did(did: &str) -> bool {
+    (did.starts_with("did:plc:") || did.starts_with("did:web:"))
+        && !did.contains('#')
+        && did.len() <= 256
+}
+
+fn validate_did(did: &str, label: &str) -> Result<()> {
+    if !is_bare_did(did) {
+        return Err(WitnessError::invalid(format!("{label} must be a bare DID")));
+    }
+    Ok(())
+}
+
+/// Canonical domain-separated bytes co-signed by the witness for an `EpochPublicHeader`.
+pub fn witness_epoch_signing_bytes(
+    witness_did: &str,
+    account_did: &str,
+    header: &EpochPublicHeader,
+) -> Vec<u8> {
+    let canonical = header.canonical_bytes();
+    let mut out = Vec::with_capacity(
+        WITNESS_EPOCH_DOMAIN_V1.len()
+            + witness_did.len()
+            + account_did.len()
+            + canonical.len()
+            + 16,
+    );
+    out.extend_from_slice(WITNESS_EPOCH_DOMAIN_V1);
+    push_len_prefixed(&mut out, witness_did.as_bytes());
+    push_len_prefixed(&mut out, account_did.as_bytes());
+    push_len_prefixed(&mut out, &canonical);
+    out
+}
+
+/// Verify a witness co-signature over an epoch head.
+pub fn verify_witness_epoch_signature(
+    verifying_key: &VerifyingKey,
+    witness_did: &str,
+    account_did: &str,
+    header: &EpochPublicHeader,
+    sig_bytes: &[u8],
+) -> Result<()> {
+    let arr: [u8; 64] = sig_bytes
+        .try_into()
+        .map_err(|_| WitnessError::invalid("witness signature must be 64 bytes"))?;
+    let sig = Signature::from_bytes(&arr);
+    let msg = witness_epoch_signing_bytes(witness_did, account_did, header);
+    verifying_key.verify_strict(&msg, &sig).map_err(|_| {
+        WitnessError::api(
+            StatusCode::BAD_REQUEST,
+            "InvalidSignature",
+            "bad witness signature",
+        )
+    })
+}
+
+/// Canonical domain-separated bytes co-signed by the witness for a `RecoveryCustodianBinding`.
+pub fn witness_custodian_signing_bytes(
+    witness_did: &str,
+    binding: &RecoveryCustodianBinding,
+) -> Vec<u8> {
+    let canonical = binding.canonical_signable_bytes();
+    let mut out = Vec::with_capacity(
+        WITNESS_CUSTODIAN_DOMAIN_V1.len()
+            + witness_did.len()
+            + canonical.len()
+            + binding.signature.len()
+            + 16,
+    );
+    out.extend_from_slice(WITNESS_CUSTODIAN_DOMAIN_V1);
+    push_len_prefixed(&mut out, witness_did.as_bytes());
+    push_len_prefixed(&mut out, &canonical);
+    push_len_prefixed(&mut out, &binding.signature);
+    out
+}
+
+/// Verify a witness co-signature over a `RecoveryCustodianBinding`.
+pub fn verify_witness_custodian_signature(
+    verifying_key: &VerifyingKey,
+    witness_did: &str,
+    binding: &RecoveryCustodianBinding,
+    sig_bytes: &[u8],
+) -> Result<()> {
+    let arr: [u8; 64] = sig_bytes
+        .try_into()
+        .map_err(|_| WitnessError::invalid("witness signature must be 64 bytes"))?;
+    let sig = Signature::from_bytes(&arr);
+    let msg = witness_custodian_signing_bytes(witness_did, binding);
+    verifying_key.verify_strict(&msg, &sig).map_err(|_| {
+        WitnessError::api(
+            StatusCode::BAD_REQUEST,
+            "InvalidSignature",
+            "bad witness signature",
+        )
+    })
+}
+
+fn map_protocol_err(err: ProtocolError) -> WitnessError {
+    match err {
+        ProtocolError::EpochRollback {
+            latest_seq,
+            floor_seq,
+        } => WitnessError::conflict(
+            "EpochRollback",
+            format!("epoch {latest_seq} violates floor {floor_seq}"),
+        ),
+        ProtocolError::BadPublicKey(m) | ProtocolError::BadEpochSignature(m) => {
+            WitnessError::invalid(m)
+        }
+        ProtocolError::MalformedEpochChain(m) => WitnessError::conflict("InvalidEpochChain", m),
+        other => WitnessError::invalid(other.to_string()),
+    }
+}
+
+pub struct WitnessState {
+    service_did: String,
+    key_id: String,
+    service_endpoint: Mutex<String>,
+    signing_key: SigningKey,
+    db: Mutex<Connection>,
+}
+
+impl WitnessState {
+    pub fn open(
+        service_did: impl Into<String>,
+        db_path: Option<&Path>,
+        signing_seed: Option<[u8; 32]>,
+    ) -> Result<Arc<Self>> {
+        let service_did = service_did.into();
+        validate_did(&service_did, "service_did")?;
+        let key_id = format!("{service_did}#labyrinth-witness-1");
+
+        let conn = match db_path {
+            Some(path) if path != Path::new(":memory:") => {
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                Connection::open(path)?
+            }
+            _ => Connection::open_in_memory()?,
+        };
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS witness_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                signing_seed BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS epoch_heads (
+                did TEXT NOT NULL,
+                epoch_number INTEGER NOT NULL,
+                epoch_head BLOB NOT NULL,
+                previous_epoch_head BLOB,
+                epoch_public_json TEXT NOT NULL,
+                attestation_pubkey BLOB NOT NULL,
+                witness_sig BLOB NOT NULL,
+                received_at TEXT NOT NULL,
+                PRIMARY KEY (did, epoch_number)
+            );
+            CREATE TABLE IF NOT EXISTS epoch_head_floors (
+                did TEXT PRIMARY KEY,
+                max_epoch_number INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS custodian_bindings (
+                account_did TEXT NOT NULL,
+                share_generation INTEGER NOT NULL,
+                custodian_did TEXT NOT NULL,
+                prev_custodian_did TEXT,
+                epoch_number INTEGER NOT NULL,
+                signer_device_id TEXT NOT NULL,
+                signature BLOB NOT NULL,
+                binding_json TEXT NOT NULL,
+                witness_sig BLOB NOT NULL,
+                received_at TEXT NOT NULL,
+                PRIMARY KEY (account_did, share_generation)
+            );",
+        )?;
+
+        let seed: [u8; 32] = if let Some(explicit) = signing_seed {
+            conn.execute(
+                "INSERT OR IGNORE INTO witness_config (id, signing_seed) VALUES (1, ?1)",
+                params![explicit.as_slice()],
+            )?;
+            explicit
+        } else {
+            let stored: Option<Vec<u8>> = conn
+                .query_row(
+                    "SELECT signing_seed FROM witness_config WHERE id = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(bytes) = stored {
+                bytes.try_into().map_err(|_| WitnessError::internal())?
+            } else {
+                let mut generated = [0u8; 32];
+                rand::rngs::OsRng.fill_bytes(&mut generated);
+                conn.execute(
+                    "INSERT INTO witness_config (id, signing_seed) VALUES (1, ?1)",
+                    params![generated.as_slice()],
+                )?;
+                generated
+            }
+        };
+
+        let signing_key = SigningKey::from_bytes(&seed);
+        let default_endpoint = service_did
+            .strip_prefix("did:web:")
+            .map(|h| format!("https://{}", h.replace(':', "/")))
+            .unwrap_or_else(|| "http://127.0.0.1".to_owned());
+
+        Ok(Arc::new(Self {
+            service_did,
+            key_id,
+            service_endpoint: Mutex::new(default_endpoint),
+            signing_key,
+            db: Mutex::new(conn),
+        }))
+    }
+
+    pub fn service_did(&self) -> &str {
+        &self.service_did
+    }
+
+    pub fn key_id(&self) -> &str {
+        &self.key_id
+    }
+
+    pub fn verifying_key(&self) -> VerifyingKey {
+        self.signing_key.verifying_key()
+    }
+
+    pub fn set_service_endpoint(&self, url: impl Into<String>) {
+        *self.service_endpoint.lock().expect("endpoint lock") = url.into();
+    }
+
+    fn sign_epoch(&self, account_did: &str, header: &EpochPublicHeader) -> [u8; 64] {
+        let msg = witness_epoch_signing_bytes(&self.service_did, account_did, header);
+        self.signing_key.sign(&msg).to_bytes()
+    }
+
+    fn sign_custodian(&self, binding: &RecoveryCustodianBinding) -> [u8; 64] {
+        let msg = witness_custodian_signing_bytes(&self.service_did, binding);
+        self.signing_key.sign(&msg).to_bytes()
+    }
+}
+
+/// Running ephemeral or configured `labyrinth-witness` HTTP server.
+pub struct WitnessServer {
+    addr: SocketAddr,
+    base_url: String,
+    state: Arc<WitnessState>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl WitnessServer {
+    /// Start an ephemeral loopback `labyrinth-witness` HTTP server on `127.0.0.1:0`.
+    pub async fn start_ephemeral(
+        service_did: impl Into<String>,
+        db_path_or_mem: Option<&Path>,
+    ) -> Result<Self> {
+        let state = WitnessState::open(service_did, db_path_or_mem, None)?;
+        Self::serve_on("127.0.0.1:0", state).await
+    }
+
+    /// Start a server bound to `bind_addr` with an already-initialized [`WitnessState`].
+    pub async fn serve_on(bind_addr: &str, state: Arc<WitnessState>) -> Result<Self> {
+        let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+        let addr = listener.local_addr()?;
+        let base_url = format!("http://{addr}");
+        state.set_service_endpoint(base_url.clone());
+        let app = router(Arc::clone(&state));
+        let (tx, rx) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+        Ok(Self {
+            addr,
+            base_url,
+            state,
+            shutdown_tx: Some(tx),
+            task: Some(task),
+        })
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn service_did(&self) -> &str {
+        self.state.service_did()
+    }
+
+    pub fn key_id(&self) -> &str {
+        self.state.key_id()
+    }
+
+    pub fn verifying_key(&self) -> VerifyingKey {
+        self.state.verifying_key()
+    }
+
+    pub fn public_key_bytes(&self) -> [u8; 32] {
+        self.state.verifying_key().to_bytes()
+    }
+
+    pub fn state(&self) -> &Arc<WitnessState> {
+        &self.state
+    }
+
+    pub async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for WitnessServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+pub fn router(state: Arc<WitnessState>) -> Router {
+    Router::new()
+        .route("/.well-known/did.json", get(well_known_did))
+        .route(
+            "/xrpc/blue.catbird.labyrinth.publishEpochHead",
+            post(publish_epoch_head),
+        )
+        .route(
+            "/xrpc/blue.catbird.labyrinth.getEpochHead",
+            get(get_epoch_head),
+        )
+        .route(
+            "/xrpc/blue.catbird.labyrinth.purgeMailbox",
+            post(purge_mailbox),
+        )
+        .route(
+            "/xrpc/blue.catbird.labyrinth.publishCustodianBinding",
+            post(publish_custodian_binding),
+        )
+        .route(
+            "/xrpc/blue.catbird.labyrinth.getCustodianBinding",
+            get(get_custodian_binding),
+        )
+        .with_state(state)
+}
+
+fn now_rfc3339() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+fn extract_did_from_headers(headers: &HeaderMap) -> Result<Option<String>> {
+    let mut found: Option<String> = None;
+    let mut consider = |candidate: String| -> Result<()> {
+        validate_did(&candidate, "caller DID")?;
+        if let Some(prev) = &found
+            && prev != &candidate
+        {
+            return Err(WitnessError::invalid(
+                "conflicting caller DID across headers",
+            ));
+        }
+        found = Some(candidate);
+        Ok(())
+    };
+
+    if let Some(val) = headers
+        .get("catbird-labyrinth-write")
+        .and_then(|v| v.to_str().ok())
+    {
+        let raw = URL_SAFE_NO_PAD
+            .decode(val.trim())
+            .or_else(|_| URL_SAFE.decode(val.trim()))
+            .map_err(|_| WitnessError::invalid("invalid catbird-labyrinth-write claim"))?;
+        let obj: Value = serde_json::from_slice(&raw)
+            .map_err(|_| WitnessError::invalid("invalid catbird-labyrinth-write JSON"))?;
+        if let Some(did) = obj.get("did").and_then(|v| v.as_str()) {
+            consider(did.to_owned())?;
+        }
+    }
+    if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok())
+        && let Some(token) = auth
+            .strip_prefix("Bearer ")
+            .or_else(|| auth.strip_prefix("bearer "))
+        && let Some(payload_b64) = token.trim().split('.').nth(1)
+        && let Ok(raw) = URL_SAFE_NO_PAD
+            .decode(payload_b64)
+            .or_else(|_| URL_SAFE.decode(payload_b64))
+        && let Ok(obj) = serde_json::from_slice::<Value>(&raw)
+        && let Some(did) = obj
+            .get("iss")
+            .or_else(|| obj.get("sub"))
+            .and_then(|v| v.as_str())
+        && is_bare_did(did)
+    {
+        consider(did.to_owned())?;
+    }
+    for header_name in ["x-catbird-did", "x-caller-did"] {
+        if let Some(val) = headers.get(header_name).and_then(|v| v.to_str().ok()) {
+            consider(val.trim().to_owned())?;
+        }
+    }
+    Ok(found)
+}
+
+fn resolve_caller_did(headers: &HeaderMap, body_did: Option<&str>) -> Result<String> {
+    let hdr = extract_did_from_headers(headers)?;
+    match (hdr, body_did) {
+        (Some(h), Some(b)) => {
+            validate_did(b, "did")?;
+            if h != b {
+                return Err(WitnessError::invalid(
+                    "body did disagrees with authenticated caller header",
+                ));
+            }
+            Ok(h)
+        }
+        (Some(h), None) => Ok(h),
+        (None, Some(b)) => {
+            validate_did(b, "did")?;
+            Ok(b.to_owned())
+        }
+        (None, None) => Err(WitnessError::invalid("missing caller did")),
+    }
+}
+
+async fn well_known_did(State(state): State<Arc<WitnessState>>) -> Json<Value> {
+    let mut multikey = Vec::with_capacity(34);
+    multikey.extend_from_slice(&[0xed, 0x01]);
+    multikey.extend_from_slice(state.verifying_key().as_bytes());
+    let multibase_pk = multibase::encode(multibase::Base::Base58Btc, multikey);
+    let endpoint = state
+        .service_endpoint
+        .lock()
+        .expect("endpoint lock")
+        .clone();
+    Json(json!({
+        "@context": ["https://www.w3.org/ns/did/v1"],
+        "id": state.service_did,
+        "verificationMethod": [{
+            "id": state.key_id,
+            "type": "Multikey",
+            "controller": state.service_did,
+            "publicKeyMultibase": multibase_pk,
+        }],
+        "assertionMethod": [state.key_id],
+        "service": [{
+            "id": "#labyrinth_witness",
+            "type": "LabyrinthWitness",
+            "serviceEndpoint": endpoint,
+        }]
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PublishEpochHeadIn {
+    #[serde(default)]
+    did: Option<String>,
+    epoch: EpochPublicWire,
+    #[serde(default)]
+    #[allow(dead_code)]
+    promotion_sig: Option<AtBytes>,
+}
+
+async fn publish_epoch_head(
+    State(state): State<Arc<WitnessState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>> {
+    let input: PublishEpochHeadIn =
+        serde_json::from_slice(&body).map_err(|e| WitnessError::invalid(e.to_string()))?;
+    let did = resolve_caller_did(&headers, input.did.as_deref())?;
+    let header = input.epoch.to_protocol_header()?;
+    header.verify(&did, None).map_err(map_protocol_err)?;
+    let epoch_json = serde_json::to_string(&input.epoch).map_err(|_| WitnessError::internal())?;
+    let received_at = now_rfc3339();
+
+    let mut conn = state.db.lock().map_err(|_| WitnessError::internal())?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+    let existing: Option<(String, Vec<u8>, String)> = tx
+        .query_row(
+            "SELECT epoch_public_json, witness_sig, received_at FROM epoch_heads
+             WHERE did = ?1 AND epoch_number = ?2",
+            params![&did, header.seq as i64],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    if let Some((stored_json, stored_sig, stored_at)) = existing {
+        let stored_wire: EpochPublicWire =
+            serde_json::from_str(&stored_json).map_err(|_| WitnessError::internal())?;
+        if stored_wire == input.epoch {
+            tx.commit()?;
+            return Ok(Json(json!({
+                "witnessDid": state.service_did,
+                "witnessKeyId": state.key_id,
+                "witnessSignature": AtBytes(stored_sig),
+                "epochNumber": header.seq,
+                "epochHead": AtBytes(header.head.to_vec()),
+                "receivedAt": stored_at,
+            })));
+        }
+        return Err(WitnessError::conflict(
+            "EpochHeadConflict",
+            "a different head is already recorded for this epoch",
+        ));
+    }
+
+    let floor: Option<i64> = tx
+        .query_row(
+            "SELECT max_epoch_number FROM epoch_head_floors WHERE did = ?1",
+            params![&did],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let floor = floor
+        .map(|f| u64::try_from(f).map_err(|_| WitnessError::internal()))
+        .transpose()?;
+
+    let latest: Option<(i64, String)> = tx
+        .query_row(
+            "SELECT epoch_number, epoch_public_json FROM epoch_heads
+             WHERE did = ?1 ORDER BY epoch_number DESC LIMIT 1",
+            params![&did],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+
+    match latest {
+        Some((latest_seq, latest_json)) => {
+            let latest_seq = u64::try_from(latest_seq).map_err(|_| WitnessError::internal())?;
+            if header.seq < latest_seq {
+                return Err(WitnessError::conflict(
+                    "EpochRollback",
+                    format!("epoch {} < latest {}", header.seq, latest_seq),
+                ));
+            }
+            if header.seq != latest_seq + 1 {
+                return Err(WitnessError::conflict(
+                    "InvalidEpochChain",
+                    format!("expected epoch {}, got {}", latest_seq + 1, header.seq),
+                ));
+            }
+            let prev_wire: EpochPublicWire =
+                serde_json::from_str(&latest_json).map_err(|_| WitnessError::internal())?;
+            let prev_header = prev_wire.to_protocol_header()?;
+            header
+                .verify(&did, Some(&prev_header))
+                .map_err(map_protocol_err)?;
+        }
+        None => match floor {
+            None => {
+                if header.seq != 0 || !header.is_genesis() {
+                    return Err(WitnessError::conflict(
+                        "InvalidEpochChain",
+                        "initial epoch head must be genesis epoch 0",
+                    ));
+                }
+            }
+            Some(f) => {
+                if header.seq <= f {
+                    return Err(WitnessError::conflict(
+                        "EpochRollback",
+                        format!("epoch {} violates purge floor {}", header.seq, f),
+                    ));
+                }
+                if header.seq != f + 1 || !header.is_genesis() {
+                    return Err(WitnessError::conflict(
+                        "InvalidEpochChain",
+                        format!(
+                            "post-purge chain must restart as genesis at epoch {}",
+                            f + 1
+                        ),
+                    ));
+                }
+            }
+        },
+    }
+
+    let witness_sig = state.sign_epoch(&did, &header);
+    tx.execute(
+        "INSERT INTO epoch_heads
+            (did, epoch_number, epoch_head, previous_epoch_head, epoch_public_json,
+             attestation_pubkey, witness_sig, received_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            &did,
+            header.seq as i64,
+            header.head.as_slice(),
+            header.prev_head.as_ref().map(|h| h.as_slice()),
+            &epoch_json,
+            header.attestation_pubkey.as_slice(),
+            witness_sig.as_slice(),
+            &received_at,
+        ],
+    )?;
+    tx.commit()?;
+
+    Ok(Json(json!({
+        "witnessDid": state.service_did,
+        "witnessKeyId": state.key_id,
+        "witnessSignature": AtBytes(witness_sig.to_vec()),
+        "epochNumber": header.seq,
+        "epochHead": AtBytes(header.head.to_vec()),
+        "receivedAt": received_at,
+    })))
+}
+
+fn parse_query_params(raw: Option<&str>) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let Some(q) = raw else { return map };
+    for pair in q.split('&').filter(|s| !s.is_empty()) {
+        if let Some((k, v)) = pair.split_once('=') {
+            map.insert(percent_decode(k), percent_decode(v));
+        } else {
+            map.insert(percent_decode(pair), String::new());
+        }
+    }
+    map
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+async fn get_epoch_head(
+    State(state): State<Arc<WitnessState>>,
+    RawQuery(q): RawQuery,
+) -> Result<Json<Value>> {
+    let params_map = parse_query_params(q.as_deref());
+    let did = params_map
+        .get("did")
+        .ok_or_else(|| WitnessError::invalid("missing did query parameter"))?;
+    validate_did(did, "did")?;
+    let epoch_number = params_map
+        .get("epochNumber")
+        .map(|s| {
+            s.parse::<u64>()
+                .map_err(|_| WitnessError::invalid("invalid epochNumber"))
+                .and_then(|n| {
+                    if n > MAX_EPOCH_NUMBER {
+                        Err(WitnessError::invalid("epochNumber exceeds 2^40"))
+                    } else {
+                        Ok(n)
+                    }
+                })
+        })
+        .transpose()?;
+
+    let conn = state.db.lock().map_err(|_| WitnessError::internal())?;
+    let target: Option<(i64, String, Vec<u8>, String)> = match epoch_number {
+        Some(n) => conn
+            .query_row(
+                "SELECT epoch_number, epoch_public_json, witness_sig, received_at
+                 FROM epoch_heads WHERE did = ?1 AND epoch_number = ?2",
+                params![did, n as i64],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?,
+        None => conn
+            .query_row(
+                "SELECT epoch_number, epoch_public_json, witness_sig, received_at
+                 FROM epoch_heads WHERE did = ?1 ORDER BY epoch_number DESC LIMIT 1",
+                params![did],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?,
+    };
+    let Some((target_seq, target_json, witness_sig, received_at)) = target else {
+        return Err(WitnessError::not_found(
+            "EpochNotFound",
+            "epoch head not found",
+        ));
+    };
+
+    let mut stmt = conn.prepare(
+        "SELECT epoch_number, epoch_public_json FROM epoch_heads
+         WHERE did = ?1 AND epoch_number <= ?2
+         ORDER BY epoch_number DESC LIMIT ?3",
+    )?;
+    let mut rows: Vec<(u64, String)> = stmt
+        .query_map(params![did, target_seq, MAX_CHAIN_HEADERS as i64], |row| {
+            let seq: i64 = row.get(0)?;
+            let json_str: String = row.get(1)?;
+            Ok((seq as u64, json_str))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.reverse();
+
+    let floor_seq = rows.first().map(|(seq, _)| *seq).unwrap_or(0);
+    let mut chain_json = Vec::with_capacity(rows.len());
+    let mut chain_headers = Vec::with_capacity(rows.len());
+    for (_, raw) in &rows {
+        let wire: EpochPublicWire =
+            serde_json::from_str(raw).map_err(|_| WitnessError::internal())?;
+        chain_headers.push(wire.to_protocol_header()?);
+        let val: Value = serde_json::from_str(raw).map_err(|_| WitnessError::internal())?;
+        chain_json.push(val);
+    }
+    verify_epoch_public_chain(did, &chain_headers, floor_seq).map_err(map_protocol_err)?;
+    let epoch_val: Value =
+        serde_json::from_str(&target_json).map_err(|_| WitnessError::internal())?;
+
+    Ok(Json(json!({
+        "epoch": epoch_val,
+        "chain": chain_json,
+        "floorSeq": floor_seq,
+        "witnessDid": state.service_did,
+        "witnessKeyId": state.key_id,
+        "witnessSignature": AtBytes(witness_sig),
+        "receivedAt": received_at,
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PurgeMailboxIn {
+    #[serde(default)]
+    did: Option<String>,
+}
+
+async fn purge_mailbox(
+    State(state): State<Arc<WitnessState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>> {
+    let input: PurgeMailboxIn = if body.is_empty() {
+        PurgeMailboxIn { did: None }
+    } else {
+        serde_json::from_slice(&body).map_err(|e| WitnessError::invalid(e.to_string()))?
+    };
+    let did = resolve_caller_did(&headers, input.did.as_deref())?;
+    let mut conn = state.db.lock().map_err(|_| WitnessError::internal())?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+    let max_head: Option<i64> = tx
+        .query_row(
+            "SELECT MAX(epoch_number) FROM epoch_heads WHERE did = ?1",
+            params![&did],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    let cur_floor: Option<i64> = tx
+        .query_row(
+            "SELECT max_epoch_number FROM epoch_head_floors WHERE did = ?1",
+            params![&did],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let new_floor = match (cur_floor, max_head) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    };
+    if let Some(floor) = new_floor {
+        tx.execute(
+            "INSERT INTO epoch_head_floors (did, max_epoch_number) VALUES (?1, ?2)
+             ON CONFLICT(did) DO UPDATE SET max_epoch_number = MAX(max_epoch_number, excluded.max_epoch_number)",
+            params![&did, floor],
+        )?;
+    }
+    tx.execute("DELETE FROM epoch_heads WHERE did = ?1", params![&did])?;
+    tx.commit()?;
+
+    let restart_epoch_number = new_floor.map_or(0u64, |f| (f as u64).saturating_add(1));
+    Ok(Json(json!({
+        "restartEpochNumber": restart_epoch_number,
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PublishCustodianInput {
+    Wrapped { binding: RecoveryCustodianBinding },
+    Bare(RecoveryCustodianBinding),
+}
+
+async fn publish_custodian_binding(
+    State(state): State<Arc<WitnessState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>> {
+    let parsed: PublishCustodianInput =
+        serde_json::from_slice(&body).map_err(|e| WitnessError::invalid(e.to_string()))?;
+    let binding = match parsed {
+        PublishCustodianInput::Wrapped { binding } | PublishCustodianInput::Bare(binding) => {
+            binding
+        }
+    };
+    if let Some(hdr_did) = extract_did_from_headers(&headers)?
+        && hdr_did != binding.account_did
+    {
+        return Err(WitnessError::invalid(
+            "custodian binding account_did disagrees with caller header",
+        ));
+    }
+    binding.validate_structure().map_err(map_protocol_err)?;
+    let received_at = now_rfc3339();
+    let binding_json = serde_json::to_string(&binding).map_err(|_| WitnessError::internal())?;
+
+    let mut conn = state.db.lock().map_err(|_| WitnessError::internal())?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+    let attested_pk: Option<Vec<u8>> = tx
+        .query_row(
+            "SELECT attestation_pubkey FROM epoch_heads
+             WHERE did = ?1 AND epoch_number = ?2",
+            params![&binding.account_did, binding.epoch_number as i64],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(attested_pk_bytes) = attested_pk else {
+        return Err(WitnessError::api(
+            StatusCode::BAD_REQUEST,
+            "EpochNotFound",
+            format!(
+                "no witnessed epoch {} found for {}",
+                binding.epoch_number, binding.account_did
+            ),
+        ));
+    };
+    let attested_pk_arr: [u8; 32] = attested_pk_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| WitnessError::internal())?;
+    binding
+        .verify_bytes(&attested_pk_arr)
+        .map_err(map_protocol_err)?;
+
+    let latest_row: Option<(String, Vec<u8>, String)> = tx
+        .query_row(
+            "SELECT binding_json, witness_sig, received_at FROM custodian_bindings
+             WHERE account_did = ?1 ORDER BY share_generation DESC LIMIT 1",
+            params![&binding.account_did],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let prev = if let Some((prev_json, prev_witness_sig, prev_received_at)) = latest_row {
+        let prev_binding: RecoveryCustodianBinding =
+            serde_json::from_str(&prev_json).map_err(|_| WitnessError::internal())?;
+        if prev_binding == binding {
+            tx.commit()?;
+            return Ok(Json(json!({
+                "binding": binding,
+                "witnessDid": state.service_did,
+                "witnessKeyId": state.key_id,
+                "witnessSignature": AtBytes(prev_witness_sig),
+                "receivedAt": prev_received_at,
+            })));
+        }
+        Some(prev_binding)
+    } else {
+        None
+    };
+
+    RecoveryCustodianBinding::validate_transition(prev.as_ref(), &binding)
+        .map_err(map_protocol_err)?;
+
+    let witness_sig = state.sign_custodian(&binding);
+    tx.execute(
+        "INSERT INTO custodian_bindings
+            (account_did, share_generation, custodian_did, prev_custodian_did, epoch_number,
+             signer_device_id, signature, binding_json, witness_sig, received_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            &binding.account_did,
+            binding.share_generation as i64,
+            &binding.custodian_did,
+            binding.prev_custodian_did.as_deref(),
+            binding.epoch_number as i64,
+            &binding.signer_device_id,
+            binding.signature.as_slice(),
+            &binding_json,
+            witness_sig.as_slice(),
+            &received_at,
+        ],
+    )?;
+    tx.commit()?;
+
+    Ok(Json(json!({
+        "binding": binding,
+        "witnessDid": state.service_did,
+        "witnessKeyId": state.key_id,
+        "witnessSignature": AtBytes(witness_sig.to_vec()),
+        "receivedAt": received_at,
+    })))
+}
+
+async fn get_custodian_binding(
+    State(state): State<Arc<WitnessState>>,
+    RawQuery(q): RawQuery,
+) -> Result<Json<Value>> {
+    let params_map = parse_query_params(q.as_deref());
+    let did = params_map
+        .get("did")
+        .or_else(|| params_map.get("accountDid"))
+        .ok_or_else(|| WitnessError::invalid("missing did query parameter"))?;
+    validate_did(did, "did")?;
+
+    let conn = state.db.lock().map_err(|_| WitnessError::internal())?;
+    let row: Option<(String, Vec<u8>, String)> = conn
+        .query_row(
+            "SELECT binding_json, witness_sig, received_at FROM custodian_bindings
+             WHERE account_did = ?1 ORDER BY share_generation DESC LIMIT 1",
+            params![did],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((binding_json, witness_sig, received_at)) = row else {
+        return Err(WitnessError::not_found(
+            "CustodianBindingNotFound",
+            "custodian binding not found",
+        ));
+    };
+    let binding: RecoveryCustodianBinding =
+        serde_json::from_str(&binding_json).map_err(|_| WitnessError::internal())?;
+    Ok(Json(json!({
+        "binding": binding,
+        "witnessDid": state.service_did,
+        "witnessKeyId": state.key_id,
+        "witnessSignature": AtBytes(witness_sig),
+        "receivedAt": received_at,
+    })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use curve25519_dalek::{
+        edwards::EdwardsPoint,
+        montgomery::MontgomeryPoint,
+        scalar::{Scalar, clamp_integer},
+    };
+    use ed25519_dalek::SigningKey;
+    use labyrinth_protocol::{
+        MemberBinding, compute_epoch_head, compute_members_hash,
+        limits::HAWK_ENC_PUBKEY_LEN,
+        transcripts::{EPOCH_ATTEST_PREFIX, EPOCH_PREV_SIG_PREFIX, EPOCH_SELF_SIG_PREFIX},
+    };
+    use sha2::{Digest as _, Sha512};
+
+    const ALICE_DID: &str = "did:plc:alicewitness00000000000000";
+
+    fn test_xeddsa_sign(secret: &[u8; 32], msg: &[u8], z: &[u8; 64]) -> ([u8; 32], [u8; 64]) {
+        let clamped = clamp_integer(*secret);
+        let mut a = Scalar::from_bytes_mod_order(clamped);
+        let e = EdwardsPoint::mul_base(&a);
+        let (a_point, a_scalar) = if (e.compress().as_bytes()[31] >> 7) == 1 {
+            a = -a;
+            (-e, a)
+        } else {
+            (e, a)
+        };
+        let a_bytes = a_point.compress().to_bytes();
+
+        let mut hash1_prefix = [0xffu8; 32];
+        hash1_prefix[0] = 0xfe;
+        let mut h1 = Sha512::new();
+        h1.update(hash1_prefix);
+        h1.update(a_scalar.as_bytes());
+        h1.update(msg);
+        h1.update(z);
+        let wide_r: [u8; 64] = h1.finalize().into();
+        let r = Scalar::from_bytes_mod_order_wide(&wide_r);
+        let r_bytes = EdwardsPoint::mul_base(&r).compress().to_bytes();
+
+        let mut hc = Sha512::new();
+        hc.update(r_bytes);
+        hc.update(a_bytes);
+        hc.update(msg);
+        let wide_h: [u8; 64] = hc.finalize().into();
+        let h = Scalar::from_bytes_mod_order_wide(&wide_h);
+        let s = r + h * a_scalar;
+
+        let mut sig = [0u8; 64];
+        sig[..32].copy_from_slice(&r_bytes);
+        sig[32..].copy_from_slice(s.as_bytes());
+        let mont_pub = MontgomeryPoint::mul_base_clamped(*secret).to_bytes();
+        (mont_pub, sig)
+    }
+
+    fn make_epoch_wire(
+        did: &str,
+        seq: u64,
+        transport_sk: &SigningKey,
+        prev_head: Option<[u8; 32]>,
+        prev_sig_priv: Option<&[u8; 32]>,
+        seed: u8,
+    ) -> (EpochPublicWire, [u8; 32], [u8; 32]) {
+        let auth_pub = [seed; 32];
+        let enc_pub = vec![seed.wrapping_add(1); HAWK_ENC_PUBKEY_LEN];
+        let sig_priv = [seed.wrapping_add(2); 32];
+        let (sig_pub, _) = test_xeddsa_sign(&sig_priv, b"probe", &[0u8; 64]);
+        let members_hash = compute_members_hash(&[MemberBinding {
+            device_key_pub: [seed.wrapping_add(3); 32],
+            epoch_storage_key_pub: enc_pub.clone(),
+            is_virtual: false,
+        }])
+        .unwrap();
+        let head = compute_epoch_head(
+            seq,
+            &auth_pub,
+            &enc_pub,
+            &sig_pub,
+            &members_hash,
+            prev_head.as_ref(),
+            did,
+        );
+        let self_msg = [EPOCH_SELF_SIG_PREFIX, head.as_slice()].concat();
+        let (_, self_sig) = test_xeddsa_sign(&sig_priv, &self_msg, &[seed; 64]);
+        let prev_sig = prev_sig_priv.map(|psk| {
+            let prev_msg = [EPOCH_PREV_SIG_PREFIX, head.as_slice()].concat();
+            AtBytes(test_xeddsa_sign(psk, &prev_msg, &[seed; 64]).1.to_vec())
+        });
+        let attest_msg = [format!("{EPOCH_ATTEST_PREFIX}{did}:").as_bytes(), &head].concat();
+        let attest_sig = transport_sk.sign(&attest_msg).to_bytes();
+        let wire = EpochPublicWire {
+            epoch_number: seq,
+            auth_pubkey: AtBytes(auth_pub.to_vec()),
+            encryption_pubkey: AtBytes(enc_pub),
+            signing_pubkey: AtBytes(sig_pub.to_vec()),
+            members_hash: AtBytes(members_hash.to_vec()),
+            previous_epoch_head: prev_head.map(|h| AtBytes(h.to_vec())),
+            epoch_head: AtBytes(head.to_vec()),
+            self_sig: AtBytes(self_sig.to_vec()),
+            prev_sig,
+            attestation: TransportAttestationWire {
+                transport_pubkey: AtBytes(transport_sk.verifying_key().to_bytes().to_vec()),
+                sig: AtBytes(attest_sig.to_vec()),
+            },
+        };
+        (wire, head, sig_priv)
+    }
+
+    #[tokio::test]
+    async fn witness_http_monotonic_chain_fork_purge_and_custodian_binding() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let server =
+            WitnessServer::start_ephemeral("did:web:witness.catbird.test", Some(tmp.path()))
+                .await
+                .unwrap();
+        let client = reqwest::Client::new();
+        let base = server.base_url().to_owned();
+
+        // 1. /.well-known/did.json
+        let did_doc: Value = client
+            .get(format!("{base}/.well-known/did.json"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(did_doc["id"], "did:web:witness.catbird.test");
+        assert_eq!(did_doc["verificationMethod"][0]["type"], "Multikey");
+
+        // 2. Monotonic epoch head chain (0 -> 1 -> 2)
+        let t_sk = SigningKey::from_bytes(&[0x44u8; 32]);
+        let (e0, h0, s0) = make_epoch_wire(ALICE_DID, 0, &t_sk, None, None, 10);
+        let (e1, h1, s1) = make_epoch_wire(ALICE_DID, 1, &t_sk, Some(h0), Some(&s0), 20);
+        let (e2, _h2, _s2) = make_epoch_wire(ALICE_DID, 2, &t_sk, Some(h1), Some(&s1), 30);
+
+        for ep in [&e0, &e1, &e2] {
+            let res = client
+                .post(format!(
+                    "{base}/xrpc/blue.catbird.labyrinth.publishEpochHead"
+                ))
+                .json(&json!({ "did": ALICE_DID, "epoch": ep }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let body: Value = res.json().await.unwrap();
+            let ws_bytes: AtBytes =
+                serde_json::from_value(body["witnessSignature"].clone()).unwrap();
+            let header = ep.to_protocol_header().unwrap();
+            verify_witness_epoch_signature(
+                &server.verifying_key(),
+                server.service_did(),
+                ALICE_DID,
+                &header,
+                &ws_bytes.0,
+            )
+            .unwrap();
+        }
+
+        // Idempotent re-publish succeeds.
+        let idem = client
+            .post(format!(
+                "{base}/xrpc/blue.catbird.labyrinth.publishEpochHead"
+            ))
+            .json(&json!({ "did": ALICE_DID, "epoch": &e1 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(idem.status(), StatusCode::OK);
+
+        // Fork at epoch 1 is rejected with 409 Conflict.
+        let (fork1, _, _) = make_epoch_wire(ALICE_DID, 1, &t_sk, Some(h0), Some(&s0), 99);
+        let fork_res = client
+            .post(format!(
+                "{base}/xrpc/blue.catbird.labyrinth.publishEpochHead"
+            ))
+            .json(&json!({ "did": ALICE_DID, "epoch": &fork1 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fork_res.status(), StatusCode::CONFLICT);
+
+        // Gap epoch (4 skipping 3) is rejected with 409 Conflict.
+        let (gap4, _, _) = make_epoch_wire(ALICE_DID, 4, &t_sk, Some(h1), Some(&s1), 55);
+        let gap_res = client
+            .post(format!(
+                "{base}/xrpc/blue.catbird.labyrinth.publishEpochHead"
+            ))
+            .json(&json!({ "did": ALICE_DID, "epoch": &gap4 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(gap_res.status(), StatusCode::CONFLICT);
+
+        // getEpochHead returns full chain + floorSeq + witnessSignature.
+        let head_res: Value = client
+            .get(format!(
+                "{base}/xrpc/blue.catbird.labyrinth.getEpochHead?did={ALICE_DID}"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(head_res["epoch"]["epochNumber"], 2);
+        assert_eq!(head_res["chain"].as_array().unwrap().len(), 3);
+        assert_eq!(head_res["floorSeq"], 0);
+        let ws_get: AtBytes = serde_json::from_value(head_res["witnessSignature"].clone()).unwrap();
+        verify_witness_epoch_signature(
+            &server.verifying_key(),
+            server.service_did(),
+            ALICE_DID,
+            &e2.to_protocol_header().unwrap(),
+            &ws_get.0,
+        )
+        .unwrap();
+
+        // 3. Custodian binding: publish, verify, migrate, reject rollback & bad signature
+        let mut b1 = RecoveryCustodianBinding {
+            account_did: ALICE_DID.to_owned(),
+            custodian_did: "did:web:rec1.catbird.test".to_owned(),
+            share_generation: 1,
+            prev_custodian_did: None,
+            epoch_number: 2,
+            signer_device_id: "dev-1".to_owned(),
+            signature: Vec::new(),
+        };
+        b1.sign(&t_sk).unwrap();
+        let pub_b1 = client
+            .post(format!(
+                "{base}/xrpc/blue.catbird.labyrinth.publishCustodianBinding"
+            ))
+            .json(&json!({ "binding": b1 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pub_b1.status(), StatusCode::OK);
+        let pub_b1_json: Value = pub_b1.json().await.unwrap();
+        let b1_ws: AtBytes =
+            serde_json::from_value(pub_b1_json["witnessSignature"].clone()).unwrap();
+        verify_witness_custodian_signature(
+            &server.verifying_key(),
+            server.service_did(),
+            &b1,
+            &b1_ws.0,
+        )
+        .unwrap();
+
+        // Invalid signature (signed by wrong key) must fail closed.
+        let rogue_sk = SigningKey::from_bytes(&[0x77u8; 32]);
+        let mut bad_sig_binding = RecoveryCustodianBinding {
+            account_did: ALICE_DID.to_owned(),
+            custodian_did: "did:web:evil.catbird.test".to_owned(),
+            share_generation: 2,
+            prev_custodian_did: Some("did:web:rec1.catbird.test".to_owned()),
+            epoch_number: 2,
+            signer_device_id: "dev-1".to_owned(),
+            signature: Vec::new(),
+        };
+        bad_sig_binding.sign(&rogue_sk).unwrap();
+        let bad_sig_res = client
+            .post(format!(
+                "{base}/xrpc/blue.catbird.labyrinth.publishCustodianBinding"
+            ))
+            .json(&json!({ "binding": bad_sig_binding }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_sig_res.status(), StatusCode::BAD_REQUEST);
+
+        // Valid migration rec1 -> rec2 at generation 2 succeeds.
+        let mut b2 = RecoveryCustodianBinding {
+            account_did: ALICE_DID.to_owned(),
+            custodian_did: "did:web:rec2.catbird.test".to_owned(),
+            share_generation: 2,
+            prev_custodian_did: Some("did:web:rec1.catbird.test".to_owned()),
+            epoch_number: 2,
+            signer_device_id: "dev-1".to_owned(),
+            signature: Vec::new(),
+        };
+        b2.sign(&t_sk).unwrap();
+        let pub_b2 = client
+            .post(format!(
+                "{base}/xrpc/blue.catbird.labyrinth.publishCustodianBinding"
+            ))
+            .json(&json!({ "binding": b2 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pub_b2.status(), StatusCode::OK);
+
+        // Rollback to share_generation 1 fails closed.
+        let mut rollback_b = b1.clone();
+        rollback_b.custodian_did = "did:web:rec1-again.catbird.test".to_owned();
+        rollback_b.sign(&t_sk).unwrap();
+        let rollback_res = client
+            .post(format!(
+                "{base}/xrpc/blue.catbird.labyrinth.publishCustodianBinding"
+            ))
+            .json(&json!({ "binding": rollback_b }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rollback_res.status(), StatusCode::CONFLICT);
+
+        // getCustodianBinding returns b2 + witness signature.
+        let got_b: Value = client
+            .get(format!(
+                "{base}/xrpc/blue.catbird.labyrinth.getCustodianBinding?did={ALICE_DID}"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let parsed_b: RecoveryCustodianBinding =
+            serde_json::from_value(got_b["binding"].clone()).unwrap();
+        assert_eq!(parsed_b, b2);
+        let got_ws: AtBytes = serde_json::from_value(got_b["witnessSignature"].clone()).unwrap();
+        verify_witness_custodian_signature(
+            &server.verifying_key(),
+            server.service_did(),
+            &parsed_b,
+            &got_ws.0,
+        )
+        .unwrap();
+
+        // 4. purgeMailbox raises floor to 2 (restartEpochNumber = 3) and rejects rollback to <= 2.
+        let purge_res: Value = client
+            .post(format!("{base}/xrpc/blue.catbird.labyrinth.purgeMailbox"))
+            .json(&json!({ "did": ALICE_DID }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(purge_res["restartEpochNumber"], 3);
+
+        let rollback_epoch = client
+            .post(format!(
+                "{base}/xrpc/blue.catbird.labyrinth.publishEpochHead"
+            ))
+            .json(&json!({ "did": ALICE_DID, "epoch": &e0 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rollback_epoch.status(), StatusCode::CONFLICT);
+
+        let (e3, _, _) = make_epoch_wire(ALICE_DID, 3, &t_sk, None, None, 77);
+        let restart_res = client
+            .post(format!(
+                "{base}/xrpc/blue.catbird.labyrinth.publishEpochHead"
+            ))
+            .json(&json!({ "did": ALICE_DID, "epoch": &e3 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(restart_res.status(), StatusCode::OK);
+
+        server.shutdown().await;
+    }
+}

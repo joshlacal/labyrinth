@@ -12,14 +12,14 @@ Labyrinth gives three ways to get history onto a device that has none.
 
 Each recovery method is a **virtual device**: a full member of the account's epochs whose private keys are sealed in a *bundle* in the personal mailbox Space (SPEC §6.2). The bundle holds the virtual device's XEdDSA key, its 96-byte Hawk secret, the epoch root at the time it was sealed and that epoch's number, each under AES-256-DNDK-GCM with its own AAD.
 
-Restoring (SPEC §6.3) opens the bundle, forward-chains to the newest epoch the virtual device belongs to, checks that epoch against both directory sources, creates fresh physical device keys bound to the caller's chat device, and opens a new epoch including the new device. The bundle update, the new device, the new epoch and its member rows are written in one atomic `com.atproto.space.applyWrites`.
+Restoring (SPEC §6.3) opens the bundle, forward-chains to the newest epoch the virtual device belongs to, checks that epoch against both directory sources (`CompositeDirectory`; or, for offline cold-restore decryption when `#labyrinth_witness` is unreachable, `CompositeDirectory::load_own_epoch_chain_offline_tolerant` against the recovery-authenticated root, `[CB-47]`), creates fresh physical device keys bound to the caller's chat device, and opens a new epoch including the new device. The bundle update, the new device, the new epoch and its member rows are written in one atomic `com.atproto.space.applyWrites`.
 
 ## Recovery codes
 
 A code is 40 characters from a 32-symbol alphabet that avoids look-alikes (`B`, `G`, `I` and `O` are read as `8`, `C`, `1` and `0`). It carries a version character, 34 characters of entropy (about 170 bits) and 4 check characters that let the client correct up to **three** typos (SPEC §6.1, [CB-12]). The paper claimed a stronger property that cannot hold at this length; the profile documents why and what the code actually guarantees.
 
 - **Version 2** derives the bundle ID and key from the code alone.
-- **Version 3** ("erasable") splits the key: part comes from the code, part from a random 32-byte share held by the account's home delivery service, released only to a request that presents a token derived from the code. If the service has durably deleted the share, the code alone can no longer open the bundle. A version-3 code without its share fails with `RecoveryShareUnavailable`; there is no code-only fallback.
+- **Version 3** ("erasable") splits the key: part comes from the code, part from a random 32-byte share held by the account's standalone `#labyrinth_recovery` custodian (`labyrinth-recovery`, `[CB-48]`), pinned by an Ed25519-signed `RecoveryCustodianBinding` witnessed in `#labyrinth_witness` (never pinned to `#mls_ds`). The share is released HPKE-sealed only to a request presenting a matching `fetchToken` within `MAX_BAD_ATTEMPTS` rate limits. If `labyrinth-recovery` has durably tombstoned (fsynced external tombstone log) and deleted the share, the code alone can no longer open the bundle. A version-3 code without its share fails with `RecoveryShareUnavailable`; there is no code-only fallback.
 
 The crate reads both versions. The repository history records that version-3 enrollment and vectors were qualified "without enabling the writer"; check the release notes before assuming new codes are version 3.
 

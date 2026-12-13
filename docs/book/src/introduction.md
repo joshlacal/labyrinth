@@ -20,8 +20,11 @@ Catbird's chat is end-to-end encrypted with MLS (the Messaging Layer Security pr
 |---|---|
 | [`catbird-mls`](https://github.com/joshlacal/catbird-mls) | Catbird's MLS client SDK. It sends and receives messages and calls Labyrinth to archive and restore them. |
 | `labyrinth` (this crate) | The history protocol: device and epoch keys, message encryption keys, archive records, recovery. It does no network I/O itself. |
-| [`mls-ds`](https://github.com/joshlacal/mls-ds) | Catbird's MLS delivery service. For Labyrinth it is only a **directory** (a second, independent copy of each account's public epoch keys) and a **sequencer** (it signs receipts that order messages). It is also the authority for the conversation Spaces it sequences and holds the server share of version-3 recovery codes. |
-| AT Protocol **Spaces** | Permissioned data on the user's PDS. Each account's private key material lives in its *personal mailbox Space*; each conversation's archived history lives in that conversation's *conversation Space*. |
+| [`mls-ds`](https://github.com/joshlacal/mls-ds) | Catbird's MLS delivery service. For Labyrinth it is **only** the MLS **sequencer** that orders MLS entries and signs `I13` ES256 receipts (`{sequencerDid}#mls-receipt-N`). It has zero Labyrinth handlers, zero Space-host tables, and zero `labyrinth-protocol` dependency. |
+| **`atproto-spacesd`** (`#atproto_spaces`) | Standalone content-blind Proposal 0016 Space sidecar for vanilla PDSes: hosts each user's personal mailbox Space and owner-authority conversation shards (`at:space/{writerDid}/blue.catbird.labyrinth.conversation/{id}-{gen}`) with deterministic Ed25519 capability verification (`CB-45`, `CB-46`). |
+| **`labyrinth-witness`** (`#labyrinth_witness`) | Standalone monotonic epoch-head and `RecoveryCustodianBinding` transparency witness (`CompositeDirectory` second source against rogue-PDS split-view or rollback, `CB-47`). |
+| **`labyrinth-recovery`** (`#labyrinth_recovery`) | Standalone rate-limited, HPKE-sealed v3 recovery-share custodian with an fsynced external tombstone log (`CB-48`). |
+| AT Protocol **Spaces** | Permissioned data on each writer's PDS or `#atproto_spaces` sidecar (`atproto-spacesd`). Each account's private key material lives in its *personal mailbox Space*; each writer's archived history lives in its own owner-authority *conversation shard*. |
 
 ## Primary sources
 

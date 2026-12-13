@@ -4,13 +4,13 @@
 
 | Trait | Holds | Shipped implementations |
 |---|---|---|
-| `MailboxStore` | The account's personal mailbox: devices, epochs and their members, virtual devices (recovery bundles), one-time-code sessions, owner batches, read state, circle owner state | `SpaceMailboxStore` (a personal Space on the owner's PDS); `MemoryBackend::mailbox` |
-| `ThreadStore` | Conversation archives: MEKs, sender and witness batches, author redactions, attachment manifests | `SpaceThreadStore` (conversation Spaces); `MemoryBackend::threads` |
-| `MailboxDirectory` | Peers' public epoch heads, chat-device key history, per-conversation leaf history, sequencer receipt keys | `CompositeDirectory` (PDS × mls-ds), `PdsDirectory`; memory directories for tests |
+| `MailboxStore` | The account's personal mailbox: devices, epochs and their members, virtual devices (recovery bundles), one-time-code sessions, owner batches, read state, circle owner state | `SpaceMailboxStore` (personal Space on PDS / `atproto-spacesd`); `MemoryBackend::mailbox` |
+| `ThreadStore` | Conversation archives: MEKs, sender and witness batches, author redactions, attachment manifests | `SpaceThreadStore` (owner-authority shards on PDS / `atproto-spacesd`); `MemoryBackend::threads` |
+| `MailboxDirectory` | Peers' public epoch heads, chat-device key history, per-conversation leaf history, sequencer receipt keys | `CompositeDirectory` (PDS × `labyrinth-witness`, with `load_own_epoch_chain_offline_tolerant`), `PdsDirectory`; memory directories for tests |
 | `KeyPublisher` | Where this account publishes its own heads | `PdsPublisher` (the public `mailboxKeys` record); memory publishers for tests |
 | `Clock` | Milliseconds since the Unix epoch | `SystemClock` |
 
-The mls-ds side of the directory, and the XRPC transport for Spaces, are implemented by the application. Catbird's are in `catbird-mls` (`src/labyrinth/`).
+The `#labyrinth_witness` client, `#labyrinth_recovery` client, and XRPC/Space capability transports live in `catbird-mls` (`src/labyrinth/`), while the standalone reference servers are `labyrinth-witness`, `labyrinth-recovery`, and `atproto-spacesd`.
 
 ## `MailboxStore`
 
@@ -39,7 +39,7 @@ async fn device_transport_keys(&self, did: &str) -> Result<Vec<ChatDeviceKey>>;
 // plus epoch_chain, member_device_keys and the sequencer_receipt_key_* lookups
 ```
 
-Production clients should use **`CompositeDirectory::new(pds, ds)`**, which requires the public PDS and mls-ds to return identical heads. `CompositeDirectory::new_allowing_single_source` accepts a head from one source when the other has none; it is a trust-on-first-use fallback that lets the single source choose a peer's first-contact epoch, and is not recommended.
+Production clients should use **`CompositeDirectory::new(pds, witness)`**, which requires the public PDS and `#labyrinth_witness` (`labyrinth-witness`) to return identical heads for peers, enrollment, and epoch rotation. For offline-tolerant cold restore when `#labyrinth_witness` is unreachable, use `CompositeDirectory::load_own_epoch_chain_offline_tolerant` (or `with_offline_own_chain_fallback`), which verifies the PDS self-signed monotonic chain against the recovery-authenticated root while still rejecting forks/rollbacks when the witness is reachable (`CB-47`). `CompositeDirectory::new_allowing_single_source` is an explicit non-production TOFU opt-in.
 
 Chat-device and member-device key lists must be **complete histories, including revoked keys**. The client uses them to decide whether a device was a member when an old message was sent ([CB-27]).
 
@@ -53,7 +53,7 @@ let threads = SpaceThreadStore::new(transport, did);
 
 `transport` implements `SpaceRpc`: `query`, `query_with_headers` and `procedure` for `com.atproto.space.*`, plus Space-scoped blob upload and download. The store handles record keys, writer-revision floors (`WriterRollback`), CID checks and pagination.
 
-`SpaceRef::mailbox(did)` names `at:space/<did>/blue.catbird.labyrinth.mailbox/self`. `SpaceRef::conversation(authority_did, skey)` names a conversation Space, `{conversationId}-{generation}` under the sequencer's DID.
+`SpaceRef::mailbox(did)` names `at:space/<did>/blue.catbird.labyrinth.mailbox/self`. `SpaceRef::conversation(writer_did, skey)` names a writer's owner-authority conversation shard, `{conversationId}-{generation}` under `{writerDid}` (`CB-45`).
 
 ## The memory backend
 

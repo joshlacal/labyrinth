@@ -10,6 +10,7 @@ description = "Zero-secrets Labyrinth protocol verification primitives (I13 sequ
 curve25519-dalek = { version = "4", default-features = false, features = ["alloc", "precomputed-tables", "zeroize"] }
 ed25519-dalek = { version = "2", default-features = false, features = ["alloc", "zeroize"] }
 hex = "0.4"
+hkdf = "0.12"
 hmac = "0.12"
 p256 = { version = "0.13", features = ["ecdsa"] }
 serde = { version = "1", features = ["derive"] }

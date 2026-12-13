@@ -10,9 +10,9 @@
 
 **Chat device / transport key.** An install's MLS identity, registered with mls-ds. Its Ed25519 key is the *transport key* Labyrinth signs with.
 
-**`CompositeDirectory`.** The directory that requires the public PDS and mls-ds to agree on every epoch head.
+**`CompositeDirectory`.** The directory that requires the public PDS and `#labyrinth_witness` (`labyrinth-witness`) to agree on every epoch head for peers, enrollment, and rotation, with offline-tolerant own-chain verification on cold restore (`CB-47`).
 
-**Conversation Space.** The AT Protocol Space holding a conversation's archive, one per conversation generation. Each member writes to its own repo in it.
+**Conversation Space (shard).** The owner-authority AT Protocol Space `at:space/{writerDid}/blue.catbird.labyrinth.conversation/{conversationId}-{generation}` holding one writer's conversation archive (`CB-45`), hosted on that writer's PDS or `atproto-spacesd` (`CB-46`).
 
 **DNDK-GCM.** AES-256-DNDK-GCM: AES-GCM with a derived nonce and derived key, giving a 24-byte nonce and key commitment. Suite byte `0x02`.
 
@@ -28,7 +28,11 @@
 
 **MEK.** Message encryption key: a random key, scoped to one conversation and roster, from which per-message keys are derived.
 
-**mls-ds.** Catbird's MLS delivery service. For Labyrinth: a directory and sequencer.
+**`labyrinth-recovery`.** Standalone rate-limited, HPKE-sealed v3 recovery-share custodian with an fsynced external tombstone journal (`#labyrinth_recovery`, `CB-48`).
+
+**`labyrinth-witness`.** Standalone monotonic epoch-head and `RecoveryCustodianBinding` transparency witness (`#labyrinth_witness`, `CB-47`).
+
+**mls-ds.** Catbird's MLS delivery service. For Labyrinth: strictly the MLS sequencer that orders entries and signs `I13` receipts (`CB-44`–`CB-48`).
 
 **Owner batch / owner mode.** History an account re-encrypts into its own mailbox after it can no longer write to a conversation Space.
 
@@ -36,7 +40,7 @@
 
 **Roster.** The set of recipient epoch heads a MEK is addressed to.
 
-**Sequencer.** The delivery service that created a conversation; it assigns sequence numbers and signs receipts.
+**Sequencer.** The MLS delivery service (`#mls_ds`) for a conversation; it assigns sequence numbers and signs `I13` receipts (`{sequencerDid}#mls-receipt-N`). Offline `SequencerReceiptKeyBinding` entries survive sequencer outages and multi-DS migrations (`CB-44`).
 
 **Space.** AT Protocol permissioned data: records readable only by a Space's members, hosted by an authority. Spaces are a proposal that has not reached general availability.
 
