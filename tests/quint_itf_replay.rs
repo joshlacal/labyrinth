@@ -275,7 +275,7 @@ fn replay_labyrinth_backup_itf() {
         "LABYRINTH_BACKUP_ITF",
         concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../specs/mls/traces/labyrinth_backup.itf.json"
+            "/tests/fixtures/labyrinth_backup.itf.json"
         ),
     );
     assert!(
@@ -930,7 +930,7 @@ fn replay_circle_owner_state_itf() {
         "LABYRINTH_CIRCLES_ITF",
         concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../specs/mls/traces/labyrinth_circles.itf.json"
+            "/tests/fixtures/labyrinth_circles.itf.json"
         ),
     );
     assert!(
