@@ -493,12 +493,14 @@ impl Labyrinth {
         let tombstones = self
             .open_owner_batches(thread_id, owner, &keep, None, &mut h, receipts_required)
             .await?;
-        // An admitted Space is authoritative for message copies without gaps.
-        // When `space_readable == false` OR when conversation-Space batches have
-        // missing `I13` seq gaps, merge verified `ownerBatch` copies for message
-        // IDs absent from the conversation Space (`CB-45`).
+        // An admitted Space is authoritative for message copies without gaps
+        // or unreachable/quarantined peer shards. When `space_readable == false`,
+        // when conversation-Space batches have missing `I13` seq gaps, OR when
+        // any peer shard failed/quarantined (which can hide edge sequences),
+        // merge verified `ownerBatch` copies for message IDs absent from the
+        // conversation Space (`CB-45`).
         if h.space_readable {
-            if space_gaps.is_empty() {
+            if space_gaps.is_empty() && h.quarantined.is_empty() {
                 h.messages.retain(|m| m.source != MessageSource::Owner);
             } else {
                 h.messages.retain(|m| {
