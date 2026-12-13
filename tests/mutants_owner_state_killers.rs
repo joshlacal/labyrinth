@@ -127,6 +127,7 @@ fn conflict_mailbox_wrapper(
         ) -> labyrinth::Result<Option<(ReadStateRecord, Option<String>, u64)>> {
             self.inner.get_read_state_versioned(conversation_id).await
         }
+        #[allow(deprecated)]
         async fn put_read_state(
             &self,
             conversation_id: &str,
@@ -167,6 +168,7 @@ fn conflict_mailbox_wrapper(
         ) -> labyrinth::Result<Option<(CircleOwnerStateRecord, Option<String>, u64)>> {
             self.inner.get_circle_owner_state_versioned(circle_id).await
         }
+        #[allow(deprecated)]
         async fn put_circle_owner_state(
             &self,
             circle_id: &str,
@@ -1002,6 +1004,7 @@ fn owner_state_kdf_legacy_v1_epoch_sync_list_and_cas_boundary_killers() {
                 (rec, cid, out_ver)
             }))
         }
+        #[allow(deprecated)]
         async fn put_read_state(
             &self,
             conversation_id: &str,
