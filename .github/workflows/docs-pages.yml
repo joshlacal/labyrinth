@@ -70,7 +70,7 @@ jobs:
       - name: Build the book
         run: mdbook build docs/book
       - name: Build the API reference
-        run: cargo doc --no-deps --locked -p labyrinth -p labyrinth-protocol
+        run: cargo doc --no-deps -p labyrinth -p labyrinth-protocol
       - name: Assemble the site
         run: |
           set -euo pipefail
