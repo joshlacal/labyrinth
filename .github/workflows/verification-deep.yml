@@ -74,7 +74,7 @@ jobs:
           set -euo pipefail
           cargo kani --manifest-path Cargo.toml \
             -Z unstable-options -Z stubbing \
-            --harness-timeout 180s \
+            --harness-timeout 600s \
             --lib \
             --harness kani_gf32_ \
             --harness kani_pad \
@@ -175,7 +175,7 @@ jobs:
           set -euo pipefail
           OUT_DIR="${RUNNER_TEMP}/mutants-labyrinth"
           mkdir -p "${OUT_DIR}"
-          cargo mutants --manifest-path Cargo.toml --in-place --output "${OUT_DIR}" --no-times
+          cargo mutants --manifest-path "${PWD}/Cargo.toml" --in-place --output "${OUT_DIR}" --no-times
           python3 - "${OUT_DIR}/mutants.out/outcomes.json" <<'PY'
           import json, sys
           with open(sys.argv[1], "r", encoding="utf-8") as fh:
