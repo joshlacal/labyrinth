@@ -27,13 +27,13 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/Petrel
-          ref: 5e67a9da6379853b96a81febe3348ad337c07e5b
+          ref: 75784f9d7a3b1219fb97143b9fca90e3ca1985f4
           path: Petrel
           persist-credentials: false
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/catbird-atproto
-          ref: 4b74ef3d7dbe40d3850d88dfe72a6bb43460c439
+          ref: 4eda55e2df18f7f34a5513bfc2b5fcda632a8d64
           path: catbird-atproto
           persist-credentials: false
       - name: Install Rust toolchain

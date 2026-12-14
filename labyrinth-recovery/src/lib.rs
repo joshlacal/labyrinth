@@ -239,7 +239,10 @@ pub fn seal_to_ephemeral_key(
     vid: &[u8; 16],
     recipient_public_key: &[u8],
     share: &[u8; 32],
-) -> Result<([u8; RECOVERY_SHARE_ENC_LEN], [u8; RECOVERY_SHARE_SEALED_LEN])> {
+) -> Result<(
+    [u8; RECOVERY_SHARE_ENC_LEN],
+    [u8; RECOVERY_SHARE_SEALED_LEN],
+)> {
     seal_recovery_share(did, vid, recipient_public_key, share).map_err(|e| match e {
         labyrinth_protocol::ProtocolError::RngFailure => RecoveryError::internal(),
         other => RecoveryError::invalid(format!("recipientPublicKey is unusable: {other}")),
@@ -1543,7 +1546,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let base = server.base_url().to_owned();
 
         // 1. /.well-known/did.json + capabilities

@@ -1292,7 +1292,7 @@ mod tests {
             WitnessServer::start_ephemeral("did:web:witness.catbird.test", Some(tmp.path()))
                 .await
                 .unwrap();
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let base = server.base_url().to_owned();
 
         // 1. /.well-known/did.json
