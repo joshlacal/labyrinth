@@ -4,6 +4,8 @@
 //! The crate is sans-I/O: protocol state machines produce and consume
 //! records; [`store`] defines where those records live.
 
+#![forbid(unsafe_code)]
+
 pub mod aead;
 pub mod attachment;
 pub mod client;

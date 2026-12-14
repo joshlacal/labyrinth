@@ -1,6 +1,8 @@
 //! Shared zero-secrets Labyrinth protocol verification primitives (`I13` receipts,
 //! blinded `archive_commitment`, `EpochPublic` chain + `membersHash`, and `L-F01` rollback floors).
 
+#![forbid(unsafe_code)]
+
 pub mod bindings;
 pub mod epoch_chain;
 pub mod limits;

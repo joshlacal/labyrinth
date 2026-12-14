@@ -1,6 +1,8 @@
 //! Standalone Labyrinth epoch-head and `RecoveryCustodianBinding` transparency
 //! witness service (`#labyrinth_witness`, `CB-47`, `CB-48`).
 
+#![forbid(unsafe_code)]
+
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};

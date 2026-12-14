@@ -1,5 +1,7 @@
 //! Standalone `labyrinth-witness` HTTP server binary (`#labyrinth_witness`).
 
+#![forbid(unsafe_code)]
+
 use std::path::PathBuf;
 
 use labyrinth_witness::{WitnessServer, WitnessState};
