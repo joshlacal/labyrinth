@@ -54,11 +54,12 @@ pub use owner_state::{
 };
 pub use pins::{PeerPin, RepinProposal};
 pub use read::{
-    LoadedMessage, MessageSource, RedactedMessage, RejectedCopy, Rejection, ThreadHistory,
-    Undecryptable,
+    LoadedMessage, MessageSource, RedactedMessage, RejectedCopy, Rejection, ShardReadStatus,
+    ThreadHistory, Undecryptable,
 };
 pub use recovery::{AUTO_RECOVERY_TTL_MS, RecoveryMethod, recovery_stale_at};
 pub use send::{ArchiveOutcome, FlushedBatch, ResolvedRoster, RosterExclusion};
+pub use state::ThreadBindings;
 
 use crate::device::{DevicePublic, DeviceSecrets};
 use crate::epoch::{EpochKeys as _, EpochSecret};
@@ -177,6 +178,12 @@ pub struct Labyrinth {
     /// verification methods. A non-empty entry permanently disables
     /// receiptless fallback for that conversation.
     receipt_trust: BTreeMap<String, ReceiptTrust>,
+    /// Epoch-scoped `I13` sequencer receipt key bindings archived for offline
+    /// verification and multi-DS migrations (`CB-44`).
+    receipt_key_bindings: BTreeMap<String, Vec<labyrinth_protocol::SequencerReceiptKeyBinding>>,
+    /// Archived conversation leaf key bindings for offline `[CB-27]` sender
+    /// attestation verification when the delivery service is unreachable (`CB-44`).
+    member_device_bindings: BTreeMap<String, Vec<labyrinth_protocol::MemberDeviceKeyBinding>>,
     /// Monotonic `(spaceUri, authorDid) -> repoRev` floor persisted across
     /// restarts so a Space host cannot roll back a writer's commit head.
     writer_floors: BTreeMap<(String, String), String>,
@@ -286,6 +293,8 @@ impl Labyrinth {
             pins: BTreeMap::new(),
             meks: BTreeMap::new(),
             receipt_trust: BTreeMap::new(),
+            receipt_key_bindings: BTreeMap::new(),
+            member_device_bindings: BTreeMap::new(),
             writer_floors,
             owner_state_floors,
             circle_cas_versions: HashMap::new(),
@@ -543,8 +552,331 @@ impl Labyrinth {
         Ok(())
     }
 
+    /// Archived epoch-scoped sequencer receipt key bindings for `thread_id` (`CB-44`).
+    pub fn receipt_key_bindings(
+        &self,
+        thread_id: &str,
+    ) -> &[labyrinth_protocol::SequencerReceiptKeyBinding] {
+        self.receipt_key_bindings
+            .get(thread_id)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Archived member device key bindings for `thread_id` (`CB-44`).
+    pub fn member_device_bindings(
+        &self,
+        thread_id: &str,
+    ) -> &[labyrinth_protocol::MemberDeviceKeyBinding] {
+        self.member_device_bindings
+            .get(thread_id)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Persist an epoch-scoped sequencer receipt key binding for offline `I13`
+    /// verification (`CB-44`).
+    pub fn register_sequencer_receipt_key_binding(
+        &mut self,
+        thread_id: &str,
+        binding: labyrinth_protocol::SequencerReceiptKeyBinding,
+    ) -> Result<()> {
+        if thread_id.is_empty() {
+            return Err(Error::Malformed("thread_id must be non-empty"));
+        }
+        binding
+            .validate()
+            .map_err(|_| Error::Malformed("invalid sequencer receipt key binding"))?;
+        let previous = self.receipt_key_bindings.get(thread_id).cloned();
+        let entry = self
+            .receipt_key_bindings
+            .entry(thread_id.to_owned())
+            .or_default();
+        if let Some(existing) = entry.iter().find(|b| {
+            b.sequencer_did == binding.sequencer_did
+                && b.key_id == binding.key_id
+                && b.public_key_sec1 != binding.public_key_sec1
+        }) {
+            let _ = existing;
+            return Err(Error::Conflict);
+        }
+        if let Some(existing) = entry.iter_mut().find(|b| {
+            b.sequencer_did == binding.sequencer_did
+                && b.key_id == binding.key_id
+                && b.min_epoch == binding.min_epoch
+        }) {
+            if *existing == binding {
+                return Ok(());
+            }
+            *existing = binding;
+        } else {
+            entry.push(binding);
+        }
+        if let Err(err) = self.checkpoint_state() {
+            match previous {
+                Some(prev) => {
+                    self.receipt_key_bindings.insert(thread_id.to_owned(), prev);
+                }
+                None => {
+                    self.receipt_key_bindings.remove(thread_id);
+                }
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Close prior open sequencer receipt key binding(s) at `split_epoch - 1`
+    /// and append `new_binding` starting at `split_epoch` (`CB-44` multi-DS migration).
+    pub fn record_sequencer_migration(
+        &mut self,
+        thread_id: &str,
+        mut new_binding: labyrinth_protocol::SequencerReceiptKeyBinding,
+        split_epoch: u64,
+    ) -> Result<()> {
+        if thread_id.is_empty() {
+            return Err(Error::Malformed("thread_id must be non-empty"));
+        }
+        if new_binding.min_epoch < split_epoch {
+            new_binding.min_epoch = split_epoch;
+        }
+        new_binding
+            .validate()
+            .map_err(|_| Error::Malformed("invalid migration sequencer receipt key binding"))?;
+        let previous_bindings = self.receipt_key_bindings.get(thread_id).cloned();
+        let entry = self
+            .receipt_key_bindings
+            .entry(thread_id.to_owned())
+            .or_default();
+        if entry.is_empty()
+            && let Some(trust) = self.receipt_trust.get(thread_id)
+        {
+            if split_epoch == 0 {
+                self.receipt_key_bindings.remove(thread_id);
+                return Err(Error::Malformed("migration split_epoch must be >= 1"));
+            }
+            for (key_id, cached) in &trust.keys {
+                entry.push(labyrinth_protocol::SequencerReceiptKeyBinding {
+                    sequencer_did: trust.authority.clone(),
+                    key_id: key_id.clone(),
+                    alg: "ES256".to_owned(),
+                    public_key_sec1: cached.sec1.clone(),
+                    min_epoch: 0,
+                    max_epoch: Some(split_epoch - 1),
+                    group_context_anchor: Vec::new(),
+                    observed_at_ms: self.b.clock.now_ms(),
+                });
+            }
+        }
+        for prior in entry.iter_mut() {
+            if prior.sequencer_did == new_binding.sequencer_did
+                && prior.key_id == new_binding.key_id
+            {
+                if prior.public_key_sec1 != new_binding.public_key_sec1 {
+                    match previous_bindings {
+                        Some(prev) => {
+                            self.receipt_key_bindings.insert(thread_id.to_owned(), prev);
+                        }
+                        None => {
+                            self.receipt_key_bindings.remove(thread_id);
+                        }
+                    }
+                    return Err(Error::Conflict);
+                }
+                continue;
+            }
+            if prior.max_epoch.is_none_or(|m| m >= split_epoch) {
+                if split_epoch == 0 || prior.min_epoch >= split_epoch {
+                    match previous_bindings {
+                        Some(prev) => {
+                            self.receipt_key_bindings.insert(thread_id.to_owned(), prev);
+                        }
+                        None => {
+                            self.receipt_key_bindings.remove(thread_id);
+                        }
+                    }
+                    return Err(Error::Malformed(
+                        "migration split_epoch precedes prior binding min_epoch",
+                    ));
+                }
+                prior.max_epoch = Some(split_epoch - 1);
+            }
+        }
+        if !entry.contains(&new_binding) {
+            entry.push(new_binding);
+        }
+        if let Err(err) = self.checkpoint_state() {
+            match previous_bindings {
+                Some(prev) => {
+                    self.receipt_key_bindings.insert(thread_id.to_owned(), prev);
+                }
+                None => {
+                    self.receipt_key_bindings.remove(thread_id);
+                }
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Persist a conversation member device key binding for offline `[CB-27]`
+    /// sender attestation verification (`CB-44`).
+    pub fn register_member_device_binding(
+        &mut self,
+        thread_id: &str,
+        binding: labyrinth_protocol::MemberDeviceKeyBinding,
+    ) -> Result<()> {
+        if thread_id.is_empty() {
+            return Err(Error::Malformed("thread_id must be non-empty"));
+        }
+        binding
+            .validate()
+            .map_err(|_| Error::Malformed("invalid member device key binding"))?;
+        let previous = self.member_device_bindings.get(thread_id).cloned();
+        let entry = self
+            .member_device_bindings
+            .entry(thread_id.to_owned())
+            .or_default();
+        if let Some(existing) = entry.iter_mut().find(|b| {
+            b.account_did == binding.account_did
+                && b.device_id == binding.device_id
+                && b.signing_public_key == binding.signing_public_key
+                && b.joined_seq == binding.joined_seq
+        }) {
+            if *existing == binding {
+                return Ok(());
+            }
+            *existing = binding;
+        } else {
+            entry.push(binding);
+        }
+        if let Err(err) = self.checkpoint_state() {
+            match previous {
+                Some(prev) => {
+                    self.member_device_bindings
+                        .insert(thread_id.to_owned(), prev);
+                }
+                None => {
+                    self.member_device_bindings.remove(thread_id);
+                }
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Export archived receipt and member device bindings for `thread_id`
+    /// so callers can persist them inside encrypted mailbox metadata (`CB-44`).
+    pub fn export_thread_bindings(&self, thread_id: &str) -> ThreadBindings {
+        ThreadBindings {
+            thread_id: thread_id.to_owned(),
+            receipt_key_bindings: self
+                .receipt_key_bindings
+                .get(thread_id)
+                .cloned()
+                .unwrap_or_default(),
+            member_device_bindings: self
+                .member_device_bindings
+                .get(thread_id)
+                .cloned()
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Import archived receipt and member device bindings (e.g. restored from
+    /// encrypted mailbox metadata) and checkpoint state (`CB-44`).
+    pub fn import_thread_bindings(&mut self, bindings: ThreadBindings) -> Result<()> {
+        if bindings.thread_id.is_empty() {
+            return Err(Error::Malformed("thread_id must be non-empty"));
+        }
+        for b in &bindings.receipt_key_bindings {
+            b.validate()
+                .map_err(|_| Error::Malformed("invalid imported receipt key binding"))?;
+        }
+        for b in &bindings.member_device_bindings {
+            b.validate()
+                .map_err(|_| Error::Malformed("invalid imported member device binding"))?;
+        }
+        let thread_id = bindings.thread_id;
+        let prev_receipts = self.receipt_key_bindings.get(&thread_id).cloned();
+        let prev_devices = self.member_device_bindings.get(&thread_id).cloned();
+
+        if !bindings.receipt_key_bindings.is_empty() {
+            let entry = self
+                .receipt_key_bindings
+                .entry(thread_id.clone())
+                .or_default();
+            for b in bindings.receipt_key_bindings {
+                if entry.iter().any(|existing| {
+                    existing.sequencer_did == b.sequencer_did
+                        && existing.key_id == b.key_id
+                        && existing.public_key_sec1 != b.public_key_sec1
+                }) {
+                    match prev_receipts {
+                        Some(prev) => {
+                            self.receipt_key_bindings.insert(thread_id.clone(), prev);
+                        }
+                        None => {
+                            self.receipt_key_bindings.remove(&thread_id);
+                        }
+                    }
+                    return Err(Error::Conflict);
+                }
+                if !entry.contains(&b) {
+                    entry.push(b);
+                }
+            }
+        }
+        if !bindings.member_device_bindings.is_empty() {
+            let entry = self
+                .member_device_bindings
+                .entry(thread_id.clone())
+                .or_default();
+            for b in bindings.member_device_bindings {
+                if let Some(existing) = entry.iter_mut().find(|existing| {
+                    existing.account_did == b.account_did
+                        && existing.device_id == b.device_id
+                        && existing.signing_public_key == b.signing_public_key
+                        && existing.joined_seq == b.joined_seq
+                }) {
+                    if b.removed_seq.is_some() {
+                        existing.removed_seq = match (existing.removed_seq, b.removed_seq) {
+                            (Some(a), Some(r)) => Some(a.min(r)),
+                            (None, r) | (r, None) => r,
+                        };
+                    }
+                } else {
+                    entry.push(b);
+                }
+            }
+        }
+        if let Err(err) = self.checkpoint_state() {
+            match prev_receipts {
+                Some(prev) => {
+                    self.receipt_key_bindings.insert(thread_id.clone(), prev);
+                }
+                None => {
+                    self.receipt_key_bindings.remove(&thread_id);
+                }
+            }
+            match prev_devices {
+                Some(prev) => {
+                    self.member_device_bindings.insert(thread_id, prev);
+                }
+                None => {
+                    self.member_device_bindings.remove(&thread_id);
+                }
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
     pub(super) async fn receipt_required(&self, thread_id: &str) -> Result<bool> {
-        if self.receipt_trust.contains_key(thread_id) {
+        if self.receipt_trust.contains_key(thread_id)
+            || self
+                .receipt_key_bindings
+                .get(thread_id)
+                .is_some_and(|b| !b.is_empty())
+        {
             return Ok(true);
         }
         Ok(self
@@ -566,8 +898,30 @@ impl Labyrinth {
             return Err(Error::ReceiptCommitmentMismatch);
         }
         let authority = receipt.payload.sequencer_did.as_str();
+        let receipt_epoch = receipt.payload.epoch;
+        let mut binding_authorizes_authority_at_epoch = false;
+        if let Some(bindings) = self.receipt_key_bindings.get(thread_id) {
+            let covering: Vec<_> = bindings
+                .iter()
+                .filter(|b| b.covers_epoch(receipt_epoch))
+                .collect();
+            if !covering.is_empty() {
+                if covering
+                    .iter()
+                    .any(|b| b.sequencer_did == authority && b.key_id == receipt.key_id)
+                {
+                    return labyrinth_protocol::verify_receipt_with_bindings(bindings, receipt)
+                        .map(|_| ())
+                        .map_err(|_| Error::ReceiptCommitmentMismatch);
+                }
+                if !covering.iter().any(|b| b.sequencer_did == authority) {
+                    return Err(Error::ReceiptCommitmentMismatch);
+                }
+                binding_authorizes_authority_at_epoch = true;
+            }
+        }
         if let Some(trust) = self.receipt_trust.get(thread_id) {
-            if trust.authority != authority {
+            if !binding_authorizes_authority_at_epoch && trust.authority != authority {
                 return Err(Error::ReceiptCommitmentMismatch);
             }
             if let Some(cached) = trust.keys.get(&receipt.key_id) {

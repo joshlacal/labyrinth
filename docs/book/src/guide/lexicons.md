@@ -7,7 +7,7 @@ Labyrinth's records are defined as AT Protocol lexicons under `lexicons/blue/cat
 | Lexicon | Space |
 |---|---|
 | `blue.catbird.labyrinth.mailbox` | The personal mailbox Space type: `at:space/<did>/blue.catbird.labyrinth.mailbox/self` |
-| `blue.catbird.labyrinth.conversation` | The conversation Space type: one per conversation generation, under the sequencer's DID |
+| `blue.catbird.labyrinth.conversation` | The conversation Space shard type: one per writer per conversation generation (`at:space/{writerDid}/blue.catbird.labyrinth.conversation/{conversationId}-{generation}`, `CB-45`) |
 | `blue.catbird.labyrinth.conversationPolicy` | The policy object a conversation Space carries |
 
 ## Records
@@ -30,8 +30,11 @@ Labyrinth's records are defined as AT Protocol lexicons under `lexicons/blue/cat
 
 [What the hosts can see](../overview/security-model.md#what-the-hosts-can-see) lists which fields of these records are plaintext.
 
-## XRPC methods
+## XRPC methods by decoupled service
 
-mls-ds serves only the six directory methods (`publishEpochHead`, `getEpochHead`, `getChatDeviceKeys`, `getMemberDevices`, `purgeMailbox`, `deleteAccountData`) and `getMailboxKeysRecord` from this directory, as described in [the mls-ds contract](../reference/MLSDS_BACKEND.md). Its recovery-share methods are defined in the mls-ds repository.
+- **`labyrinth-witness` (`#labyrinth_witness`):** `publishEpochHead`, `getEpochHead`, `purgeMailbox`, `publishCustodianBinding`, `getCustodianBinding`.
+- **`labyrinth-recovery` (`#labyrinth_recovery`):** `getRecoveryShareCapabilities`, `putRecoveryShare`, `getRecoveryShare`, `deleteRecoveryShare`, `listRecoveryShares`.
+- **`atproto-spacesd` (`#atproto_spaces`):** `com.atproto.space.*` (`applyWrites`, `getRecord`, `listRecords`, `deleteRecord`, `getRepo`, `listWriters`, `listSpaces`, `authorizeSpaceSync`, `registerCapability`, `revokeCapability`, `uploadBlob`, `getBlob`).
+- **`mls-ds` (`#mls_ds`):** MLS delivery + `I13` receipts only (`blue.catbird.chat.*`); serves zero `blue.catbird.labyrinth.*` handlers.
 
-The directory also still holds lexicons for **retired** endpoints from the design in which mls-ds stored archive content (`appendBatch`, `createEpoch`, `getMessages`, `listSpaceBatches` and others). No server implements them. Archive reads and writes go through `com.atproto.space.*` on the account's PDS and the conversation Space host.
+See [Service contracts](../reference/MLSDS_BACKEND.md) and [DECOUPLING_ARCHITECTURE.md](../../../DECOUPLING_ARCHITECTURE.md).

@@ -1,17 +1,14 @@
 # Conversation history in Spaces
 
-Labyrinth encrypts chat history before storage. Each conversation has one atproto Space, and every member writes its MEK distributions, immutable sender batches, redactions and attachment manifests into **its own repo** in that Space. mls-ds stores no history and no index of it. It sequences MLS entries and signs the `I13` receipts that order archived frames; the original sender separately attests archive identity ([MLSDS_BACKEND.md](MLSDS_BACKEND.md)). The decisions behind this file are in [DECISIONS.md](DECISIONS.md).
+Labyrinth encrypts chat history before storage. Each writer stores its MEK distributions, immutable sender batches, redactions, and attachment manifests in its own owner-authority conversation shard (`at:space/{writerDid}/blue.catbird.labyrinth.conversation/{conversationId}-{generation}`) hosted on its PDS or `#atproto_spaces` sidecar (`atproto-spacesd`). `mls-ds` stores no history, hosts zero Spaces, and mints zero Space credentials: it sequences MLS entries and signs the `I13` receipts that order archived frames, while the original sender separately attests archive identity ([MLSDS_BACKEND.md](MLSDS_BACKEND.md), [DECOUPLING_ARCHITECTURE.md](DECOUPLING_ARCHITECTURE.md)).
 
 **Status (2026-11-07).** Stress Fix Round 3 is provisional on `clean-slate-2026-10-31`; Task 4 is not sealed. Its independent R3 review failed, and Fix Round 4 is in progress. G1–G16 are not complete (see "Stress-gate status" below). Source review and deterministic tests are useful evidence but do not mark a gate done. The opt-in G5 live fault fixture is defined below and remains pending until its production-gateway run is recorded.
 
 ## Storage and identity
 
-A conversation's Space is `at:space/{sequencerDid}/blue.catbird.labyrinth.conversation/{conversationId}-{generation}`. In production the sequencer creates it under the membership policy derived from authenticated MLS membership; only current members receive conversation-Space credentials. An open-app or owner-only policy is a development fixture, never the production membership contract. Clients do not infer membership from repository visibility and never create an open production conversation Space.
+Each writer's conversation shard is `at:space/{writerDid}/blue.catbird.labyrinth.conversation/{conversationId}-{generation}` (`[CB-45]`, `[CB-46]`). `{sequencerDid}` never appears in any Space URI. Rather than uploading plaintext member DID lists into Space ACLs, members deterministically derive a domain-separated Ed25519 read-capability keypair `(sk_space_read, pk_space_read)` from the conversation generation secret (`catbird.labyrinth.space-read-cap.v1`, `labyrinth_protocol::derive_space_read_capability`), register `pk_space_read` on their own Space host, and authenticate `com.atproto.space.authorizeSpaceSync` directly against each peer writer's PDS / `atproto-spacesd` via short-lived `catbird-space-read-cap+jwt` proofs.
 
-catbird-mls pins the Space per account as a `ThreadPlacement` (`{space, generation}`) under `native.placements:threads:{did}` in the encrypted account database:
-- Before every flush, rescue or restore, `pin_native_conversation` re-derives the pin from the authenticated local conversation row. It refuses a Space whose authority differs from the conversation's pinned `sequencerDid`.
-- `blue.catbird.chat.getConversationState` (`conversationSpace`, or `sequencerDid` plus the generation) fills a missing pin. It never replaces an existing one.
-Writes go through the account's PDS OAuth session as `com.atproto.space.applyWrites` into the writer's own repo (`SpaceThreadStore`, `src/store/space/thread.rs`):
+Writes go as owner-authenticated `com.atproto.space.applyWrites` into `{writerDid}`'s own Space shard (`SpaceThreadStore`, `src/store/space/thread.rs`):
 
 | Record | rkey |
 |---|---|
@@ -38,7 +35,7 @@ The crate trusts its `SpaceRpc` transport for Space authentication. catbird-mls'
 - **Content.** `getRecord` must match the exact URI, record MAC, canonical DAG-CBOR and recomputed CID. `listRecords` re-fetches every listed record through that `getRecord` check before releasing inline values. `listRepoOps` replays the op log into an LtHash that must equal the MAC'd head commit. `getRepo` checks the STAR commitment. `getBlob` sends the lexicon's `space`, `repo` and `cid` parameters, and the body must hash to its CIDv1 (raw, SHA-256).
 - **Released bytes.** Verified record JSON is released exactly as served, because re-rendered `$bytes` would not open in Labyrinth's strict codec.
 
-Conversation reads go through the home DS (`blue.catbird.chat.relaySpaceRead`). Mailbox reads go straight to the account PDS.
+Conversation shard reads go straight to each writer's PDS or `#atproto_spaces` sidecar (`atproto-spacesd`). Mailbox reads go straight to the account's PDS or `#atproto_spaces` sidecar.
 
 **Failure semantics.**
 - An HTTP 401 or 403 from the credential exchange or the read is the Space's answer and maps to `Forbidden`. A removed member reads that way. After a refused exchange, no read is sent.
@@ -69,9 +66,7 @@ Committed owner records bind the **full** receipt and attestation into owner AEA
 
 ## Active members and the owner fallback
 
-`Labyrinth::load_thread` returns the conversation Space's copies together with this account's owner copies. It clears `space_readable` only when the Space answers `Forbidden`. On that basis catbird-mls treats the conversation Space as authoritative for active members: they recover from sender and witness copies (and MEKs), never from personal owner copies. Only these cases permit the owner-mailbox fallback:
-- `Forbidden`;
-- an authenticated local kick or leave: a verified MLS Commit removed this device, or the local MLS roster no longer contains this account.
+`Labyrinth::load_thread` reads all reachable writer shards, records per-writer health in `ThreadHistory::shard_statuses` (`ShardReadStatus`), and detects exact sequence gaps in verified `I13` receipt sequences (`ThreadHistory::missing_receipt_seqs`, `[CB-45]`). Whenever `space_readable == false` OR conversation-Space batches have missing `I13` sequence gaps, `load_thread` merges verified `ownerBatch` copies from the personal mailbox Space (deduplicating by `message_id` and re-verifying every `I13` receipt and sender attestation against archived `SequencerReceiptKeyBinding` and `MemberDeviceKeyBinding` entries). `Labyrinth::checkpoint_thread_to_owner_mailbox` writes idempotent `ownerBatch` checkpoints at periodic / epoch boundaries.
 
 A missing active Space is an error (`NotFound("space")`), not a fallback.
 
@@ -118,7 +113,7 @@ mls-ds's `deleteAccountData` sequences a signed `accountDeletedEntry`, and catbi
 - hides every copy attributed to the deleted account unless its receipt orders it after the deletion entry; a copy without a receipt is hidden;
 - restores only from account-deletion entries whose historical key ID verifies under the pinned sequencer.
 
-Peer epoch pins are per-device, not recovered account state. A restored device repeats strict public-PDS + mls-ds exact agreement before caching a first-contact pin. Missing/stale one-source data and forks fail closed and are not cached. Pending local epoch-head publication is retried on session open and sync until both sources match; native status exposes the pending epoch, stalled/error and retry count, and archive rows remain queued.
+Peer epoch pins are per-device, not recovered account state. A restored device repeats strict public-PDS + `#labyrinth_witness` (`labyrinth-witness`) exact agreement before caching a first-contact pin (`CompositeDirectory::new`). Missing/stale one-source data and forks fail closed and are not cached. Cold-restore decryption tolerates an unreachable `#labyrinth_witness` by verifying the self-signed PDS chain against the recovery-authenticated epoch root (`CompositeDirectory::load_own_epoch_chain_offline_tolerant`). Pending local epoch-head publication is retried on session open and sync until both sources match; native status exposes the pending epoch, stalled/error and retry count, and archive rows remain queued.
 
 ## Deletion and cleanup
 

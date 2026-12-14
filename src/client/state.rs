@@ -37,6 +37,8 @@
 //! receipts u32 × (threadId str16, authority str16,
 //!                 u32 × (verificationMethod str16, SEC1 key blob16))
 //! writerFloors u32 × (space str16, author str16, rev str16)
+//! receiptKeyBindings u32 × (threadId str16, u32 × (...))
+//! memberDeviceBindings u32 × (threadId str16, u32 × (...))
 //! meks     u32 × (threadId str16, u32 × (secret 32, rosterHash 32, provenance))
 //!          maps in ascending key byte order, MEKs oldest first;
 //!          decode accepts any map order, export is always canonical
@@ -46,6 +48,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use super::{Backends, Labyrinth, PeerPin, ReceiptTrust};
@@ -60,6 +63,30 @@ use crate::{Error, Result};
 const MAGIC: &[u8; 4] = b"LBYS";
 /// Version byte of the clean-slate state encoding.
 pub const STATE_VERSION: u8 = 0x04;
+
+/// Serializable bundle of per-thread offline receipt and device key bindings
+/// persisted in encrypted mailbox metadata (`CB-44`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadBindings {
+    pub thread_id: String,
+    #[serde(default)]
+    pub receipt_key_bindings: Vec<labyrinth_protocol::SequencerReceiptKeyBinding>,
+    #[serde(default)]
+    pub member_device_bindings: Vec<labyrinth_protocol::MemberDeviceKeyBinding>,
+}
+
+impl ThreadBindings {
+    /// Encode to canonical JSON bytes for sealing into encrypted mailbox metadata.
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        serde_json::to_vec(self).map_err(|_| Error::Malformed("thread bindings encode"))
+    }
+
+    /// Decode from JSON bytes previously produced by [`Self::to_bytes`].
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        serde_json::from_slice(bytes).map_err(|_| Error::Malformed("thread bindings decode"))
+    }
+}
 
 /// Writer. A first pass with `buf = None` only measures, so the real
 /// buffer is allocated once at its final size and never reallocates
@@ -274,6 +301,45 @@ impl Labyrinth {
             w.str(logical_id)?;
             w.u64(ver);
         }
+        w.u32(self.receipt_key_bindings.len())?;
+        for (thread, bindings) in &self.receipt_key_bindings {
+            w.str(thread)?;
+            w.u32(bindings.len())?;
+            for b in bindings {
+                w.str(&b.sequencer_did)?;
+                w.str(&b.key_id)?;
+                w.str(&b.alg)?;
+                w.blob(&b.public_key_sec1)?;
+                w.u64(b.min_epoch);
+                match b.max_epoch {
+                    Some(max) => {
+                        w.u8(1);
+                        w.u64(max);
+                    }
+                    None => w.u8(0),
+                }
+                w.blob(&b.group_context_anchor)?;
+                w.u64(b.observed_at_ms);
+            }
+        }
+        w.u32(self.member_device_bindings.len())?;
+        for (thread, bindings) in &self.member_device_bindings {
+            w.str(thread)?;
+            w.u32(bindings.len())?;
+            for b in bindings {
+                w.str(&b.account_did)?;
+                w.str(&b.device_id)?;
+                w.bytes(&b.signing_public_key);
+                w.u64(b.joined_seq);
+                match b.removed_seq {
+                    Some(removed) => {
+                        w.u8(1);
+                        w.u64(removed);
+                    }
+                    None => w.u8(0),
+                }
+            }
+        }
         w.u32(self.meks.len())?;
         for (thread, meks) in &self.meks {
             w.str(thread)?;
@@ -459,6 +525,66 @@ impl Labyrinth {
                 ));
             }
         }
+        let mut receipt_key_bindings = BTreeMap::new();
+        for _ in 0..r.count(2 + 4)? {
+            let thread = r.str()?;
+            let mut list = Vec::new();
+            for _ in 0..r.count(2 + 2 + 2 + 2 + 8 + 1 + 2 + 8)? {
+                let sequencer_did = r.str()?;
+                let key_id = r.str()?;
+                let alg = r.str()?;
+                let public_key_sec1 = r.blob()?;
+                let min_epoch = r.u64()?;
+                let max_epoch = if r.bool()? { Some(r.u64()?) } else { None };
+                let group_context_anchor = r.blob()?;
+                let observed_at_ms = r.u64()?;
+                let b = labyrinth_protocol::SequencerReceiptKeyBinding {
+                    sequencer_did,
+                    key_id,
+                    alg,
+                    public_key_sec1,
+                    min_epoch,
+                    max_epoch,
+                    group_context_anchor,
+                    observed_at_ms,
+                };
+                b.validate()
+                    .map_err(|_| Error::Malformed("state receipt key binding"))?;
+                list.push(b);
+            }
+            if thread.is_empty() || receipt_key_bindings.insert(thread, list).is_some() {
+                return Err(Error::Malformed(
+                    "duplicate state receipt key binding thread",
+                ));
+            }
+        }
+        let mut member_device_bindings = BTreeMap::new();
+        for _ in 0..r.count(2 + 4)? {
+            let thread = r.str()?;
+            let mut list = Vec::new();
+            for _ in 0..r.count(2 + 2 + 32 + 8 + 1)? {
+                let account_did = r.str()?;
+                let device_id = r.str()?;
+                let signing_public_key = r.arr::<32>()?;
+                let joined_seq = r.u64()?;
+                let removed_seq = if r.bool()? { Some(r.u64()?) } else { None };
+                let b = labyrinth_protocol::MemberDeviceKeyBinding {
+                    account_did,
+                    device_id,
+                    signing_public_key,
+                    joined_seq,
+                    removed_seq,
+                };
+                b.validate()
+                    .map_err(|_| Error::Malformed("state member device binding"))?;
+                list.push(b);
+            }
+            if thread.is_empty() || member_device_bindings.insert(thread, list).is_some() {
+                return Err(Error::Malformed(
+                    "duplicate state member device binding thread",
+                ));
+            }
+        }
         let mut meks = BTreeMap::new();
         for _ in 0..r.count(2 + 4)? {
             let thread = r.str()?;
@@ -578,6 +704,8 @@ impl Labyrinth {
         me.verified = verified;
         me.pins = pins;
         me.receipt_trust = receipt_trust;
+        me.receipt_key_bindings = receipt_key_bindings;
+        me.member_device_bindings = member_device_bindings;
         me.meks = meks;
         Ok(me)
     }

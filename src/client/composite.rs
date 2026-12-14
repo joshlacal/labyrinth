@@ -51,21 +51,25 @@ fn map_protocol_error(err: labyrinth_protocol::ProtocolError) -> Error {
     }
 }
 
-/// Cross-checking directory over the PDS and `mls-ds` (`Gate 6`).
+/// Cross-checking directory over the PDS and `#labyrinth_witness` (`Gate 6`, `CB-47`).
 pub struct CompositeDirectory {
     pds: Box<dyn MailboxDirectory>,
     ds: Box<dyn MailboxDirectory>,
     allow_single_source: bool,
+    offline_own_fallback_did: Option<String>,
+    offline_own_trusted_root: Option<EpochPublic>,
 }
 
 impl CompositeDirectory {
-    /// `pds` serves the public `mailboxKeys` records; `ds` the `mls-ds` head
-    /// chain (`L-F01` `floor_seq`), chat device keys and leaf view.
+    /// `pds` serves the public `mailboxKeys` records; `ds` the witness head
+    /// chain (`L-F01` `floor_seq`), or directory view.
     pub fn new(pds: Box<dyn MailboxDirectory>, ds: Box<dyn MailboxDirectory>) -> Self {
         Self {
             pds,
             ds,
             allow_single_source: false,
+            offline_own_fallback_did: None,
+            offline_own_trusted_root: None,
         }
     }
 
@@ -80,7 +84,215 @@ impl CompositeDirectory {
             pds,
             ds,
             allow_single_source: true,
+            offline_own_fallback_did: None,
+            offline_own_trusted_root: None,
         }
+    }
+
+    /// Permit [`MailboxDirectory::latest`] for `own_did` alone to fall back to
+    /// [`Self::load_own_epoch_chain_offline_tolerant`] when the witness is
+    /// unreachable (`CB-47`). Peer lookups and [`Self::latest_two_source`]
+    /// remain strictly two-source fail-closed.
+    pub fn with_offline_own_chain_fallback(
+        mut self,
+        own_did: impl Into<String>,
+        trusted_root: Option<EpochPublic>,
+    ) -> Self {
+        self.offline_own_fallback_did = Some(own_did.into());
+        self.offline_own_trusted_root = trusted_root;
+        self
+    }
+
+    async fn latest_strict(&self, did: &str) -> Result<Option<EpochPublic>> {
+        let pds_opt = self.pds.latest(did).await?;
+        if let Some((headers, floor_seq)) = self.ds.epoch_chain(did).await? {
+            if headers.is_empty() {
+                if floor_seq > 0 {
+                    return Err(Error::EpochRollback {
+                        pinned: floor_seq,
+                        offered: pds_opt.as_ref().map_or(0, |p| p.seq),
+                    });
+                }
+                return match pds_opt {
+                    None => Ok(None),
+                    Some(p) => self.one_source(did, None, Some(p), None),
+                };
+            }
+            let verified = labyrinth_protocol::verify_epoch_public_chain(did, &headers, floor_seq)
+                .map_err(map_protocol_error)?;
+            let ds_latest = self
+                .ds
+                .latest(did)
+                .await?
+                .ok_or(Error::Malformed("ds epoch_chain non-empty without latest"))?;
+            if ds_latest.seq != verified.latest.seq || ds_latest.head != verified.latest.head {
+                return Err(Error::Malformed("ds latest diverges from ds epoch_chain"));
+            }
+            return match pds_opt {
+                Some(p) => {
+                    if p.seq < floor_seq {
+                        return Err(Error::EpochRollback {
+                            pinned: floor_seq,
+                            offered: p.seq,
+                        });
+                    }
+                    self.reconcile(did, p, ds_latest).await.map(Some)
+                }
+                None => self.one_source(did, None, None, Some(ds_latest)),
+            };
+        }
+
+        match (pds_opt, self.ds.latest(did).await?) {
+            (Some(p), Some(d)) => self.reconcile(did, p, d).await.map(Some),
+            (None, None) => Ok(None),
+            (p, d) => self.one_source(did, None, p, d),
+        }
+    }
+
+    /// Verify `did`'s epoch chain across PDS and witness when the witness is
+    /// reachable (still rejecting any fork or rollback), and when the witness
+    /// is unreachable (`Backend` / `NotSupported`), verify the self-signed
+    /// monotonic hash chain served by the PDS against `trusted_root_epoch_public`
+    /// (`CB-47`).
+    pub async fn load_own_epoch_chain_offline_tolerant(
+        &self,
+        did: &str,
+        trusted_root_epoch_public: Option<&EpochPublic>,
+    ) -> Result<Option<EpochPublic>> {
+        let pds_opt = self.pds.latest(did).await?;
+        let witness_reachable = match self.ds.epoch_chain(did).await {
+            Ok(Some((headers, floor_seq))) => {
+                if headers.is_empty() {
+                    if floor_seq > 0 {
+                        return Err(Error::EpochRollback {
+                            pinned: floor_seq,
+                            offered: pds_opt.as_ref().map_or(0, |p| p.seq),
+                        });
+                    }
+                    return match pds_opt {
+                        None => Ok(None),
+                        Some(p) => self.one_source(did, None, Some(p), None),
+                    };
+                }
+                let verified =
+                    labyrinth_protocol::verify_epoch_public_chain(did, &headers, floor_seq)
+                        .map_err(map_protocol_error)?;
+                let ds_latest = self
+                    .ds
+                    .latest(did)
+                    .await?
+                    .ok_or(Error::Malformed("ds epoch_chain non-empty without latest"))?;
+                if ds_latest.seq != verified.latest.seq || ds_latest.head != verified.latest.head {
+                    return Err(Error::Malformed("ds latest diverges from ds epoch_chain"));
+                }
+                return match pds_opt {
+                    Some(p) => {
+                        if p.seq < floor_seq {
+                            return Err(Error::EpochRollback {
+                                pinned: floor_seq,
+                                offered: p.seq,
+                            });
+                        }
+                        self.reconcile(did, p, ds_latest).await.map(Some)
+                    }
+                    None => self.one_source(did, None, None, Some(ds_latest)),
+                };
+            }
+            Ok(None) => match self.ds.latest(did).await {
+                Ok(Some(d)) => {
+                    return match pds_opt {
+                        Some(p) => self.reconcile(did, p, d).await.map(Some),
+                        None => self.one_source(did, None, None, Some(d)),
+                    };
+                }
+                Ok(None) => {
+                    return match pds_opt {
+                        Some(p) => self.one_source(did, None, Some(p), None),
+                        None => Ok(None),
+                    };
+                }
+                Err(Error::Backend(_)) | Err(Error::NotSupported(_)) => false,
+                Err(other) => return Err(other),
+            },
+            Err(Error::Backend(_)) | Err(Error::NotSupported(_)) => false,
+            Err(other) => return Err(other),
+        };
+        let _ = witness_reachable;
+
+        if let Some(root) = trusted_root_epoch_public {
+            root.verify(did, None)?;
+        }
+        let Some(pds_tip) = pds_opt else {
+            return Ok(None);
+        };
+        pds_tip.verify(did, None)?;
+
+        if let Some(root) = trusted_root_epoch_public {
+            if pds_tip.seq < root.seq {
+                return Err(Error::EpochRollback {
+                    pinned: root.seq,
+                    offered: pds_tip.seq,
+                });
+            }
+            if pds_tip.seq == root.seq {
+                if pds_tip.head != root.head {
+                    return Err(Error::DirectoryFork {
+                        pds: pds_tip.seq,
+                        ds: root.seq,
+                    });
+                }
+                return Ok(Some(pds_tip));
+            }
+            if pds_tip.seq - root.seq > MAX_PIN_ADVANCE {
+                return Err(Error::Malformed("directory epoch gap too long"));
+            }
+            let mut prev = root.clone();
+            for seq in (root.seq + 1)..pds_tip.seq {
+                let next = self
+                    .pds
+                    .epoch(did, seq)
+                    .await?
+                    .ok_or(Error::DirectoryIncomplete {
+                        pds_present: false,
+                        ds_present: false,
+                    })?;
+                if next.seq != seq {
+                    return Err(Error::Malformed("directory epoch under the wrong number"));
+                }
+                next.verify(did, Some(&prev))?;
+                prev = next;
+            }
+            pds_tip.verify(did, Some(&prev))?;
+            return Ok(Some(pds_tip));
+        }
+
+        let mut cur = pds_tip.clone();
+        let mut steps = 0u64;
+        while !cur.is_genesis() {
+            if steps >= MAX_PIN_ADVANCE {
+                return Err(Error::Malformed("directory epoch gap too long"));
+            }
+            let prev_seq = cur
+                .seq
+                .checked_sub(1)
+                .ok_or(Error::Malformed("epoch 0 cannot have predecessor"))?;
+            let prev = self
+                .pds
+                .epoch(did, prev_seq)
+                .await?
+                .ok_or(Error::DirectoryIncomplete {
+                    pds_present: false,
+                    ds_present: false,
+                })?;
+            if prev.seq != prev_seq {
+                return Err(Error::Malformed("directory epoch under the wrong number"));
+            }
+            prev.verify(did, None)?;
+            cur.verify(did, Some(&prev))?;
+            cur = prev;
+            steps += 1;
+        }
+        Ok(Some(pds_tip))
     }
 
     fn one_source(
@@ -172,56 +384,19 @@ impl CompositeDirectory {
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 impl MailboxDirectory for CompositeDirectory {
     async fn latest(&self, did: &str) -> Result<Option<EpochPublic>> {
-        let pds_opt = self.pds.latest(did).await?;
-        if let Some((headers, floor_seq)) = self.ds.epoch_chain(did).await? {
-            if headers.is_empty() {
-                if floor_seq > 0 {
-                    return Err(Error::EpochRollback {
-                        pinned: floor_seq,
-                        offered: pds_opt.as_ref().map_or(0, |p| p.seq),
-                    });
-                }
-                return match pds_opt {
-                    None => Ok(None),
-                    Some(p) => self.one_source(did, None, Some(p), None),
-                };
-            }
-            let verified = labyrinth_protocol::verify_epoch_public_chain(did, &headers, floor_seq)
-                .map_err(map_protocol_error)?;
-            let ds_latest = self
-                .ds
-                .latest(did)
-                .await?
-                .ok_or(Error::Malformed("ds epoch_chain non-empty without latest"))?;
-            if ds_latest.seq != verified.latest.seq || ds_latest.head != verified.latest.head {
-                return Err(Error::Malformed("ds latest diverges from ds epoch_chain"));
-            }
-            return match pds_opt {
-                Some(p) => {
-                    if p.seq < floor_seq {
-                        return Err(Error::EpochRollback {
-                            pinned: floor_seq,
-                            offered: p.seq,
-                        });
-                    }
-                    self.reconcile(did, p, ds_latest).await.map(Some)
-                }
-                None => self.one_source(did, None, None, Some(ds_latest)),
-            };
+        if self.offline_own_fallback_did.as_deref() == Some(did) {
+            return self
+                .load_own_epoch_chain_offline_tolerant(did, self.offline_own_trusted_root.as_ref())
+                .await;
         }
-
-        match (pds_opt, self.ds.latest(did).await?) {
-            (Some(p), Some(d)) => self.reconcile(did, p, d).await.map(Some),
-            (None, None) => Ok(None),
-            (p, d) => self.one_source(did, None, p, d),
-        }
+        self.latest_strict(did).await
     }
 
     async fn latest_two_source(&self, did: &str) -> Result<Option<EpochPublic>> {
         if self.allow_single_source {
             return Ok(None);
         }
-        self.latest(did).await
+        self.latest_strict(did).await
     }
 
     async fn epoch(&self, did: &str, seq: u64) -> Result<Option<EpochPublic>> {

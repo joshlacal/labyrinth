@@ -1,0 +1,1792 @@
+//! Standalone rate-limited, HPKE-sealed v3 Labyrinth recovery-share custodian
+//! (`#labyrinth_recovery`, `CB-48`).
+
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use aes_gcm::{
+    Aes256Gcm, Nonce,
+    aead::{Aead as _, KeyInit as _, Payload},
+};
+use axum::{
+    Extension, Json, Router,
+    body::Bytes,
+    extract::{ConnectInfo, RawQuery, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header::RETRY_AFTER},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+use chrono::{SecondsFormat, Utc};
+use ed25519_dalek::SigningKey;
+use hmac::{Hmac, Mac};
+use hpke_rs::{Hpke, HpkePublicKey, Mode, hpke_types::*};
+use hpke_rs_rust_crypto::HpkeRustCrypto;
+use rand::RngCore as _;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+use subtle::ConstantTimeEq as _;
+use tokio::sync::oneshot;
+use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
+use zeroize::Zeroizing;
+
+pub const HPKE_SUITE: &str = "DHKEM_X25519_HKDF_SHA256_HKDF_SHA256_AES_256_GCM";
+pub const HPKE_INFO: &[u8] = b"catbird.labyrinth.recovery_share.seal.v1";
+pub const FETCH_PREFIX: &[u8] = b"catbird.labyrinth.recovery_share.fetch.v1|";
+const STORAGE_AAD: &[u8] = b"catbird.labyrinth.recovery_share.storage.v1\0";
+const TOMBSTONE_HEADER_PREFIX: &str = "catbird-labyrinth-recovery-tombstones-v1";
+const TOMBSTONE_MAC_DOMAIN: &[u8] = b"catbird-labyrinth-recovery-tombstone-mac-v1\0";
+const CANARY: &[u8] = b"catbird.labyrinth.recovery_share.kek.canary.v1";
+
+/// Maximum wrong `fetchVerifier` attempts permitted per DID or per IP inside one
+/// window before engaging `429 RateLimited` lockout.
+pub const MAX_BAD_ATTEMPTS: u32 = 5;
+pub const DEFAULT_LOCKOUT_SECS: u64 = 300;
+const MAX_SHARES_PER_DID: usize = 32;
+
+type HmacSha256 = Hmac<Sha256>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum RecoveryError {
+    #[error("{code}: {message}")]
+    Api {
+        status: StatusCode,
+        code: &'static str,
+        message: String,
+        retry_after: Option<u64>,
+    },
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("configuration error: {0}")]
+    Config(String),
+}
+
+impl RecoveryError {
+    fn api(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self::Api {
+            status,
+            code,
+            message: message.into(),
+            retry_after: None,
+        }
+    }
+    fn invalid(message: impl Into<String>) -> Self {
+        Self::api(StatusCode::BAD_REQUEST, "InvalidRequest", message)
+    }
+    fn unavailable() -> Self {
+        Self::api(
+            StatusCode::NOT_FOUND,
+            "RecoveryShareUnavailable",
+            "recovery share unavailable",
+        )
+    }
+    fn not_found(code: &'static str, message: impl Into<String>) -> Self {
+        Self::api(StatusCode::NOT_FOUND, code, message)
+    }
+    fn conflict(code: &'static str, message: impl Into<String>) -> Self {
+        Self::api(StatusCode::CONFLICT, code, message)
+    }
+    fn rate_limited(retry_after: u64) -> Self {
+        Self::Api {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            code: "RateLimited",
+            message: "too many failed recovery share attempts".to_owned(),
+            retry_after: Some(retry_after.max(1)),
+        }
+    }
+    fn internal() -> Self {
+        Self::api(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "InternalServerError",
+            "internal recovery custodian error",
+        )
+    }
+}
+
+impl IntoResponse for RecoveryError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Api {
+                status,
+                code,
+                message,
+                retry_after,
+            } => {
+                let mut res =
+                    (status, Json(json!({ "error": code, "message": message }))).into_response();
+                if let Some(secs) = retry_after
+                    && let Ok(val) = HeaderValue::from_str(&secs.to_string())
+                {
+                    res.headers_mut().insert(RETRY_AFTER, val);
+                }
+                res
+            }
+            Self::Sqlite(_) | Self::Io(_) | Self::Config(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "error": "InternalServerError",
+                    "message": "internal recovery custodian error",
+                })),
+            )
+                .into_response(),
+        }
+    }
+}
+
+pub type Result<T, E = RecoveryError> = core::result::Result<T, E>;
+
+/// ATProto `$bytes` wrapper accepting padded/unpadded standard or URL-safe base64.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AtBytes(pub Vec<u8>);
+
+impl Serialize for AtBytes {
+    fn serialize<S: Serializer>(&self, s: S) -> core::result::Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Repr<'a> {
+            #[serde(rename = "$bytes")]
+            bytes: &'a str,
+        }
+        let encoded = STANDARD_NO_PAD.encode(&self.0);
+        Repr { bytes: &encoded }.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for AtBytes {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> core::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Obj {
+                #[serde(rename = "$bytes")]
+                bytes: String,
+            },
+            Raw(String),
+        }
+        let encoded = match Repr::deserialize(d)? {
+            Repr::Obj { bytes } => bytes,
+            Repr::Raw(s) => s,
+        };
+        let decoded = STANDARD_NO_PAD
+            .decode(encoded.trim())
+            .or_else(|_| STANDARD.decode(encoded.trim()))
+            .or_else(|_| URL_SAFE_NO_PAD.decode(encoded.trim()))
+            .or_else(|_| URL_SAFE.decode(encoded.trim()))
+            .map_err(|_| serde::de::Error::custom("invalid base64 in $bytes"))?;
+        Ok(Self(decoded))
+    }
+}
+
+fn fixed<const N: usize>(bytes: &[u8], field: &str) -> Result<[u8; N]> {
+    bytes
+        .try_into()
+        .map_err(|_| RecoveryError::invalid(format!("{field} must be {N} bytes")))
+}
+
+fn is_bare_did(did: &str) -> bool {
+    (did.starts_with("did:plc:") || did.starts_with("did:web:"))
+        && !did.contains('#')
+        && did.len() <= 256
+}
+
+fn validate_did(did: &str, label: &str) -> Result<()> {
+    if !is_bare_did(did) {
+        return Err(RecoveryError::invalid(format!(
+            "{label} must be a bare DID"
+        )));
+    }
+    Ok(())
+}
+
+/// Compute `fetchVerifier = SHA-256(FETCH_PREFIX || did || "|" || hex(vid) || "|" || token)`.
+pub fn fetch_verifier(did: &str, vid: &[u8; 16], token: &[u8; 32]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(FETCH_PREFIX);
+    hash.update(did.as_bytes());
+    hash.update(b"|");
+    hash.update(hex::encode(vid).as_bytes());
+    hash.update(b"|");
+    hash.update(token);
+    hash.finalize().into()
+}
+
+pub fn verifier_matches(stored: &[u8], supplied: &[u8; 32]) -> bool {
+    let expected: [u8; 32] = match stored.try_into() {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    bool::from(expected.ct_eq(supplied))
+}
+
+/// Seal `share` to caller's single-use X25519 `recipient_public_key` using RFC 9180 HPKE Base
+/// mode (`DHKEM(X25519, HKDF-SHA256)`, `HKDF-SHA256`, `AES-256-GCM`) with `HPKE_INFO` and
+/// `aad = did || 0x00 || vid`.
+pub fn seal_to_ephemeral_key(
+    did: &str,
+    vid: &[u8; 16],
+    recipient_public_key: &[u8; 32],
+    share: &[u8; 32],
+) -> Result<([u8; 32], [u8; 48])> {
+    let mut aad = Vec::with_capacity(did.len() + 1 + vid.len());
+    aad.extend_from_slice(did.as_bytes());
+    aad.push(0);
+    aad.extend_from_slice(vid);
+    let mut hpke = Hpke::<HpkeRustCrypto>::new(
+        Mode::Base,
+        KemAlgorithm::DhKem25519,
+        KdfAlgorithm::HkdfSha256,
+        AeadAlgorithm::Aes256Gcm,
+    );
+    let pk = HpkePublicKey::new(recipient_public_key.to_vec());
+    let (enc, sealed) = hpke
+        .seal(&pk, HPKE_INFO, &aad, share, None, None, None)
+        .map_err(|_| RecoveryError::invalid("recipientPublicKey is unusable"))?;
+    let enc: [u8; 32] = enc
+        .as_slice()
+        .try_into()
+        .map_err(|_| RecoveryError::internal())?;
+    let sealed: [u8; 48] = sealed
+        .as_slice()
+        .try_into()
+        .map_err(|_| RecoveryError::internal())?;
+    Ok((enc, sealed))
+}
+
+/// KEK protecting recovery shares at rest via AES-256-GCM.
+pub struct RecoveryCrypto {
+    key_id: String,
+    key: Zeroizing<[u8; 32]>,
+}
+
+impl core::fmt::Debug for RecoveryCrypto {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RecoveryCrypto")
+            .field("key_id", &self.key_id)
+            .field("key", &"<redacted>")
+            .finish()
+    }
+}
+
+impl RecoveryCrypto {
+    pub fn from_env() -> Result<Self> {
+        let path = std::env::var("LABYRINTH_RECOVERY_SHARE_KEK_FILE").map_err(|_| {
+            RecoveryError::Config("missing LABYRINTH_RECOVERY_SHARE_KEK_FILE".into())
+        })?;
+        let key_id = std::env::var("LABYRINTH_RECOVERY_SHARE_KEK_ID")
+            .map_err(|_| RecoveryError::Config("missing LABYRINTH_RECOVERY_SHARE_KEK_ID".into()))?;
+        let path = Path::new(&path);
+        let metadata = std::fs::metadata(path)
+            .map_err(|e| RecoveryError::Config(format!("read KEK metadata: {e}")))?;
+        if !metadata.is_file() {
+            return Err(RecoveryError::Config(
+                "KEK path is not a regular file".into(),
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o077 != 0 {
+                return Err(RecoveryError::Config(
+                    "KEK file permits group/other access".into(),
+                ));
+            }
+        }
+        let key = std::fs::read(path)
+            .map_err(|e| RecoveryError::Config(format!("read KEK file: {e}")))?;
+        Self::new(key_id, key)
+    }
+
+    pub fn new(key_id: String, key: Vec<u8>) -> Result<Self> {
+        if key_id.is_empty()
+            || key_id.len() > 128
+            || !key_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(RecoveryError::Config(
+                "KEK key_id must be 1..=128 ASCII token chars".into(),
+            ));
+        }
+        let key = Zeroizing::new(key);
+        let key: [u8; 32] = key
+            .as_slice()
+            .try_into()
+            .map_err(|_| RecoveryError::Config("KEK must be 32 bytes".into()))?;
+        let this = Self {
+            key_id,
+            key: Zeroizing::new(key),
+        };
+        let mut nonce = [0u8; 12];
+        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        let ct = this
+            .cipher()
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: CANARY,
+                    aad: STORAGE_AAD,
+                },
+            )
+            .map_err(|_| RecoveryError::Config("KEK canary seal failed".into()))?;
+        let pt = this
+            .cipher()
+            .decrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &ct,
+                    aad: STORAGE_AAD,
+                },
+            )
+            .map_err(|_| RecoveryError::Config("KEK canary open failed".into()))?;
+        if pt != CANARY {
+            return Err(RecoveryError::Config("KEK canary mismatch".into()));
+        }
+        Ok(this)
+    }
+
+    pub fn key_id(&self) -> &str {
+        &self.key_id
+    }
+
+    pub fn journal_key(&self) -> Zeroizing<[u8; 32]> {
+        let mut hash = Sha256::new();
+        hash.update(b"catbird.labyrinth.recovery_share.journal_key.v1\0");
+        hash.update(&self.key[..]);
+        Zeroizing::new(hash.finalize().into())
+    }
+
+    fn cipher(&self) -> Aes256Gcm {
+        Aes256Gcm::new_from_slice(&self.key[..]).expect("32-byte KEK")
+    }
+
+    fn storage_aad(&self, did: &str, vid: &[u8; 16]) -> Vec<u8> {
+        let mut aad =
+            Vec::with_capacity(STORAGE_AAD.len() + did.len() + 1 + vid.len() + self.key_id.len());
+        aad.extend_from_slice(STORAGE_AAD);
+        aad.extend_from_slice(did.as_bytes());
+        aad.push(0);
+        aad.extend_from_slice(vid);
+        aad.extend_from_slice(self.key_id.as_bytes());
+        aad
+    }
+
+    pub fn encrypt_share(
+        &self,
+        did: &str,
+        vid: &[u8; 16],
+        share: &[u8; 32],
+    ) -> Result<(String, [u8; 12], [u8; 48])> {
+        let mut nonce = [0u8; 12];
+        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        let sealed = self
+            .cipher()
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: share,
+                    aad: &self.storage_aad(did, vid),
+                },
+            )
+            .map_err(|_| RecoveryError::internal())?;
+        let sealed: [u8; 48] = sealed
+            .as_slice()
+            .try_into()
+            .map_err(|_| RecoveryError::internal())?;
+        Ok((self.key_id.clone(), nonce, sealed))
+    }
+
+    pub fn decrypt_share(
+        &self,
+        did: &str,
+        vid: &[u8; 16],
+        key_id: &str,
+        nonce: &[u8],
+        ciphertext: &[u8],
+    ) -> Result<Zeroizing<[u8; 32]>> {
+        if key_id != self.key_id || nonce.len() != 12 || ciphertext.len() != 48 {
+            return Err(RecoveryError::internal());
+        }
+        let opened = Zeroizing::new(
+            self.cipher()
+                .decrypt(
+                    Nonce::from_slice(nonce),
+                    Payload {
+                        msg: ciphertext,
+                        aad: &self.storage_aad(did, vid),
+                    },
+                )
+                .map_err(|_| RecoveryError::internal())?,
+        );
+        let arr: [u8; 32] = opened
+            .as_slice()
+            .try_into()
+            .map_err(|_| RecoveryError::internal())?;
+        Ok(Zeroizing::new(arr))
+    }
+}
+
+/// Append-only HMAC-authenticated external tombstone journal replayed on startup
+/// so deleted shares never resurrect even if SQLite is restored from backup.
+struct TombstoneJournal {
+    file: File,
+    mac_key: Zeroizing<[u8; 32]>,
+    entries: HashMap<(String, [u8; 16]), String>,
+}
+
+impl TombstoneJournal {
+    fn compute_mac(key: &[u8; 32], body: &str) -> String {
+        let mut mac = <HmacSha256 as Mac>::new_from_slice(key).expect("32-byte key");
+        mac.update(TOMBSTONE_MAC_DOMAIN);
+        mac.update(body.as_bytes());
+        hex::encode(mac.finalize().into_bytes())
+    }
+
+    fn verify_mac(key: &[u8; 32], body: &str, got_hex: &str) -> bool {
+        let Ok(got) = hex::decode(got_hex.trim()) else {
+            return false;
+        };
+        let mut mac = <HmacSha256 as Mac>::new_from_slice(key).expect("32-byte key");
+        mac.update(TOMBSTONE_MAC_DOMAIN);
+        mac.update(body.as_bytes());
+        mac.verify_slice(&got).is_ok()
+    }
+
+    fn open(path: &Path, mac_key: Zeroizing<[u8; 32]>) -> Result<Self> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(path)?;
+        let len = file.metadata()?.len();
+        let mut entries = HashMap::new();
+        if len == 0 {
+            let mac = Self::compute_mac(&mac_key, TOMBSTONE_HEADER_PREFIX);
+            writeln!(file, "{TOMBSTONE_HEADER_PREFIX}|{mac}")?;
+            file.flush()?;
+            file.sync_all()?;
+        } else {
+            let reader = BufReader::new(File::open(path)?);
+            let mut lines = reader.lines();
+            let header = lines
+                .next()
+                .ok_or_else(|| RecoveryError::Config("empty tombstone journal".into()))??;
+            let (hdr_body, hdr_mac) = header
+                .rsplit_once('|')
+                .ok_or_else(|| RecoveryError::Config("malformed tombstone header".into()))?;
+            if hdr_body != TOMBSTONE_HEADER_PREFIX || !Self::verify_mac(&mac_key, hdr_body, hdr_mac)
+            {
+                return Err(RecoveryError::Config(
+                    "tombstone journal header MAC mismatch".into(),
+                ));
+            }
+            for line_res in lines {
+                let line = line_res?;
+                if line.is_empty() {
+                    continue;
+                }
+                let (body, mac_hex) = line
+                    .rsplit_once('|')
+                    .ok_or_else(|| RecoveryError::Config("malformed tombstone line".into()))?;
+                if !Self::verify_mac(&mac_key, body, mac_hex) {
+                    return Err(RecoveryError::Config(
+                        "tombstone journal line MAC mismatch".into(),
+                    ));
+                }
+                let parts: Vec<&str> = body.split('|').collect();
+                if parts.len() != 4 || parts[0] != "del" {
+                    return Err(RecoveryError::Config("invalid tombstone entry".into()));
+                }
+                let did_bytes = URL_SAFE_NO_PAD
+                    .decode(parts[1])
+                    .map_err(|_| RecoveryError::Config("invalid tombstone DID encoding".into()))?;
+                let did = String::from_utf8(did_bytes)
+                    .map_err(|_| RecoveryError::Config("invalid tombstone DID UTF-8".into()))?;
+                let vid_vec = hex::decode(parts[2])
+                    .map_err(|_| RecoveryError::Config("invalid tombstone vid hex".into()))?;
+                let vid: [u8; 16] = vid_vec
+                    .try_into()
+                    .map_err(|_| RecoveryError::Config("invalid tombstone vid length".into()))?;
+                let deleted_at = parts[3].to_owned();
+                entries.entry((did, vid)).or_insert(deleted_at);
+            }
+        }
+        Ok(Self {
+            file,
+            mac_key,
+            entries,
+        })
+    }
+
+    fn get(&self, did: &str, vid: &[u8; 16]) -> Option<&str> {
+        self.entries
+            .get(&(did.to_owned(), *vid))
+            .map(String::as_str)
+    }
+
+    fn contains(&self, did: &str, vid: &[u8; 16]) -> bool {
+        self.entries.contains_key(&(did.to_owned(), *vid))
+    }
+
+    /// Append and `fsync` the tombstone BEFORE wiping SQLite ciphertext.
+    fn record_and_fsync(&mut self, did: &str, vid: &[u8; 16], deleted_at: &str) -> Result<()> {
+        let key = (did.to_owned(), *vid);
+        if self.entries.contains_key(&key) {
+            return Ok(());
+        }
+        let body = format!(
+            "del|{}|{}|{}",
+            URL_SAFE_NO_PAD.encode(did.as_bytes()),
+            hex::encode(vid),
+            deleted_at
+        );
+        let mac = Self::compute_mac(&self.mac_key, &body);
+        writeln!(self.file, "{body}|{mac}")?;
+        self.file.flush()?;
+        self.file.sync_all()?;
+        self.entries.insert(key, deleted_at.to_owned());
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+struct AttemptWindow {
+    failures: u32,
+    window_started: Instant,
+    locked_until: Option<Instant>,
+}
+
+struct RateLimiter {
+    max_bad_attempts: u32,
+    lockout: Duration,
+    by_did: HashMap<String, AttemptWindow>,
+    by_ip: HashMap<String, AttemptWindow>,
+}
+
+impl RateLimiter {
+    fn new(max_bad_attempts: u32, lockout: Duration) -> Self {
+        Self {
+            max_bad_attempts: max_bad_attempts.max(1),
+            lockout,
+            by_did: HashMap::new(),
+            by_ip: HashMap::new(),
+        }
+    }
+
+    fn check_key(map: &mut HashMap<String, AttemptWindow>, key: &str, now: Instant) -> Option<u64> {
+        let entry = map.get_mut(key)?;
+        if let Some(until) = entry.locked_until {
+            if now < until {
+                return Some((until - now).as_secs().max(1));
+            }
+            map.remove(key);
+        }
+        None
+    }
+
+    fn check_allowed(&mut self, did: &str, ip: &str) -> core::result::Result<(), u64> {
+        let now = Instant::now();
+        if let Some(secs) = Self::check_key(&mut self.by_did, did, now) {
+            return Err(secs);
+        }
+        if let Some(secs) = Self::check_key(&mut self.by_ip, ip, now) {
+            return Err(secs);
+        }
+        Ok(())
+    }
+
+    fn record_bad_attempt(&mut self, did: &str, ip: &str) {
+        let now = Instant::now();
+        for (map, key) in [(&mut self.by_did, did), (&mut self.by_ip, ip)] {
+            let entry = map.entry(key.to_owned()).or_insert_with(|| AttemptWindow {
+                failures: 0,
+                window_started: now,
+                locked_until: None,
+            });
+            if now.duration_since(entry.window_started) >= self.lockout {
+                entry.failures = 0;
+                entry.window_started = now;
+                entry.locked_until = None;
+            }
+            entry.failures = entry.failures.saturating_add(1);
+            if entry.failures >= self.max_bad_attempts {
+                entry.locked_until = Some(now + self.lockout);
+            }
+        }
+    }
+
+    fn clear_did(&mut self, did: &str) {
+        self.by_did.remove(did);
+    }
+}
+
+pub struct RecoveryConfig {
+    pub service_did: String,
+    pub db_path: Option<PathBuf>,
+    pub tombstone_path: PathBuf,
+    pub kek_id: String,
+    pub kek_bytes: Zeroizing<Vec<u8>>,
+    pub max_bad_attempts: u32,
+    pub lockout_secs: u64,
+}
+
+pub struct RecoveryState {
+    service_did: String,
+    ed_key_id: String,
+    kem_key_id: String,
+    ed_signing_key: SigningKey,
+    kem_secret: X25519StaticSecret,
+    service_endpoint: Mutex<String>,
+    crypto: RecoveryCrypto,
+    tombstones: Mutex<TombstoneJournal>,
+    db: Mutex<Connection>,
+    limiter: Mutex<RateLimiter>,
+}
+
+impl RecoveryState {
+    pub fn open(config: RecoveryConfig) -> Result<Arc<Self>> {
+        validate_did(&config.service_did, "service_did")?;
+        let crypto = RecoveryCrypto::new(config.kek_id, config.kek_bytes.to_vec())?;
+        let mut journal = TombstoneJournal::open(&config.tombstone_path, crypto.journal_key())?;
+
+        let conn = match config.db_path.as_deref() {
+            Some(path) if path != Path::new(":memory:") => {
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                Connection::open(path)?
+            }
+            _ => Connection::open_in_memory()?,
+        };
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS recovery_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                ed_seed BLOB NOT NULL,
+                kem_secret BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS recovery_shares (
+                did TEXT NOT NULL,
+                vdevice_id BLOB NOT NULL,
+                mechanism TEXT NOT NULL,
+                fetch_verifier BLOB NOT NULL,
+                kek_key_id TEXT NOT NULL,
+                nonce BLOB NOT NULL,
+                encrypted_share BLOB NOT NULL,
+                created_at TEXT NOT NULL,
+                last_fetched_at TEXT,
+                fetch_count INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (did, vdevice_id)
+            );",
+        )?;
+
+        // Replay every external tombstone onto SQLite BEFORE serving any route.
+        for (did, vid) in journal.entries.keys() {
+            conn.execute(
+                "DELETE FROM recovery_shares WHERE did = ?1 AND vdevice_id = ?2",
+                params![did, vid.as_slice()],
+            )?;
+        }
+        // Fail startup if SQLite contains shares encrypted under a different KEK key_id.
+        let bad_kek: Option<String> = conn
+            .query_row(
+                "SELECT kek_key_id FROM recovery_shares WHERE kek_key_id <> ?1 LIMIT 1",
+                params![crypto.key_id()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(other_id) = bad_kek {
+            return Err(RecoveryError::Config(format!(
+                "database contains shares encrypted with mismatched kek_key_id '{other_id}'"
+            )));
+        }
+        let _ = &mut journal;
+
+        let keys_row: Option<(Vec<u8>, Vec<u8>)> = conn
+            .query_row(
+                "SELECT ed_seed, kem_secret FROM recovery_config WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let (ed_seed, kem_bytes): ([u8; 32], [u8; 32]) = if let Some((ed, kem)) = keys_row {
+            (
+                ed.try_into().map_err(|_| RecoveryError::internal())?,
+                kem.try_into().map_err(|_| RecoveryError::internal())?,
+            )
+        } else {
+            let mut ed = [0u8; 32];
+            let mut kem = [0u8; 32];
+            rand::rngs::OsRng.fill_bytes(&mut ed);
+            rand::rngs::OsRng.fill_bytes(&mut kem);
+            conn.execute(
+                "INSERT INTO recovery_config (id, ed_seed, kem_secret) VALUES (1, ?1, ?2)",
+                params![ed.as_slice(), kem.as_slice()],
+            )?;
+            (ed, kem)
+        };
+
+        let ed_signing_key = SigningKey::from_bytes(&ed_seed);
+        let kem_secret = X25519StaticSecret::from(kem_bytes);
+        let default_endpoint = config
+            .service_did
+            .strip_prefix("did:web:")
+            .map(|h| format!("https://{}", h.replace(':', "/")))
+            .unwrap_or_else(|| "http://127.0.0.1".to_owned());
+
+        let ed_key_id = format!("{}#labyrinth-recovery-1", config.service_did);
+        let kem_key_id = format!("{}#labyrinth_recovery_kem", config.service_did);
+
+        Ok(Arc::new(Self {
+            service_did: config.service_did,
+            ed_key_id,
+            kem_key_id,
+            ed_signing_key,
+            kem_secret,
+            service_endpoint: Mutex::new(default_endpoint),
+            crypto,
+            tombstones: Mutex::new(journal),
+            db: Mutex::new(conn),
+            limiter: Mutex::new(RateLimiter::new(
+                config.max_bad_attempts,
+                Duration::from_secs(config.lockout_secs.max(1)),
+            )),
+        }))
+    }
+
+    pub fn service_did(&self) -> &str {
+        &self.service_did
+    }
+
+    pub fn kem_public_key(&self) -> [u8; 32] {
+        X25519PublicKey::from(&self.kem_secret).to_bytes()
+    }
+
+    pub fn ed_verifying_key(&self) -> ed25519_dalek::VerifyingKey {
+        self.ed_signing_key.verifying_key()
+    }
+
+    pub fn set_service_endpoint(&self, url: impl Into<String>) {
+        *self.service_endpoint.lock().expect("endpoint lock") = url.into();
+    }
+}
+
+/// Running ephemeral or configured `labyrinth-recovery` HTTP server.
+pub struct RecoveryServer {
+    addr: SocketAddr,
+    base_url: String,
+    state: Arc<RecoveryState>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+fn ephemeral_kek_for_did(service_did: &str) -> Zeroizing<Vec<u8>> {
+    let mut h = Sha256::new();
+    h.update(b"catbird.labyrinth-recovery.ephemeral-kek.v1\0");
+    h.update(service_did.as_bytes());
+    Zeroizing::new(h.finalize().to_vec())
+}
+
+impl RecoveryServer {
+    /// Start an ephemeral loopback `labyrinth-recovery` HTTP server on `127.0.0.1:0`.
+    pub async fn start_ephemeral(
+        service_did: impl Into<String>,
+        db_path_or_mem: Option<&Path>,
+        tombstone_path: impl AsRef<Path>,
+    ) -> Result<Self> {
+        let service_did = service_did.into();
+        let kek = ephemeral_kek_for_did(&service_did);
+        Self::start_ephemeral_with_kek(
+            service_did,
+            db_path_or_mem,
+            tombstone_path,
+            "ephemeral-kek-1",
+            kek.to_vec(),
+        )
+        .await
+    }
+
+    /// Start an ephemeral loopback `labyrinth-recovery` server with an explicit KEK.
+    pub async fn start_ephemeral_with_kek(
+        service_did: impl Into<String>,
+        db_path_or_mem: Option<&Path>,
+        tombstone_path: impl AsRef<Path>,
+        kek_id: impl Into<String>,
+        kek_bytes: Vec<u8>,
+    ) -> Result<Self> {
+        let config = RecoveryConfig {
+            service_did: service_did.into(),
+            db_path: db_path_or_mem.map(Path::to_path_buf),
+            tombstone_path: tombstone_path.as_ref().to_path_buf(),
+            kek_id: kek_id.into(),
+            kek_bytes: Zeroizing::new(kek_bytes),
+            max_bad_attempts: MAX_BAD_ATTEMPTS,
+            lockout_secs: DEFAULT_LOCKOUT_SECS,
+        };
+        let state = RecoveryState::open(config)?;
+        Self::serve_on("127.0.0.1:0", state).await
+    }
+
+    pub async fn serve_on(bind_addr: &str, state: Arc<RecoveryState>) -> Result<Self> {
+        let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+        let addr = listener.local_addr()?;
+        let base_url = format!("http://{addr}");
+        state.set_service_endpoint(base_url.clone());
+        let app = router(Arc::clone(&state));
+        let (tx, rx) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+        Ok(Self {
+            addr,
+            base_url,
+            state,
+            shutdown_tx: Some(tx),
+            task: Some(task),
+        })
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn service_did(&self) -> &str {
+        self.state.service_did()
+    }
+
+    pub fn kem_public_key(&self) -> [u8; 32] {
+        self.state.kem_public_key()
+    }
+
+    pub fn state(&self) -> &Arc<RecoveryState> {
+        &self.state
+    }
+
+    pub async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for RecoveryServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+pub fn router(state: Arc<RecoveryState>) -> Router {
+    Router::new()
+        .route("/.well-known/did.json", get(well_known_did))
+        .route(
+            "/xrpc/blue.catbird.labyrinth.getRecoveryShareCapabilities",
+            get(get_capabilities),
+        )
+        .route(
+            "/xrpc/blue.catbird.labyrinth.putRecoveryShare",
+            post(put_recovery_share),
+        )
+        .route(
+            "/xrpc/blue.catbird.labyrinth.getRecoveryShare",
+            post(get_recovery_share),
+        )
+        .route(
+            "/xrpc/blue.catbird.labyrinth.deleteRecoveryShare",
+            post(delete_recovery_share),
+        )
+        .route(
+            "/xrpc/blue.catbird.labyrinth.listRecoveryShares",
+            get(list_recovery_shares),
+        )
+        .with_state(state)
+}
+
+fn now_rfc3339() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+fn extract_did_from_headers(headers: &HeaderMap) -> Result<Option<String>> {
+    let mut found: Option<String> = None;
+    let mut consider = |candidate: String| -> Result<()> {
+        validate_did(&candidate, "caller DID")?;
+        if let Some(prev) = &found
+            && prev != &candidate
+        {
+            return Err(RecoveryError::invalid(
+                "conflicting caller DID across headers",
+            ));
+        }
+        found = Some(candidate);
+        Ok(())
+    };
+
+    for claim_header in ["catbird-labyrinth-write", "catbird-labyrinth-read"] {
+        if let Some(val) = headers.get(claim_header).and_then(|v| v.to_str().ok()) {
+            let raw = URL_SAFE_NO_PAD
+                .decode(val.trim())
+                .or_else(|_| URL_SAFE.decode(val.trim()))
+                .map_err(|_| RecoveryError::invalid("invalid device claim header"))?;
+            let obj: Value = serde_json::from_slice(&raw)
+                .map_err(|_| RecoveryError::invalid("invalid device claim JSON"))?;
+            if let Some(did) = obj.get("did").and_then(|v| v.as_str()) {
+                consider(did.to_owned())?;
+            }
+        }
+    }
+    if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok())
+        && let Some(token) = auth
+            .strip_prefix("Bearer ")
+            .or_else(|| auth.strip_prefix("bearer "))
+        && let Some(payload_b64) = token.trim().split('.').nth(1)
+        && let Ok(raw) = URL_SAFE_NO_PAD
+            .decode(payload_b64)
+            .or_else(|_| URL_SAFE.decode(payload_b64))
+        && let Ok(obj) = serde_json::from_slice::<Value>(&raw)
+        && let Some(did) = obj
+            .get("iss")
+            .or_else(|| obj.get("sub"))
+            .and_then(|v| v.as_str())
+        && is_bare_did(did)
+    {
+        consider(did.to_owned())?;
+    }
+    for header_name in ["x-catbird-did", "x-caller-did"] {
+        if let Some(val) = headers.get(header_name).and_then(|v| v.to_str().ok()) {
+            consider(val.trim().to_owned())?;
+        }
+    }
+    Ok(found)
+}
+
+fn resolve_caller_did(headers: &HeaderMap, body_did: Option<&str>) -> Result<String> {
+    let hdr = extract_did_from_headers(headers)?;
+    match (hdr, body_did) {
+        (Some(h), Some(b)) => {
+            validate_did(b, "did")?;
+            if h != b {
+                return Err(RecoveryError::invalid(
+                    "body did disagrees with authenticated caller header",
+                ));
+            }
+            Ok(h)
+        }
+        (Some(h), None) => Ok(h),
+        (None, Some(b)) => {
+            validate_did(b, "did")?;
+            Ok(b.to_owned())
+        }
+        (None, None) => Err(RecoveryError::invalid("missing caller did")),
+    }
+}
+
+fn client_ip(peer: Option<Extension<ConnectInfo<SocketAddr>>>) -> String {
+    peer.map(|Extension(ConnectInfo(addr))| addr.ip().to_string())
+        .unwrap_or_else(|| "local".to_owned())
+}
+
+async fn well_known_did(State(state): State<Arc<RecoveryState>>) -> Json<Value> {
+    let mut ed_mk = Vec::with_capacity(34);
+    ed_mk.extend_from_slice(&[0xed, 0x01]);
+    ed_mk.extend_from_slice(state.ed_verifying_key().as_bytes());
+    let ed_multibase = multibase::encode(multibase::Base::Base58Btc, ed_mk);
+
+    let mut x_mk = Vec::with_capacity(34);
+    x_mk.extend_from_slice(&[0xec, 0x01]);
+    x_mk.extend_from_slice(&state.kem_public_key());
+    let x_multibase = multibase::encode(multibase::Base::Base58Btc, x_mk);
+
+    let endpoint = state
+        .service_endpoint
+        .lock()
+        .expect("endpoint lock")
+        .clone();
+    Json(json!({
+        "@context": ["https://www.w3.org/ns/did/v1"],
+        "id": state.service_did,
+        "verificationMethod": [
+            {
+                "id": state.ed_key_id,
+                "type": "Multikey",
+                "controller": state.service_did,
+                "publicKeyMultibase": ed_multibase,
+            },
+            {
+                "id": state.kem_key_id,
+                "type": "Multikey",
+                "controller": state.service_did,
+                "publicKeyMultibase": x_multibase,
+            }
+        ],
+        "assertionMethod": [state.ed_key_id],
+        "keyAgreement": [state.kem_key_id],
+        "service": [{
+            "id": "#labyrinth_recovery",
+            "type": "LabyrinthRecovery",
+            "serviceEndpoint": endpoint,
+        }]
+    }))
+}
+
+async fn get_capabilities(State(state): State<Arc<RecoveryState>>) -> Json<Value> {
+    Json(json!({
+        "supported": true,
+        "version": 1,
+        "hpkeSuite": HPKE_SUITE,
+        "keyId": state.crypto.key_id(),
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PutShareIn {
+    #[serde(default)]
+    did: Option<String>,
+    vdevice_id: AtBytes,
+    share: AtBytes,
+    fetch_verifier: AtBytes,
+    mechanism: String,
+}
+
+async fn put_recovery_share(
+    State(state): State<Arc<RecoveryState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>> {
+    let input: PutShareIn =
+        serde_json::from_slice(&body).map_err(|e| RecoveryError::invalid(e.to_string()))?;
+    let did = resolve_caller_did(&headers, input.did.as_deref())?;
+    let vid = fixed::<16>(&input.vdevice_id.0, "vdeviceId")?;
+    let share = Zeroizing::new(fixed::<32>(&input.share.0, "share")?);
+    let verifier = fixed::<32>(&input.fetch_verifier.0, "fetchVerifier")?;
+    if !matches!(input.mechanism.as_str(), "code" | "passkey") {
+        return Err(RecoveryError::invalid("mechanism must be code or passkey"));
+    }
+
+    {
+        let tombstones = state
+            .tombstones
+            .lock()
+            .map_err(|_| RecoveryError::internal())?;
+        if tombstones.contains(&did, &vid) {
+            return Err(RecoveryError::conflict(
+                "RecoveryShareConflict",
+                "recovery share was deleted",
+            ));
+        }
+    }
+
+    let (kek_id, nonce, ciphertext) = state.crypto.encrypt_share(&did, &vid, &share)?;
+    let now = now_rfc3339();
+
+    let mut conn = state.db.lock().map_err(|_| RecoveryError::internal())?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    struct ExistingShareRow {
+        verifier: Vec<u8>,
+        ciphertext: Vec<u8>,
+        kek_key_id: String,
+        nonce: Vec<u8>,
+        mechanism: String,
+        created_at: String,
+    }
+    let existing: Option<ExistingShareRow> = tx
+        .query_row(
+            "SELECT fetch_verifier, encrypted_share, kek_key_id, nonce, mechanism, created_at
+             FROM recovery_shares WHERE did = ?1 AND vdevice_id = ?2",
+            params![&did, vid.as_slice()],
+            |row| {
+                Ok(ExistingShareRow {
+                    verifier: row.get(0)?,
+                    ciphertext: row.get(1)?,
+                    kek_key_id: row.get(2)?,
+                    nonce: row.get(3)?,
+                    mechanism: row.get(4)?,
+                    created_at: row.get(5)?,
+                })
+            },
+        )
+        .optional()?;
+    if let Some(ex) = existing {
+        let ex_share =
+            state
+                .crypto
+                .decrypt_share(&did, &vid, &ex.kek_key_id, &ex.nonce, &ex.ciphertext)?;
+        let same_verifier = bool::from(ex.verifier.as_slice().ct_eq(&verifier));
+        let same_share = bool::from(ex_share.as_slice().ct_eq(&share[..]));
+        if same_verifier && same_share && ex.mechanism == input.mechanism {
+            tx.commit()?;
+            return Ok(Json(json!({
+                "vdeviceId": AtBytes(vid.to_vec()),
+                "createdAt": ex.created_at,
+            })));
+        }
+        return Err(RecoveryError::conflict(
+            "RecoveryShareConflict",
+            "a different recovery share is already stored for this vdeviceId",
+        ));
+    }
+
+    let count: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM recovery_shares WHERE did = ?1",
+        params![&did],
+        |row| row.get(0),
+    )?;
+    if count as usize >= MAX_SHARES_PER_DID {
+        return Err(RecoveryError::api(
+            StatusCode::TOO_MANY_REQUESTS,
+            "RecoveryShareLimitReached",
+            "maximum live recovery shares per account reached",
+        ));
+    }
+
+    tx.execute(
+        "INSERT INTO recovery_shares
+            (did, vdevice_id, mechanism, fetch_verifier, kek_key_id, nonce, encrypted_share, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            &did,
+            vid.as_slice(),
+            &input.mechanism,
+            verifier.as_slice(),
+            &kek_id,
+            nonce.as_slice(),
+            ciphertext.as_slice(),
+            &now,
+        ],
+    )?;
+    tx.commit()?;
+
+    Ok(Json(json!({
+        "vdeviceId": AtBytes(vid.to_vec()),
+        "createdAt": now,
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct GetShareIn {
+    #[serde(default)]
+    did: Option<String>,
+    vdevice_id: AtBytes,
+    fetch_token: AtBytes,
+    recipient_public_key: AtBytes,
+    #[serde(default)]
+    purpose: Option<String>,
+}
+
+async fn get_recovery_share(
+    State(state): State<Arc<RecoveryState>>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>> {
+    let input: GetShareIn =
+        serde_json::from_slice(&body).map_err(|e| RecoveryError::invalid(e.to_string()))?;
+    let did = resolve_caller_did(&headers, input.did.as_deref())?;
+    let vid = fixed::<16>(&input.vdevice_id.0, "vdeviceId")?;
+    let token = Zeroizing::new(fixed::<32>(&input.fetch_token.0, "fetchToken")?);
+    let recipient_key = fixed::<32>(&input.recipient_public_key.0, "recipientPublicKey")?;
+    if input
+        .purpose
+        .as_deref()
+        .is_some_and(|p| !matches!(p, "restore" | "verify"))
+    {
+        return Err(RecoveryError::invalid("purpose must be restore or verify"));
+    }
+
+    let ip = client_ip(peer);
+    {
+        let mut limiter = state
+            .limiter
+            .lock()
+            .map_err(|_| RecoveryError::internal())?;
+        if let Err(retry_after) = limiter.check_allowed(&did, &ip) {
+            return Err(RecoveryError::rate_limited(retry_after));
+        }
+    }
+
+    {
+        let tombstones = state
+            .tombstones
+            .lock()
+            .map_err(|_| RecoveryError::internal())?;
+        if tombstones.contains(&did, &vid) {
+            return Err(RecoveryError::unavailable());
+        }
+    }
+
+    let mut conn = state.db.lock().map_err(|_| RecoveryError::internal())?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    struct StoredShareRow {
+        verifier: Vec<u8>,
+        kek_key_id: String,
+        nonce: Vec<u8>,
+        ciphertext: Vec<u8>,
+    }
+    let row: Option<StoredShareRow> = tx
+        .query_row(
+            "SELECT fetch_verifier, kek_key_id, nonce, encrypted_share
+             FROM recovery_shares WHERE did = ?1 AND vdevice_id = ?2",
+            params![&did, vid.as_slice()],
+            |row| {
+                Ok(StoredShareRow {
+                    verifier: row.get(0)?,
+                    kek_key_id: row.get(1)?,
+                    nonce: row.get(2)?,
+                    ciphertext: row.get(3)?,
+                })
+            },
+        )
+        .optional()?;
+    let supplied = fetch_verifier(&did, &vid, &token);
+    let matched = row
+        .as_ref()
+        .is_some_and(|r| verifier_matches(&r.verifier, &supplied));
+    if !matched {
+        tx.commit()?;
+        let mut limiter = state
+            .limiter
+            .lock()
+            .map_err(|_| RecoveryError::internal())?;
+        limiter.record_bad_attempt(&did, &ip);
+        return Err(RecoveryError::unavailable());
+    }
+
+    let matched_row = row.expect("matched row");
+    let share = state.crypto.decrypt_share(
+        &did,
+        &vid,
+        &matched_row.kek_key_id,
+        &matched_row.nonce,
+        &matched_row.ciphertext,
+    )?;
+    let (enc, sealed) = seal_to_ephemeral_key(&did, &vid, &recipient_key, &share)?;
+
+    let now = now_rfc3339();
+    if input.purpose.as_deref() != Some("verify") {
+        tx.execute(
+            "UPDATE recovery_shares SET fetch_count = fetch_count + 1, last_fetched_at = ?3
+             WHERE did = ?1 AND vdevice_id = ?2",
+            params![&did, vid.as_slice(), &now],
+        )?;
+    }
+    tx.commit()?;
+
+    // Re-check tombstone under lock before returning decrypted/sealed share.
+    {
+        let tombstones = state
+            .tombstones
+            .lock()
+            .map_err(|_| RecoveryError::internal())?;
+        if tombstones.contains(&did, &vid) {
+            return Err(RecoveryError::unavailable());
+        }
+    }
+    {
+        let mut limiter = state
+            .limiter
+            .lock()
+            .map_err(|_| RecoveryError::internal())?;
+        limiter.clear_did(&did);
+    }
+
+    Ok(Json(json!({
+        "vdeviceId": AtBytes(vid.to_vec()),
+        "enc": AtBytes(enc.to_vec()),
+        "sealedShare": AtBytes(sealed.to_vec()),
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DeleteShareIn {
+    #[serde(default)]
+    did: Option<String>,
+    vdevice_id: AtBytes,
+}
+
+async fn delete_recovery_share(
+    State(state): State<Arc<RecoveryState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>> {
+    let input: DeleteShareIn =
+        serde_json::from_slice(&body).map_err(|e| RecoveryError::invalid(e.to_string()))?;
+    let did = resolve_caller_did(&headers, input.did.as_deref())?;
+    let vid = fixed::<16>(&input.vdevice_id.0, "vdeviceId")?;
+
+    // Check tombstone first (idempotent delete).
+    {
+        let tombstones = state
+            .tombstones
+            .lock()
+            .map_err(|_| RecoveryError::internal())?;
+        if let Some(deleted_at) = tombstones.get(&did, &vid) {
+            return Ok(Json(json!({
+                "vdeviceId": AtBytes(vid.to_vec()),
+                "deletedAt": deleted_at,
+            })));
+        }
+    }
+
+    let conn = state.db.lock().map_err(|_| RecoveryError::internal())?;
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM recovery_shares WHERE did = ?1 AND vdevice_id = ?2",
+            params![&did, vid.as_slice()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if exists.is_none() {
+        return Err(RecoveryError::not_found(
+            "RecoveryShareNotFound",
+            "recovery share not found",
+        ));
+    }
+
+    let deleted_at = now_rfc3339();
+    // Critical ordering: fsync external tombstone file BEFORE wiping SQLite ciphertext!
+    {
+        let mut tombstones = state
+            .tombstones
+            .lock()
+            .map_err(|_| RecoveryError::internal())?;
+        tombstones.record_and_fsync(&did, &vid, &deleted_at)?;
+    }
+    conn.execute(
+        "DELETE FROM recovery_shares WHERE did = ?1 AND vdevice_id = ?2",
+        params![&did, vid.as_slice()],
+    )?;
+
+    Ok(Json(json!({
+        "vdeviceId": AtBytes(vid.to_vec()),
+        "deletedAt": deleted_at,
+    })))
+}
+
+fn parse_query_params(raw: Option<&str>) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Some(q) = raw else { return map };
+    for pair in q.split('&').filter(|s| !s.is_empty()) {
+        if let Some((k, v)) = pair.split_once('=') {
+            map.insert(percent_decode(k), percent_decode(v));
+        } else {
+            map.insert(percent_decode(pair), String::new());
+        }
+    }
+    map
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+async fn list_recovery_shares(
+    State(state): State<Arc<RecoveryState>>,
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+) -> Result<Json<Value>> {
+    let params_map = parse_query_params(q.as_deref());
+    let did = resolve_caller_did(&headers, params_map.get("did").map(String::as_str))?;
+    let limit = params_map
+        .get("limit")
+        .map(|s| {
+            s.parse::<usize>()
+                .map_err(|_| RecoveryError::invalid("invalid limit"))
+        })
+        .transpose()?
+        .unwrap_or(50)
+        .clamp(1, 100);
+    let cursor_vid: Option<Vec<u8>> = params_map
+        .get("cursor")
+        .map(|c| hex::decode(c.trim()).map_err(|_| RecoveryError::invalid("invalid cursor")))
+        .transpose()?;
+
+    let tombstones = state
+        .tombstones
+        .lock()
+        .map_err(|_| RecoveryError::internal())?;
+    let conn = state.db.lock().map_err(|_| RecoveryError::internal())?;
+    let mut stmt = conn.prepare(
+        "SELECT vdevice_id, mechanism, created_at, fetch_count, last_fetched_at
+         FROM recovery_shares
+         WHERE did = ?1 AND (?2 IS NULL OR vdevice_id > ?2)
+         ORDER BY vdevice_id ASC
+         LIMIT ?3",
+    )?;
+    struct ListShareRow {
+        vid: Vec<u8>,
+        mechanism: String,
+        created_at: String,
+        fetch_count: i64,
+        last_fetched_at: Option<String>,
+    }
+    let rows: Vec<ListShareRow> = stmt
+        .query_map(
+            params![&did, cursor_vid.as_deref(), (limit + 1) as i64],
+            |row| {
+                Ok(ListShareRow {
+                    vid: row.get(0)?,
+                    mechanism: row.get(1)?,
+                    created_at: row.get(2)?,
+                    fetch_count: row.get(3)?,
+                    last_fetched_at: row.get(4)?,
+                })
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut shares = Vec::new();
+    let mut next_cursor: Option<String> = None;
+    for row in rows {
+        if let Ok(vid) = <[u8; 16]>::try_from(row.vid.as_slice())
+            && tombstones.contains(&did, &vid)
+        {
+            continue;
+        }
+        if shares.len() == limit {
+            next_cursor = shares
+                .last()
+                .and_then(|v: &Value| v.get("vdeviceId"))
+                .and_then(|b| b.get("$bytes"))
+                .and_then(|s| s.as_str())
+                .and_then(|s| STANDARD_NO_PAD.decode(s).ok())
+                .map(hex::encode);
+            break;
+        }
+        let mut item = json!({
+            "vdeviceId": AtBytes(row.vid),
+            "mechanism": row.mechanism,
+            "createdAt": row.created_at,
+            "fetchCount": row.fetch_count,
+        });
+        if let Some(last) = row.last_fetched_at {
+            item["lastFetchedAt"] = json!(last);
+        }
+        shares.push(item);
+    }
+
+    let mut out = json!({ "shares": shares });
+    if let Some(c) = next_cursor {
+        out["cursor"] = json!(c);
+    }
+    Ok(Json(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hpke_rs_libcrux::HpkeLibcrux;
+
+    const ALICE_DID: &str = "did:plc:alicerecovery0000000000000";
+
+    #[tokio::test]
+    async fn recovery_round_trip_hpke_tombstone_permanence_and_rate_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("recovery.db");
+        let backup_db_path = dir.path().join("recovery.backup.db");
+        let tombstone_path = dir.path().join("tombstones.log");
+
+        let server = RecoveryServer::start_ephemeral(
+            "did:web:recovery.catbird.test",
+            Some(&db_path),
+            &tombstone_path,
+        )
+        .await
+        .unwrap();
+        let client = reqwest::Client::new();
+        let base = server.base_url().to_owned();
+
+        // 1. /.well-known/did.json + capabilities
+        let did_doc: Value = client
+            .get(format!("{base}/.well-known/did.json"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(did_doc["id"], "did:web:recovery.catbird.test");
+        let caps: Value = client
+            .get(format!(
+                "{base}/xrpc/blue.catbird.labyrinth.getRecoveryShareCapabilities"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(caps["supported"], true);
+        assert_eq!(caps["version"], 1);
+        assert_eq!(caps["hpkeSuite"], HPKE_SUITE);
+
+        // 2. putRecoveryShare + getRecoveryShare + HPKE unseal (using HpkeLibcrux like catbird-mls!)
+        let vid = [0x12u8; 16];
+        let share = [0x99u8; 32];
+        let token = [0x44u8; 32];
+        let verifier = fetch_verifier(ALICE_DID, &vid, &token);
+
+        let put_res = client
+            .post(format!(
+                "{base}/xrpc/blue.catbird.labyrinth.putRecoveryShare"
+            ))
+            .json(&json!({
+                "did": ALICE_DID,
+                "vdeviceId": AtBytes(vid.to_vec()),
+                "share": AtBytes(share.to_vec()),
+                "fetchVerifier": AtBytes(verifier.to_vec()),
+                "mechanism": "code",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put_res.status(), StatusCode::OK);
+
+        // listRecoveryShares shows the stored share
+        let list_res: Value = client
+            .get(format!(
+                "{base}/xrpc/blue.catbird.labyrinth.listRecoveryShares?did={ALICE_DID}"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(list_res["shares"].as_array().unwrap().len(), 1);
+
+        // Snapshot DB BEFORE deletion to simulate restoring an old SQL backup!
+        drop(server.state().db.lock().unwrap());
+        std::fs::copy(&db_path, &backup_db_path).unwrap();
+
+        // getRecoveryShare & HPKE unseal
+        let mut hpke = Hpke::<HpkeLibcrux>::new(
+            Mode::Base,
+            KemAlgorithm::DhKem25519,
+            KdfAlgorithm::HkdfSha256,
+            AeadAlgorithm::Aes256Gcm,
+        );
+        let (eph_sk, eph_pk) = hpke.generate_key_pair().unwrap().into_keys();
+        let get_res = client
+            .post(format!(
+                "{base}/xrpc/blue.catbird.labyrinth.getRecoveryShare"
+            ))
+            .json(&json!({
+                "did": ALICE_DID,
+                "vdeviceId": AtBytes(vid.to_vec()),
+                "fetchToken": AtBytes(token.to_vec()),
+                "recipientPublicKey": AtBytes(eph_pk.as_slice().to_vec()),
+                "purpose": "restore",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get_res.status(), StatusCode::OK);
+        let get_body: Value = get_res.json().await.unwrap();
+        let enc: AtBytes = serde_json::from_value(get_body["enc"].clone()).unwrap();
+        let sealed: AtBytes = serde_json::from_value(get_body["sealedShare"].clone()).unwrap();
+        let mut aad = Vec::new();
+        aad.extend_from_slice(ALICE_DID.as_bytes());
+        aad.push(0);
+        aad.extend_from_slice(&vid);
+        let unsealed = hpke
+            .open(
+                &enc.0, &eph_sk, HPKE_INFO, &aad, &sealed.0, None, None, None,
+            )
+            .unwrap();
+        assert_eq!(unsealed.as_slice(), &share);
+
+        // 3. Delete share -> fsyncs external tombstone file BEFORE wiping SQLite
+        let del_res = client
+            .post(format!(
+                "{base}/xrpc/blue.catbird.labyrinth.deleteRecoveryShare"
+            ))
+            .json(&json!({
+                "did": ALICE_DID,
+                "vdeviceId": AtBytes(vid.to_vec()),
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_res.status(), StatusCode::OK);
+
+        // Re-putting a deleted share fails with 409 Conflict.
+        let reput = client
+            .post(format!(
+                "{base}/xrpc/blue.catbird.labyrinth.putRecoveryShare"
+            ))
+            .json(&json!({
+                "did": ALICE_DID,
+                "vdeviceId": AtBytes(vid.to_vec()),
+                "share": AtBytes(share.to_vec()),
+                "fetchVerifier": AtBytes(verifier.to_vec()),
+                "mechanism": "code",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reput.status(), StatusCode::CONFLICT);
+
+        server.shutdown().await;
+
+        // 4. Restore old SQLite backup over db_path and restart!
+        // Tombstone replay on startup MUST prevent the deleted share from resurrecting!
+        std::fs::copy(&backup_db_path, &db_path).unwrap();
+        let restarted = RecoveryServer::start_ephemeral(
+            "did:web:recovery.catbird.test",
+            Some(&db_path),
+            &tombstone_path,
+        )
+        .await
+        .unwrap();
+        let rbase = restarted.base_url().to_owned();
+
+        let get_after_restore = client
+            .post(format!(
+                "{rbase}/xrpc/blue.catbird.labyrinth.getRecoveryShare"
+            ))
+            .json(&json!({
+                "did": ALICE_DID,
+                "vdeviceId": AtBytes(vid.to_vec()),
+                "fetchToken": AtBytes(token.to_vec()),
+                "recipientPublicKey": AtBytes(eph_pk.as_slice().to_vec()),
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get_after_restore.status(), StatusCode::NOT_FOUND);
+
+        let list_after_restore: Value = client
+            .get(format!(
+                "{rbase}/xrpc/blue.catbird.labyrinth.listRecoveryShares?did={ALICE_DID}"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(list_after_restore["shares"].as_array().unwrap().is_empty());
+
+        // 5. Rate-limit lockout after MAX_BAD_ATTEMPTS wrong fetchVerifier probes
+        let vid2 = [0x34u8; 16];
+        let share2 = [0x77u8; 32];
+        let good_token = [0x55u8; 32];
+        let bad_token = [0x01u8; 32];
+        let verifier2 = fetch_verifier(ALICE_DID, &vid2, &good_token);
+        let put2 = client
+            .post(format!(
+                "{rbase}/xrpc/blue.catbird.labyrinth.putRecoveryShare"
+            ))
+            .json(&json!({
+                "did": ALICE_DID,
+                "vdeviceId": AtBytes(vid2.to_vec()),
+                "share": AtBytes(share2.to_vec()),
+                "fetchVerifier": AtBytes(verifier2.to_vec()),
+                "mechanism": "code",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put2.status(), StatusCode::OK);
+
+        for _ in 0..MAX_BAD_ATTEMPTS {
+            let bad = client
+                .post(format!(
+                    "{rbase}/xrpc/blue.catbird.labyrinth.getRecoveryShare"
+                ))
+                .json(&json!({
+                    "did": ALICE_DID,
+                    "vdeviceId": AtBytes(vid2.to_vec()),
+                    "fetchToken": AtBytes(bad_token.to_vec()),
+                    "recipientPublicKey": AtBytes(eph_pk.as_slice().to_vec()),
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(bad.status(), StatusCode::NOT_FOUND);
+        }
+
+        // Next attempt (even with valid token!) is locked out with 429 RateLimited.
+        let locked = client
+            .post(format!(
+                "{rbase}/xrpc/blue.catbird.labyrinth.getRecoveryShare"
+            ))
+            .json(&json!({
+                "did": ALICE_DID,
+                "vdeviceId": AtBytes(vid2.to_vec()),
+                "fetchToken": AtBytes(good_token.to_vec()),
+                "recipientPublicKey": AtBytes(eph_pk.as_slice().to_vec()),
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(locked.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(locked.headers().contains_key(RETRY_AFTER));
+
+        restarted.shutdown().await;
+    }
+}

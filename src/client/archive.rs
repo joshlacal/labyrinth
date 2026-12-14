@@ -172,6 +172,143 @@ impl Labyrinth {
         self.rearchive_messages_before_leave_inner(thread_id).await
     }
 
+    /// Periodic / epoch-boundary rollup checkpoint (`CB-45`): archive verified
+    /// loaded messages from `thread_id` into `ownerBatch` records in the
+    /// personal mailbox Space, idempotent on already-checkpointed `message_id`s.
+    /// Returns how many new messages were archived.
+    pub async fn checkpoint_thread_to_owner_mailbox(&mut self, thread_id: &str) -> Result<usize> {
+        self.sync_epochs_for_archive().await?;
+        if self
+            .owner_outbox
+            .values()
+            .flatten()
+            .any(|item| item.epoch_seq != self.latest)
+        {
+            return Err(Error::WrongEpoch);
+        }
+
+        let mut h = ThreadHistory {
+            space_readable: true,
+            ..ThreadHistory::default()
+        };
+        self.seed_store_writer_floors();
+        let batches = self.readable_quarantined(
+            &mut h,
+            self.b
+                .threads
+                .list_batches_quarantined(thread_id, None, TimeRange::ALL)
+                .await,
+        )?;
+        let owner_batches = self
+            .b
+            .mailbox
+            .list_owner_batches(thread_id, TimeRange::ALL)
+            .await?;
+        self.sync_store_writer_floors()?;
+        let receipts_required = self
+            .compute_receipts_required(thread_id, &batches, &owner_batches)
+            .await?;
+        self.open_batches(
+            thread_id,
+            batches,
+            &|_, _| true,
+            None,
+            &mut h,
+            false,
+            receipts_required,
+        )
+        .await?;
+        let mut owner = ThreadHistory::default();
+        let tombstones = self
+            .open_owner_batches(
+                thread_id,
+                owner_batches,
+                &|_, _| true,
+                None,
+                &mut owner,
+                receipts_required,
+            )
+            .await?;
+
+        let mut unsent: BTreeMap<(String, String), u64> = BTreeMap::new();
+        for m in &owner.messages {
+            let Some(sender) = m.sender.as_deref() else {
+                continue;
+            };
+            let redacted = h
+                .redacted
+                .iter()
+                .any(|r| r.message_id == m.message_id && r.sender == sender);
+            let tombstoned = tombstones.iter().any(|(id, author)| {
+                *id == m.message_id && author.as_deref().is_none_or(|a| a == sender)
+            });
+            if redacted && !tombstoned {
+                unsent
+                    .entry((m.message_id.clone(), sender.to_owned()))
+                    .or_insert(m.timestamp);
+            }
+        }
+        let mut checkpointed_ids: HashSet<String> = owner
+            .messages
+            .iter()
+            .map(|m| m.message_id.clone())
+            .collect();
+        h.messages.append(&mut owner.messages);
+        finish(&mut h, &tombstones);
+
+        let epoch = self.epoch_secret(self.latest).await?;
+        for ((message_id, sender), timestamp) in &unsent {
+            let tombstone = seal_owner_tombstone(
+                epoch.root(),
+                epoch.seq,
+                thread_id,
+                message_id,
+                *timestamp,
+                Some(sender),
+            )?;
+            self.queue_owner(thread_id, tombstone).await?;
+        }
+        let mut n = 0;
+        for m in h.messages {
+            if !checkpointed_ids.insert(m.message_id.clone()) {
+                continue;
+            }
+            let sealed = match (&m.archived_receipt, &m.frame_nonce, m.sender.as_deref()) {
+                (Some(receipt), Some(frame_nonce), _) => seal_owner_committed(
+                    epoch.root(),
+                    epoch.seq,
+                    thread_id,
+                    &m.message_id,
+                    m.timestamp,
+                    frame_nonce,
+                    &m.frame,
+                    receipt,
+                )?,
+                (_, _, Some(author)) if author.starts_with("did:") => seal_owner_attributed(
+                    epoch.root(),
+                    epoch.seq,
+                    thread_id,
+                    &m.message_id,
+                    m.timestamp,
+                    author,
+                    &m.frame,
+                )?,
+                _ => seal_owner(
+                    epoch.root(),
+                    epoch.seq,
+                    thread_id,
+                    &m.message_id,
+                    m.timestamp,
+                    &m.frame,
+                )?,
+            };
+            self.queue_owner(thread_id, sealed).await?;
+            n += 1;
+        }
+        self.flush_owner(thread_id).await?;
+        Ok(n)
+    }
+
     /// `Gate 5`: before leaving a conversation Space, flush pending writes,
     /// re-archive all readable messages (preserving `I13` committed frames
     /// and sequencer receipts) and own encrypted attachments into the

@@ -16,9 +16,9 @@ This page says what Labyrinth is meant to protect, against whom, and what it lea
 
 | Adversary | Assumed able to | Labyrinth's answer |
 |---|---|---|
-| A **Space host** (a PDS storing a mailbox or a conversation Space) | read every record it stores, withhold or replay records, serve stale data, plant records | Everything secret is encrypted and authenticated. Readers verify signatures, MACs and CIDs before trusting bytes; each device pins the newest writer revision it has seen and fails with `WriterRollback` on an older one. |
-| **mls-ds** | see directory and sequencing metadata, refuse service, sign receipts | It stores no Labyrinth content. It cannot substitute an account's keys alone, because readers require the public PDS copy to agree ([CB-28], [CB-29]). |
-| **One directory source** (a PDS or mls-ds) | publish a different or older epoch head | `CompositeDirectory` requires exact agreement between the public PDS and mls-ds. Disagreement fails as `DirectoryFork`; a head in only one source fails as `DirectoryIncomplete`. |
+| A **Space host** (a PDS or `atproto-spacesd` storing a mailbox or a writer's conversation shard) | read every record it stores, withhold or replay records, serve stale data, plant records | Everything secret is encrypted and authenticated. Readers verify signatures, MACs and CIDs before trusting bytes; each device pins the newest writer revision it has seen and fails with `WriterRollback` on an older one. Missing shards trigger `missing_receipt_seqs` + `ownerBatch` gap rescue (`CB-45`). |
+| **mls-ds** | see MLS delivery metadata, refuse service, sign `I13` receipts | It stores zero Labyrinth content, directory heads, Spaces, or recovery shares (`CB-44`–`CB-48`). Archived `SequencerReceiptKeyBinding` and `MemberDeviceKeyBinding` entries let cold restore verify historical receipts offline even if `mls-ds` is dead or retired (`CB-44`). |
+| **One directory source** (a PDS or `#labyrinth_witness`) | publish a different or older epoch head or custodian binding | `CompositeDirectory` requires exact agreement between the public PDS and `labyrinth-witness` for peers, enrollment, and rotation. Disagreement fails as `DirectoryFork`; a head in only one source fails as `DirectoryIncomplete`. Cold restore tolerates an unreachable witness via `load_own_epoch_chain_offline_tolerant` (`CB-47`). |
 | A **removed device or member** | keep everything it had before removal | It keeps what it already decrypted. It cannot open epochs or MEKs created after its removal. |
 | A **future quantum computer** | break X25519 and Ristretto255 discrete logs on recorded traffic | Every secret-bearing step uses a hybrid X25519 + ML-KEM-768 construction (`I16`, SPEC §10). |
 
@@ -58,13 +58,17 @@ Encryption hides content, not everything. This is what each party can observe.
 
 **The public PDS repo.** Publishing `mailboxKeys` reveals that the account uses Labyrinth and when it rotates epochs ([CB-19]).
 
-**mls-ds.** As the MLS delivery service it already sees each conversation's full membership and device list, the sender DID and device of every MLS message, exact server timestamps and ciphertext sizes. For Labyrinth it adds the epoch-head chain, the account's chat-device key history and each conversation's per-leaf join and removal history. As the authority of the conversation Spaces it sequences, it sees each writer's repository heads, and any records written through its own Space host (encrypted, with the metadata listed above). For version-3 recovery codes it stores one encrypted 32-byte share per recovery method and records when each is fetched. The share opens nothing without the recovery code.
+**mls-ds.** As the MLS delivery service it sees each conversation's MLS membership, encrypted MLS traffic, exact server timestamps, and the blinded `archiveCommitment` values it signs in `I13` receipts. It sees zero Labyrinth records, zero epoch heads, zero Space blobs, and zero recovery shares.
+
+**`labyrinth-witness` (`#labyrinth_witness`).** Sees each account's public `EpochPublic` head chain and witnessed `RecoveryCustodianBinding` records (no message content or private keys).
+
+**`labyrinth-recovery` (`#labyrinth_recovery`).** For version-3 recovery codes it stores one KEK-encrypted 32-byte share per recovery method, rate-limits wrong `fetchVerifier` attempts, and records deletions in an fsynced external tombstone file. The share opens nothing without the recovery code.
 
 ## Residual limitations
 
 These are known, documented and not yet solved.
 
-- **Hidden newer epochs.** A backend that controls *both* the mailbox and the directory can hide newer epochs from a device (SPEC §10, inherited from the paper). Truncation is detected only while the directory is independent of the mailbox store ([CB-28]); `CompositeDirectory` means the mailbox host would have to collude with a second, separately operated directory.
+- **Hidden newer epochs.** A backend that controls *both* the mailbox and `#labyrinth_witness` can hide newer epochs from a device (SPEC §10, inherited from the paper). Truncation is detected only while the witness is independent of the mailbox store ([CB-28]); `CompositeDirectory` means the mailbox host would have to collude with `labyrinth-witness`.
 - **First contact.** The first time a device sees a peer, it trusts the head both directory sources agree on. Pins are per device and are not restored, so a restored device repeats first contact ([CB-29]). The long-term fix, carrying the latest heads inside MLS-authenticated group state, is not implemented.
 - **Removed devices and old messages.** A message signed by a chat device that was later removed still verifies if the sequencer's signed receipt orders it before the removal ([CB-27]). A conversation with no resolvable receipt key falls back to sender timestamps, which do not establish that boundary.
 - **Legacy owner records.** Owner records of versions 0–4, as in the paper, authenticate the thread and epoch but not the message ID or timestamp. Labyrinth writes version 5, which binds both ([CB-37]).
