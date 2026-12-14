@@ -1,0 +1,87 @@
+{
+  "lexicon": 1,
+  "id": "blue.catbird.partridge.getRecoveryShare",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Private Catbird surface (blue.catbird.partridge.*), not an ATProto or community-ratified lexicon. Fetch the erasable recovery share of one recovery method so a restoring device can open the recovery bundle. It is a procedure only so that fetchToken travels in the request body, never in a URL; it changes no share. The response never contains the share in the clear: the service seals it to recipientPublicKey (1216 bytes: X25519(32) || ML-KEM-768 ek(1184)), a fresh ephemeral hybrid PQ keypair the caller generates for this request and discards afterwards, using HYBRID_MLKEM768_X25519_HKDF_SHA256_AES_256_GCM (HKDF-SHA256 salt = UTF8('catbird.partridge.recovery_share.seal.v2'), info = UTF8('catbird.partridge.recovery_share.seal.v2:') || pk_x || sha256(ek) || eph_pk || kem_ct, AES-256-GCM nonce = 0^12, aad = UTF8(did) || 0x00 || vdeviceId, Rule I16). The service records no idempotency response for this method. The caller may be a pending or active chat device of the DID; a bound Partridge device is not required, because restore runs before the new device has one. Only shares of the caller's own DID are reachable. Every successful fetch is recorded as an event visible through listRecoveryShareEvents. Failed attempts are throttled per requesting device and per network origin; a caller that presents the correct fetchToken is not refused because of other callers' failed attempts. An unknown vdeviceId and a wrong fetchToken return the same error. Common errors: NotAuthorized, AccountSessionExpired, DeviceRevoked, RateLimited, InvalidRequest, PayloadTooLarge.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "vdeviceId",
+            "fetchToken",
+            "recipientPublicKey"
+          ],
+          "properties": {
+            "vdeviceId": {
+              "type": "bytes",
+              "minLength": 16,
+              "maxLength": 16,
+              "description": "Recovery bundle (virtual device) id: the 16-byte vid derived from the recovery code, equal to the bundle's record key in hex."
+            },
+            "fetchToken": {
+              "type": "bytes",
+              "minLength": 32,
+              "maxLength": 32,
+              "description": "The 32-byte fetch token derived from the recovery code. It is independent of the code-derived bundle key."
+            },
+            "recipientPublicKey": {
+              "type": "bytes",
+              "minLength": 1216,
+              "maxLength": 1216,
+              "description": "Fresh single-use hybrid PQ public key (1216 bytes: X25519(32) || ML-KEM-768 ek(1184)) the share is sealed to."
+            },
+            "purpose": {
+              "type": "string",
+              "maxLength": 32,
+              "knownValues": [
+                "restore",
+                "verify"
+              ],
+              "description": "restore (the default) for a device recovering the account. verify is the storing device's single uncounted read-back within ten minutes after putRecoveryShare; the service honours it only once for the active device that stored this share and records it as a verify event. Later or other-device reads are recorded and counted as restore fetches even when purpose is verify."
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "vdeviceId",
+            "enc",
+            "sealedShare"
+          ],
+          "properties": {
+            "vdeviceId": {
+              "type": "bytes",
+              "minLength": 16,
+              "maxLength": 16,
+              "description": "Recovery bundle (virtual device) id: the 16-byte vid derived from the recovery code, equal to the bundle's record key in hex."
+            },
+            "enc": {
+              "type": "bytes",
+              "minLength": 1120,
+              "maxLength": 1120,
+              "description": "Hybrid PQ encapsulated key (1120 bytes: X25519 ephemeral pk(32) || ML-KEM-768 ciphertext(1088))."
+            },
+            "sealedShare": {
+              "type": "bytes",
+              "minLength": 48,
+              "maxLength": 48,
+              "description": "AES-256-GCM ciphertext of the 32-byte share including the 16-byte tag."
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "RecoveryShareUnavailable",
+          "description": "No share is available for this vdeviceId and fetchToken: it never existed, was deleted, or the token is wrong."
+        }
+      ]
+    }
+  }
+}

@@ -15,9 +15,7 @@ use labyrinth::hpke::hawk::{
 use labyrinth::otc::{Initiator, OneTimeCode, Responder, cpace, derive_otc_seal_key};
 use labyrinth::recovery_code::RecoveryCode;
 use labyrinth::sign::Ed25519Transport;
-use labyrinth::virtual_device::{
-    Mechanism, OtcPayload, create as create_vdevice, open as open_vdevice,
-};
+use labyrinth::virtual_device::{Mechanism, OtcPayload};
 
 fn transport() -> Ed25519Transport {
     Ed25519Transport(ed25519_dalek::SigningKey::from_bytes(&[0x21; 32]))
@@ -256,15 +254,27 @@ fn gate2_virtual_device_0x32_tag_device_mac_and_members_hash_binding() {
         Err(Error::NotEpochMember)
     );
 
-    // Virtual device recovery bundle round-trips 96-byte HawkEncSecret without ORF.
+    // Virtual device recovery bundle round-trips 96-byte HawkEncSecret without ORF (V3 + share).
     let code = RecoveryCode::generate().unwrap();
-    let (vrec, vmember) = create_vdevice(did, &code, &phys, &e0, Mechanism::Code).unwrap();
+    let share = labyrinth::recovery_share::RecoveryShare::generate().unwrap();
+    let (vrec, vmember) = labyrinth::virtual_device::create_with_share(
+        did,
+        &code,
+        Some(&share),
+        &phys,
+        &e0,
+        Mechanism::Code,
+        None,
+        None,
+    )
+    .unwrap();
     verify_member(&e0, &vmember, true).unwrap();
     assert_eq!(
         verify_member(&e0, &vmember, false),
         Err(Error::NotEpochMember)
     );
-    let restored = open_vdevice(&vrec, &code, did).unwrap();
+    let restored =
+        labyrinth::virtual_device::open_with_share(&vrec, &code, Some(&share), did).unwrap();
     assert_eq!(restored.device.public(), &vrec.public);
 
     // 3. EpochPublic.members_hash binds sorted (device_key_pub, epoch_storage_key_pub, is_virtual).

@@ -1,4 +1,4 @@
-//! `blue.catbird.labyrinth.defs` object shapes.
+//! `blue.catbird.partridge.defs` object shapes.
 
 use serde::{Deserialize, Serialize};
 

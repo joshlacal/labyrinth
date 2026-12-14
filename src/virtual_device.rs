@@ -62,7 +62,33 @@ impl Mechanism {
     }
 }
 
-/// The published bundle (`blue.catbird.labyrinth.virtualDevice`, rkey =
+/// Validate a WebAuthn Relying Party ID (RFC 1035 lowercase ASCII hostname,
+/// e.g. `"passkey.catbird.blue"` or `"localhost"`).
+pub fn validate_rp_id(rp_id: &str) -> Result<()> {
+    if rp_id.is_empty() || rp_id.len() > 253 {
+        return Err(Error::Malformed("virtual device rpId length"));
+    }
+    if rp_id.starts_with('.') || rp_id.ends_with('.') {
+        return Err(Error::Malformed("virtual device rpId format"));
+    }
+    for label in rp_id.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(Error::Malformed("virtual device rpId label length"));
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return Err(Error::Malformed("virtual device rpId label hyphen"));
+        }
+        if !label
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+        {
+            return Err(Error::Malformed("virtual device rpId characters"));
+        }
+    }
+    Ok(())
+}
+
+/// The published bundle (`blue.catbird.partridge.virtualDevice`, rkey =
 /// `hex(vdevice_id)`). `encrypted_epoch_storage_key_priv` seals the 96-byte
 /// [`HawkEncSecret`] (`I16`); `ORF` is retired (`2A`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,7 +101,9 @@ pub struct VirtualDeviceRecord {
     /// Sealed `base64(decimal(seq))`.
     pub encrypted_epoch_number: Vec<u8>,
     pub mechanism: Mechanism,
-    /// When `Some`, `(did, vdevice_id, mechanism, created_at)` is bound into
+    /// Optional WebAuthn Relying Party ID for passkey bundles (e.g. `"passkey.catbird.blue"`).
+    pub rp_id: Option<String>,
+    /// When `Some`, `(did, vdevice_id, mechanism, created_at[, rp_id])` is bound into
     /// all four field AADs and signed in `metadata_sig` by `public.device_key_pub`.
     pub bound_created_at: Option<String>,
     /// XEdDSA signature by `public.device_key_pub` over the bundle metadata.
@@ -91,8 +119,10 @@ fn bundle_aad(
     vdevice_id: &[u8; 16],
     mechanism: Mechanism,
     created_at: Option<&str>,
+    rp_id: Option<&str>,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(base.len() + did.len() + 96);
+    let mut out =
+        Vec::with_capacity(base.len() + did.len() + 96 + rp_id.map_or(0, |r| 6 + r.len()));
     out.extend_from_slice(base);
     out.extend_from_slice(b"|v2|did=");
     out.extend_from_slice(did.as_bytes());
@@ -104,6 +134,10 @@ fn bundle_aad(
         out.extend_from_slice(b"|created=");
         out.extend_from_slice(ts.as_bytes());
     }
+    if let Some(rp) = rp_id {
+        out.extend_from_slice(b"|rpid=");
+        out.extend_from_slice(rp.as_bytes());
+    }
     out
 }
 
@@ -112,24 +146,39 @@ fn bundle_metadata_message(
     vdevice_id: &[u8; 16],
     mechanism: Mechanism,
     created_at: &str,
+    rp_id: Option<&str>,
 ) -> Vec<u8> {
-    format!(
-        "{METADATA_SIG_PREFIX}{did}:{}:{}:{created_at}",
-        hex::encode(vdevice_id),
-        mechanism.as_str()
-    )
-    .into_bytes()
+    match rp_id {
+        Some(rp) => format!(
+            "{METADATA_SIG_PREFIX}{did}:{}:{}:{created_at}:{rp}",
+            hex::encode(vdevice_id),
+            mechanism.as_str()
+        )
+        .into_bytes(),
+        None => format!(
+            "{METADATA_SIG_PREFIX}{did}:{}:{}:{created_at}",
+            hex::encode(vdevice_id),
+            mechanism.as_str()
+        )
+        .into_bytes(),
+    }
 }
 
 impl VirtualDeviceRecord {
-    /// Verifies public keys, AEAD suite tags, ciphertext field lengths, and
-    /// `metadata_sig` (when `did` is provided and `metadata_sig` is present)
+    /// Verifies public keys, AEAD suite tags, ciphertext field lengths, `rp_id`,
+    /// and `metadata_sig` (when `did` is provided and `metadata_sig` is present)
     /// without needing the recovery code.
     pub fn validate_shape(&self, did: Option<&str>) -> Result<()> {
         if !self.public.is_virtual {
             return Err(Error::DeviceTampered);
         }
         self.public.verify()?;
+        if let Some(ref rp) = self.rp_id {
+            if self.mechanism != Mechanism::Passkey {
+                return Err(Error::Malformed("rpId is only valid for passkey bundles"));
+            }
+            validate_rp_id(rp)?;
+        }
         let check_ct = |ct: &[u8], min_pt: usize, max_pt: usize| -> Result<()> {
             if ct.first() != Some(&(Suite::DndkGcm as u8)) {
                 return Err(Error::Malformed("virtual device ciphertext suite"));
@@ -155,7 +204,13 @@ impl VirtualDeviceRecord {
                 let _ = crate::records::ms_from_datetime(ts)?;
                 if let Some(did) = did {
                     self.public.device_key_pub.verify(
-                        &bundle_metadata_message(did, &self.vdevice_id, self.mechanism, ts),
+                        &bundle_metadata_message(
+                            did,
+                            &self.vdevice_id,
+                            self.mechanism,
+                            ts,
+                            self.rp_id.as_deref(),
+                        ),
                         sig,
                     )?;
                 }
@@ -204,24 +259,47 @@ pub fn seal_virtual_device_with_share(
     mechanism: Mechanism,
     created_at: Option<&str>,
 ) -> Result<VirtualDeviceRecord> {
+    seal_virtual_device_with_options(did, code, share, v, epoch, mechanism, created_at, None)
+}
+
+/// [`seal_virtual_device_with_share`] with optional WebAuthn `rp_id` (passkey bundles only),
+/// bound into all four field AADs and `metadata_sig`.
+#[allow(clippy::too_many_arguments)]
+pub fn seal_virtual_device_with_options(
+    did: &str,
+    code: &RecoveryCode,
+    share: Option<&RecoveryShare>,
+    v: &DeviceSecrets,
+    epoch: &impl EpochKeys,
+    mechanism: Mechanism,
+    created_at: Option<&str>,
+    rp_id: Option<&str>,
+) -> Result<VirtualDeviceRecord> {
     if !v.is_virtual() {
         return Err(Error::DeviceTampered);
     }
     if let Some(ts) = created_at {
         let _ = crate::records::ms_from_datetime(ts)?;
     }
+    if let Some(rp) = rp_id {
+        if mechanism != Mechanism::Passkey {
+            return Err(Error::Malformed("rpId is only valid for passkey bundles"));
+        }
+        validate_rp_id(rp)?;
+    }
     let (vdevice_id, key) = code.bundle_key(did, share)?;
     let seal = |base: &[u8], pt: &[u8]| {
-        let aad = bundle_aad(base, did, &vdevice_id, mechanism, created_at);
+        let aad = bundle_aad(base, did, &vdevice_id, mechanism, created_at, rp_id);
         aead::seal(&key, &aad, pt)
     };
     let metadata_sig = match created_at {
-        Some(ts) => {
-            Some(
-                v.device_key
-                    .sign(&bundle_metadata_message(did, &vdevice_id, mechanism, ts))?,
-            )
-        }
+        Some(ts) => Some(v.device_key.sign(&bundle_metadata_message(
+            did,
+            &vdevice_id,
+            mechanism,
+            ts,
+            rp_id,
+        ))?),
         None => None,
     };
     Ok(VirtualDeviceRecord {
@@ -238,6 +316,7 @@ pub fn seal_virtual_device_with_share(
         encrypted_epoch_root_key: seal(aad::EPOCH_ROOT, epoch.root())?,
         encrypted_epoch_number: seal(aad::EPOCH_SEQ, b64_decimal(epoch.seq()).as_bytes())?,
         mechanism,
+        rp_id: rp_id.map(str::to_owned),
         bound_created_at: created_at.map(str::to_owned),
         metadata_sig,
     })
@@ -252,7 +331,7 @@ pub fn create(
     current: &EpochSecret,
     mechanism: Mechanism,
 ) -> Result<(VirtualDeviceRecord, EpochMemberRecord)> {
-    create_inner(did, code, me, current, mechanism, None)
+    create_with_share(did, code, None, me, current, mechanism, None, None)
 }
 
 /// Create a virtual device from `me` in `current`, binding `created_at` into
@@ -265,22 +344,38 @@ pub fn create_at(
     mechanism: Mechanism,
     created_at: &str,
 ) -> Result<(VirtualDeviceRecord, EpochMemberRecord)> {
-    create_inner(did, code, me, current, mechanism, Some(created_at))
+    create_with_share(
+        did,
+        code,
+        None,
+        me,
+        current,
+        mechanism,
+        Some(created_at),
+        None,
+    )
 }
 
-fn create_inner(
+/// Create a virtual device from `me` in `current` with optional V3 erasable
+/// `share`, `created_at` metadata binding, and WebAuthn `rp_id`.
+#[allow(clippy::too_many_arguments)]
+pub fn create_with_share(
     did: &str,
     code: &RecoveryCode,
+    share: Option<&RecoveryShare>,
     me: &DeviceSecrets,
     current: &EpochSecret,
     mechanism: Mechanism,
     created_at: Option<&str>,
+    rp_id: Option<&str>,
 ) -> Result<(VirtualDeviceRecord, EpochMemberRecord)> {
     if me.is_virtual() {
         return Err(Error::Malformed("virtual devices cannot create bundles"));
     }
     let v = DeviceSecrets::generate_virtual()?;
-    let record = seal_virtual_device(did, code, &v, current, mechanism, created_at)?;
+    let record = seal_virtual_device_with_options(
+        did, code, share, &v, current, mechanism, created_at, rp_id,
+    )?;
     let member = member_record(current, &v.public().device_key_pub, true, None);
     Ok((record, member))
 }
@@ -348,8 +443,17 @@ pub fn open_with_share(
     }
     record.validate_shape(Some(did))?;
     let created_at = record.bound_created_at.as_deref();
-    let aad_of =
-        |base: &[u8]| bundle_aad(base, did, &record.vdevice_id, record.mechanism, created_at);
+    let rp_id = record.rp_id.as_deref();
+    let aad_of = |base: &[u8]| {
+        bundle_aad(
+            base,
+            did,
+            &record.vdevice_id,
+            record.mechanism,
+            created_at,
+            rp_id,
+        )
+    };
     let device_key = XSigningKey::from_bytes(*open_fixed::<32>(
         &key,
         &aad_of(aad::DEVICE_KEY),
@@ -400,47 +504,64 @@ mod tests {
     use super::*;
     use crate::epoch::verify_member;
 
-    fn setup() -> (DeviceSecrets, EpochSecret, RecoveryCode) {
+    fn setup() -> (DeviceSecrets, EpochSecret, RecoveryCode, RecoveryShare) {
         (
             DeviceSecrets::generate().unwrap(),
             EpochSecret::from_parts(2, "e2", [4u8; 32]),
             RecoveryCode::generate().unwrap(),
+            RecoveryShare::generate().unwrap(),
         )
     }
 
     #[test]
     fn create_open_round_trip() {
         let did = "did:plc:vdev";
-        let (me, epoch, code) = setup();
-        let (rec, member) = create_at(
+        let (me, epoch, code, share) = setup();
+        assert_eq!(code.version(), CodeVersion::V3);
+        let (rec, member) = create_with_share(
             did,
             &code,
+            Some(&share),
             &me,
             &epoch,
-            Mechanism::Code,
-            "2026-11-01T00:00:00.000Z",
+            Mechanism::Passkey,
+            Some("2026-11-01T00:00:00.000Z"),
+            Some("passkey.catbird.blue"),
         )
         .unwrap();
+        assert_eq!(rec.rp_id.as_deref(), Some("passkey.catbird.blue"));
         verify_member(&epoch, &member, true).unwrap();
-        let r = open(&rec, &code, did).unwrap();
+        let r = open_with_share(&rec, &code, Some(&share), did).unwrap();
         assert_eq!(r.epoch.seq(), 2);
         assert_eq!(r.epoch.root(), &[4u8; 32]);
         assert_eq!(r.device.public(), &rec.public);
-        assert!(open(&rec, &code, "did:plc:other").is_err());
-        assert!(open(&rec, &RecoveryCode::generate().unwrap(), did).is_err());
+        assert!(open_with_share(&rec, &code, None, did).is_err());
+        assert!(open_with_share(&rec, &code, Some(&share), "did:plc:other").is_err());
+        assert!(
+            open_with_share(&rec, &RecoveryCode::generate().unwrap(), Some(&share), did).is_err()
+        );
+        // Tampering or stripping rp_id fails metadata_sig and AAD verification.
+        let mut mutated_rp = rec.clone();
+        mutated_rp.rp_id = Some("evil.example".into());
+        assert!(open_with_share(&mutated_rp, &code, Some(&share), did).is_err());
+        let mut stripped_rp = rec;
+        stripped_rp.rp_id = None;
+        assert!(open_with_share(&stripped_rp, &code, Some(&share), did).is_err());
     }
 
     #[test]
     fn every_encrypted_field_is_bound_to_its_aad() {
         let did = "did:plc:vdev";
-        let (me, epoch, code) = setup();
-        let (rec, _) = create_at(
+        let (me, epoch, code, share) = setup();
+        let (rec, _) = create_with_share(
             did,
             &code,
+            Some(&share),
             &me,
             &epoch,
             Mechanism::Code,
-            "2026-11-01T00:00:00.000Z",
+            Some("2026-11-01T00:00:00.000Z"),
+            None,
         )
         .unwrap();
         fn field(r: &mut VirtualDeviceRecord, i: usize) -> &mut Vec<u8> {
@@ -454,17 +575,23 @@ mod tests {
         for i in 0..4 {
             let mut bad = rec.clone();
             field(&mut bad, i)[10] ^= 1;
-            assert!(open(&bad, &code, did).is_err(), "flip {i}");
+            assert!(
+                open_with_share(&bad, &code, Some(&share), did).is_err(),
+                "flip {i}"
+            );
             for j in (0..4).filter(|&j| j != i) {
                 let mut bad = rec.clone();
                 let a = field(&mut bad, i).clone();
                 let b = core::mem::replace(field(&mut bad, j), a);
                 *field(&mut bad, i) = b;
-                assert!(open(&bad, &code, did).is_err(), "swap {i} {j}");
+                assert!(
+                    open_with_share(&bad, &code, Some(&share), did).is_err(),
+                    "swap {i} {j}"
+                );
             }
         }
         let mut bad = rec;
         bad.public.sig_storage[0] ^= 1;
-        assert!(open(&bad, &code, did).is_err());
+        assert!(open_with_share(&bad, &code, Some(&share), did).is_err());
     }
 }

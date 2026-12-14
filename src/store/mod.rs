@@ -20,8 +20,8 @@ pub mod pds;
 pub mod space;
 
 pub use keys::{
-    ChatDeviceKey, MemberDeviceKey, ServerOrder, VouchAt, keys_valid_at, keys_valid_for,
-    keys_valid_for_device,
+    ChatDeviceKey, ChatDeviceStatus, MemberDeviceKey, ServerOrder, VouchAt, is_valid_uuid_v4,
+    keys_valid_at, keys_valid_for, keys_valid_for_device,
 };
 pub use memory::MemoryBackend;
 
@@ -339,7 +339,7 @@ pub trait MailboxStore: MaybeSend + MaybeSync {
             .collect())
     }
 
-    /// Ephemeral hybrid PQ OTC pairing session (`blue.catbird.labyrinth.otcSession`, `I16`).
+    /// Ephemeral hybrid PQ OTC pairing session (`blue.catbird.partridge.otcSession`, `I16`).
     async fn put_otc_session(&self, session: &OtcSession) -> Result<()> {
         let _ = session;
         Err(Error::NotSupported("putOtcSession"))
@@ -352,7 +352,7 @@ pub trait MailboxStore: MaybeSend + MaybeSync {
         Err(Error::NotSupported("listOtcSessions"))
     }
 
-    /// Encrypted per-conversation UI read-watermark state (`blue.catbird.labyrinth.readState`),
+    /// Encrypted per-conversation UI read-watermark state (`blue.catbird.partridge.readState`),
     /// returning `(record, cid, cas_version)`.
     async fn get_read_state_versioned(
         &self,
@@ -363,7 +363,7 @@ pub trait MailboxStore: MaybeSend + MaybeSync {
             .await?
             .map(|(rec, cid)| (rec, cid, 1)))
     }
-    /// Encrypted per-conversation UI read-watermark state (`blue.catbird.labyrinth.readState`).
+    /// Encrypted per-conversation UI read-watermark state (`blue.catbird.partridge.readState`).
     async fn get_read_state(
         &self,
         conversation_id: &str,
@@ -371,7 +371,7 @@ pub trait MailboxStore: MaybeSend + MaybeSync {
         let _ = conversation_id;
         Err(Error::NotSupported("getReadState"))
     }
-    /// Writes `blue.catbird.labyrinth.readState/<conversationId>`. When `expected_cid`
+    /// Writes `blue.catbird.partridge.readState/<conversationId>`. When `expected_cid`
     /// is `None`, creates if absent (`Error::Conflict` if present); when `Some(cid)`,
     /// updates only if the current record CID matches `cid` (`Error::Conflict` otherwise).
     async fn put_read_state(
@@ -397,7 +397,7 @@ pub trait MailboxStore: MaybeSend + MaybeSync {
         Err(Error::NotSupported("listReadStates"))
     }
 
-    /// Encrypted per-circle owner state (`blue.catbird.labyrinth.circleOwnerState`),
+    /// Encrypted per-circle owner state (`blue.catbird.partridge.circleOwnerState`),
     /// returning `(record, cid, cas_version)`.
     async fn get_circle_owner_state_versioned(
         &self,
@@ -408,7 +408,7 @@ pub trait MailboxStore: MaybeSend + MaybeSync {
             .await?
             .map(|(rec, cid)| (rec, cid, 1)))
     }
-    /// Encrypted per-circle owner state (`blue.catbird.labyrinth.circleOwnerState`).
+    /// Encrypted per-circle owner state (`blue.catbird.partridge.circleOwnerState`).
     async fn get_circle_owner_state(
         &self,
         circle_id: &str,
@@ -416,7 +416,7 @@ pub trait MailboxStore: MaybeSend + MaybeSync {
         let _ = circle_id;
         Err(Error::NotSupported("getCircleOwnerState"))
     }
-    /// Writes `blue.catbird.labyrinth.circleOwnerState/<circleId>`. When `expected_cid`
+    /// Writes `blue.catbird.partridge.circleOwnerState/<circleId>`. When `expected_cid`
     /// is `None`, creates if absent (`Error::Conflict` if present); when `Some(cid)`,
     /// updates only if the current record CID matches `cid` (`Error::Conflict` otherwise).
     async fn put_circle_owner_state(
@@ -967,6 +967,18 @@ pub trait MailboxDirectory: MaybeSend + MaybeSync {
 pub trait KeyPublisher: MaybeSend + MaybeSync {
     /// Publishes `record` (the epoch in `record.current`).
     async fn publish(&self, record: &MailboxKeysRecord) -> Result<()>;
+
+    /// Publishes `record` alongside an optional `PARTRIDGE-PROMOTE-V1:`
+    /// `promotionSig` binding `(did, device_id, caller_signing_key, head)`
+    /// under the epoch's XEdDSA signing key.
+    async fn publish_with_promotion_sig(
+        &self,
+        record: &MailboxKeysRecord,
+        promotion_sig: Option<&[u8; 64]>,
+    ) -> Result<()> {
+        let _ = promotion_sig;
+        self.publish(record).await
+    }
 
     /// Remove every published epoch (account deletion, [CB-38]).
     async fn retract(&self) -> Result<()> {

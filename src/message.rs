@@ -71,27 +71,6 @@ impl OriginalSenderArchiveAttestation {
         }
     }
 
-    /// Test-only helper producing a legacy v1 attestation transcript.
-    #[doc(hidden)]
-    pub fn sign_v1_for_test(
-        sender_did: String,
-        sender_device_id: String,
-        thread_id: &str,
-        message_id: &str,
-        archive_commitment: &[u8; 32],
-        signer: &dyn TransportSigner,
-    ) -> Self {
-        let sig = with_archive_transcript(thread_id, message_id, archive_commitment, |t| {
-            signer.sign_transport(t)
-        });
-        Self {
-            sender_did,
-            sender_device_id,
-            sender_transport_public_key: signer.transport_public_key(),
-            signature: sig,
-        }
-    }
-
     pub fn verify(
         &self,
         thread_id: &str,
@@ -114,56 +93,6 @@ impl OriginalSenderArchiveAttestation {
             &transcript,
             &self.signature,
         )
-    }
-
-    pub(crate) fn verify_v1_fallback(
-        &self,
-        thread_id: &str,
-        message_id: &str,
-        archive_commitment: &[u8; 32],
-    ) -> Result<()> {
-        if self.sender_did.is_empty() || self.sender_device_id.is_empty() {
-            return Err(Error::Malformed("original sender archive identity"));
-        }
-        with_archive_transcript(thread_id, message_id, archive_commitment, |t| {
-            verify_transport(&self.sender_transport_public_key, t, &self.signature)
-        })
-    }
-}
-
-fn with_archive_transcript<R>(
-    thread_id: &str,
-    message_id: &str,
-    archive_commitment: &[u8; 32],
-    f: impl FnOnce(&[u8]) -> R,
-) -> R {
-    use labyrinth_protocol::transcripts::ORIGINAL_SENDER_ARCHIVE_DOMAIN;
-    let total = ORIGINAL_SENDER_ARCHIVE_DOMAIN.len() + 8 + thread_id.len() + message_id.len() + 32;
-    if total <= 512 {
-        let mut buf = [0u8; 512];
-        let mut off = 0;
-        buf[off..off + ORIGINAL_SENDER_ARCHIVE_DOMAIN.len()]
-            .copy_from_slice(ORIGINAL_SENDER_ARCHIVE_DOMAIN);
-        off += ORIGINAL_SENDER_ARCHIVE_DOMAIN.len();
-        let t_len = u32::try_from(thread_id.len()).expect("thread_id fits in u32");
-        buf[off..off + 4].copy_from_slice(&t_len.to_be_bytes());
-        off += 4;
-        buf[off..off + thread_id.len()].copy_from_slice(thread_id.as_bytes());
-        off += thread_id.len();
-        let m_len = u32::try_from(message_id.len()).expect("message_id fits in u32");
-        buf[off..off + 4].copy_from_slice(&m_len.to_be_bytes());
-        off += 4;
-        buf[off..off + message_id.len()].copy_from_slice(message_id.as_bytes());
-        off += message_id.len();
-        buf[off..off + 32].copy_from_slice(archive_commitment);
-        f(&buf[..total])
-    } else {
-        let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript(
-            thread_id,
-            message_id,
-            archive_commitment,
-        );
-        f(&transcript)
     }
 }
 

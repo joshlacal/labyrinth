@@ -606,14 +606,17 @@ fn list_recovery_methods_ignores_unauthenticated_and_forged_bundles() {
     let fake_opener = DeviceSecrets::generate().unwrap();
     let fake_epoch = EpochSecret::from_parts(0, space_epoch_id(0), [9u8; 32]);
     let fake_code = RecoveryCode::generate().unwrap();
+    let fake_share = labyrinth::recovery_share::RecoveryShare::generate().unwrap();
     let now = datetime_from_ms(clock.now_ms());
-    let (forged_rec, _) = virtual_device::create_at(
+    let (forged_rec, _) = virtual_device::create_with_share(
         A,
         &fake_code,
+        Some(&fake_share),
         &fake_opener,
         &fake_epoch,
         Mechanism::Passkey,
-        &now,
+        Some(&now),
+        None,
     )
     .unwrap();
     let mb = net.mailbox(A);
@@ -1623,19 +1626,22 @@ proptest! {
         let target = DeviceSecrets::generate().unwrap();
         let epoch = EpochSecret::from_parts(3, space_epoch_id(3), [0x5Au8; 32]);
         let code = RecoveryCode::generate().unwrap();
+        let share = labyrinth::recovery_share::RecoveryShare::generate().unwrap();
         let ts = "2026-11-13T12:00:00.000Z";
 
         // 1) VirtualDeviceRecord mutations fail closed on `validate_shape` or `open`.
-        let (rec, _) = virtual_device::create_at(
+        let (rec, _) = virtual_device::create_with_share(
             did,
             &code,
+            Some(&share),
             &opener,
             &epoch,
             Mechanism::Passkey,
-            ts,
+            Some(ts),
+            Some("passkey.catbird.blue"),
         ).unwrap();
         rec.validate_shape(Some(did)).unwrap();
-        prop_assert!(virtual_device::open(&rec, &code, did).is_ok());
+        prop_assert!(virtual_device::open_with_share(&rec, &code, Some(&share), did).is_ok());
 
         let mut mutated = rec.clone();
         {
@@ -1648,12 +1654,12 @@ proptest! {
             let idx = byte_offset % buf.len();
             buf[idx] ^= flip_mask;
         }
-        prop_assert!(virtual_device::open(&mutated, &code, did).is_err());
+        prop_assert!(virtual_device::open_with_share(&mutated, &code, Some(&share), did).is_err());
 
         let mut bad_sig = rec;
         bad_sig.metadata_sig.as_mut().unwrap()[sig_byte] ^= flip_mask;
         prop_assert!(bad_sig.validate_shape(Some(did)).is_err());
-        prop_assert!(virtual_device::open(&bad_sig, &code, did).is_err());
+        prop_assert!(virtual_device::open_with_share(&bad_sig, &code, Some(&share), did).is_err());
 
         // 2) DeviceRevocation mutations fail closed on `verify`.
         let rev = DeviceRevocation::sign(

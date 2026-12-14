@@ -155,7 +155,7 @@ struct World {
 impl World {
     fn new() -> Self {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let lex = Lexicons::load(&root.join("lexicons/blue/catbird/labyrinth"))
+        let lex = Lexicons::load(&root.join("lexicons/blue/catbird/partridge"))
             .with(&root.join("tests/vectors/atproto-space"));
         let host = MemorySpaceHost::new();
         Self {
@@ -573,7 +573,7 @@ fn space_store_semantics() {
     // listSpaces uses the November 12 `space` entry and `spaceDid` filter.
     let conversation = SpaceRef {
         space_did: "did:plc:authority".into(),
-        space_type: "blue.catbird.labyrinth.conversation".into(),
+        space_type: "blue.catbird.partridge.conversation".into(),
         skey: "11111111-1111-4111-8111-111111111111".into(),
     };
     w.host.tamper(
@@ -611,31 +611,31 @@ fn space_ref_round_trips() {
     let s = r.to_string();
     assert_eq!(
         s,
-        "at:space/did:plc:alice/blue.catbird.labyrinth.mailbox/self"
+        "at:space/did:plc:alice/blue.catbird.partridge.mailbox/self"
     );
     assert_eq!(SpaceRef::parse(&s).unwrap(), r);
     // Alpha-form URIs read back from storage still normalize (TODO: remove before beta).
     assert_eq!(
-        SpaceRef::parse_hedged("at://did:plc:alice/space/blue.catbird.labyrinth.mailbox/self")
+        SpaceRef::parse_hedged("at://did:plc:alice/space/blue.catbird.partridge.mailbox/self")
             .unwrap(),
         r
     );
     assert_eq!(
-        SpaceRef::parse_hedged("at:space/did:plc:alice/blue.catbird.labyrinth.mailbox/self")
+        SpaceRef::parse_hedged("at:space/did:plc:alice/blue.catbird.partridge.mailbox/self")
             .unwrap(),
         r
     );
     assert_eq!(
-        SpaceRef::parse_hedged("at://did:plc:alice/space/blue.catbird.labyrinth.mailbox/self")
+        SpaceRef::parse_hedged("at://did:plc:alice/space/blue.catbird.partridge.mailbox/self")
             .unwrap(),
         r
     );
     assert!(
-        SpaceRef::parse_hedged("at://space/did:plc:alice/blue.catbird.labyrinth.mailbox/self")
+        SpaceRef::parse_hedged("at://space/did:plc:alice/blue.catbird.partridge.mailbox/self")
             .is_err()
     );
     for bad in [
-        "at://did:plc:alice/space/blue.catbird.labyrinth.mailbox/self",
+        "at://did:plc:alice/space/blue.catbird.partridge.mailbox/self",
         "did:plc:alice/space/x/y",
         "at:space/did:plc:alice/x",
         "at:space/did:plc:alice/x/y/did:plc:bob/c/k",

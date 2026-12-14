@@ -115,7 +115,7 @@ pub const USE_CASE_STORAGE_AUTH: u8 = 0x31;
 /// Use-case byte for virtual `pk_sign(deviceKey, 0x32, epochStorageKeyPub)` (`Gate 2`).
 pub const USE_CASE_VIRTUAL_STORAGE: u8 = 0x32;
 
-/// The public record of a device (`blue.catbird.labyrinth.device`).
+/// The public record of a device (`blue.catbird.partridge.device`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DevicePublic {
     pub device_key_pub: XVerifyingKey,

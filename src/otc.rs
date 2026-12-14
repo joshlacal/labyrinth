@@ -194,7 +194,7 @@ pub fn derive_otc_seal_key(cpace_isk: &Isk, mlkem_ss: &[u8; 32]) -> OtcSessionKe
     OtcSessionKey(kdf32(&*ikm, Some(&minos_salt()), OTC_PQ_KDF_INFO))
 }
 
-/// First message, from the new device (`blue.catbird.labyrinth.otcSession` initiated).
+/// First message, from the new device (`blue.catbird.partridge.otcSession` initiated).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InitiatorMessage {
     /// CPace session id, chosen by the initiator.
@@ -286,6 +286,60 @@ impl Initiator {
         let dk = DecapsulationKey::from_seed(Seed::from(*self.mlkem_seed));
         let mlkem_ss = Zeroizing::new(<[u8; 32]>::from(dk.decapsulate(&kem_ct)));
         Ok(derive_otc_seal_key(&cpace_isk, &mlkem_ss))
+    }
+
+    /// Versioned binary serialization of the initiator's secret state for
+    /// encrypted persistence across processes (e.g. `catmos-cli` SQLCipher).
+    ///
+    /// Layout (`177` bytes):
+    /// `0x01 || scalar(32) || mlkem_seed(64) || sid(16) || ya(32) || ad(32)`.
+    pub fn to_secret_bytes(&self) -> Zeroizing<Vec<u8>> {
+        debug_assert_eq!(self.ad.len(), 32);
+        let mut out = Zeroizing::new(Vec::with_capacity(1 + 32 + 64 + SID_LEN + 32 + 32));
+        out.push(0x01);
+        out.extend_from_slice(self.scalar.as_bytes());
+        out.extend_from_slice(self.mlkem_seed.as_slice());
+        out.extend_from_slice(&self.sid);
+        out.extend_from_slice(&self.ya);
+        out.extend_from_slice(&self.ad);
+        out
+    }
+
+    /// Restore an [`Initiator`] from [`Self::to_secret_bytes`], verifying
+    /// version byte, canonical non-zero CPace scalar, and `ad == SHA256(ek_otc)`.
+    pub fn from_secret_bytes(bytes: &[u8]) -> Result<Self> {
+        const LEN: usize = 1 + 32 + 64 + SID_LEN + 32 + 32;
+        if bytes.len() != LEN {
+            return Err(Error::Malformed("otc initiator secret length"));
+        }
+        if bytes[0] != 0x01 {
+            return Err(Error::Unsupported(bytes[0]));
+        }
+        let mut scalar_bytes = Zeroizing::new([0u8; 32]);
+        scalar_bytes.copy_from_slice(&bytes[1..33]);
+        let scalar = Option::<Scalar>::from(Scalar::from_canonical_bytes(*scalar_bytes))
+            .filter(|s| *s != Scalar::ZERO)
+            .ok_or(Error::Malformed("otc initiator scalar"))?;
+        let mut mlkem_seed = Zeroizing::new([0u8; 64]);
+        mlkem_seed.copy_from_slice(&bytes[33..97]);
+        let mut sid = [0u8; SID_LEN];
+        sid.copy_from_slice(&bytes[97..113]);
+        let mut ya = [0u8; 32];
+        ya.copy_from_slice(&bytes[113..145]);
+        let ad = bytes[145..177].to_vec();
+        let dk = DecapsulationKey::from_seed(Seed::from(*mlkem_seed));
+        let ek_otc = dk.encapsulation_key().to_bytes();
+        let expected_ad = sha256(ek_otc.as_slice());
+        if !bool::from(ad.as_slice().ct_eq(expected_ad.as_slice())) {
+            return Err(Error::Malformed("otc initiator ad mismatch"));
+        }
+        Ok(Self {
+            scalar,
+            mlkem_seed,
+            sid,
+            ya,
+            ad,
+        })
     }
 }
 
@@ -601,5 +655,31 @@ mod tests {
         invalid[31] = 0x7f;
         m2.yb = invalid;
         assert!(init.finish(&m2).is_err());
+    }
+
+    #[test]
+    fn initiator_secret_bytes_round_trip() {
+        let code = OneTimeCode::parse("654321").unwrap();
+        let (init, m1) = Initiator::start(&code, DID).unwrap();
+        let raw = init.to_secret_bytes();
+        assert_eq!(raw.len(), 177);
+        assert_eq!(raw[0], 0x01);
+
+        let restored = Initiator::from_secret_bytes(&raw).unwrap();
+        let (m2, key_b) = Responder::new(code, DID).respond(&m1).unwrap();
+        let key_a = restored.finish(&m2).unwrap();
+        assert_eq!(key_a, key_b);
+
+        // Corrupt version, length, or AD fails cleanly.
+        let mut bad_ver = raw.to_vec();
+        bad_ver[0] = 0x02;
+        assert_eq!(
+            Initiator::from_secret_bytes(&bad_ver).err(),
+            Some(Error::Unsupported(0x02))
+        );
+        assert!(Initiator::from_secret_bytes(&raw[..100]).is_err());
+        let mut bad_ad = raw.to_vec();
+        bad_ad[176] ^= 1;
+        assert!(Initiator::from_secret_bytes(&bad_ad).is_err());
     }
 }

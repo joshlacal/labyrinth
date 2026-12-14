@@ -51,6 +51,10 @@ pub struct RecoveryMethod {
     pub mechanism: Mechanism,
     /// The virtual device's key, as it appears in epoch membership.
     pub device_key: XVerifyingKey,
+    /// Optional WebAuthn Relying Party ID for passkey methods (`U3`).
+    pub rp_id: Option<String>,
+    /// Optional WebAuthn credential ID for passkey methods.
+    pub passkey_credential_id: Option<Vec<u8>>,
     pub created_at_ms: u64,
     pub last_used_at_ms: Option<u64>,
     /// [`recovery_stale_at`]; `None` for codes the user holds.
@@ -62,6 +66,11 @@ pub struct RecoveryMethod {
 impl RecoveryMethod {
     pub fn stale_at(&self, now_ms: u64) -> bool {
         self.stale_at_ms.is_some_and(|t| now_ms >= t)
+    }
+
+    /// True iff this is a passkey recovery method matching `rp_id`.
+    pub fn matches_rp_id(&self, rp_id: &str) -> bool {
+        self.mechanism == Mechanism::Passkey && self.rp_id.as_deref() == Some(rp_id)
     }
 }
 
@@ -182,6 +191,8 @@ impl Labyrinth {
                 vdevice_id: rec.vdevice_id,
                 mechanism: rec.mechanism,
                 device_key: rec.public.device_key_pub,
+                rp_id: rec.rp_id.clone(),
+                passkey_credential_id: v.passkey_credential_id.as_ref().map(|b| b.0.clone()),
                 created_at_ms: clamped_created_ms,
                 last_used_at_ms,
                 stale_at_ms,

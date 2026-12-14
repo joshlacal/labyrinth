@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use sha2::{Digest, Sha256};
 
 use super::{
-    AtomicEnrollBundle, ChatDeviceKey, EnrollCleanup, MailboxStore, MemberDeviceKey,
-    SequencerReceiptKey, ServerOrder, Stored, TimeRange,
+    AtomicEnrollBundle, ChatDeviceKey, ChatDeviceStatus, EnrollCleanup, MailboxStore,
+    MemberDeviceKey, SequencerReceiptKey, ServerOrder, Stored, TimeRange,
 };
 use crate::attachment::{AttachmentCiphertextMeta, verify_attachment_ciphertext};
 use crate::epoch::space_epoch_id;
@@ -65,7 +65,7 @@ struct ThreadSpace {
 
 #[derive(Default)]
 struct ChatDevices {
-    current: Vec<([u8; 32], Option<String>)>,
+    current: Vec<([u8; 32], Option<String>, ChatDeviceStatus)>,
     /// Removed keys with their removal time (ms) and optional device id.
     removed: Vec<([u8; 32], u64, Option<String>)>,
 }
@@ -291,12 +291,32 @@ impl MemoryBackend {
         seq
     }
 
-    /// Records a chat device of `did` in the MLS view.
+    /// Records an active, verified chat device of `did` in the MLS view.
     pub fn register_chat_device(&self, did: &str, transport_pub: [u8; 32]) {
         let mut s = self.lock();
         let d = s.chat_devices.entry(did.to_owned()).or_default();
-        if !d.current.iter().any(|(k, _)| *k == transport_pub) {
-            d.current.push((transport_pub, None));
+        if !d.current.iter().any(|(k, _, _)| *k == transport_pub) {
+            d.current
+                .push((transport_pub, None, ChatDeviceStatus::Active));
+        }
+    }
+
+    /// Records a chat device of `did` with explicit `status` and optional `device_id`.
+    pub fn register_chat_device_with_status(
+        &self,
+        did: &str,
+        device_id: Option<&str>,
+        transport_pub: [u8; 32],
+        status: ChatDeviceStatus,
+    ) {
+        let mut s = self.lock();
+        let d = s.chat_devices.entry(did.to_owned()).or_default();
+        if let Some(existing) = d.current.iter_mut().find(|(k, _, _)| *k == transport_pub) {
+            existing.1 = device_id.map(str::to_owned);
+            existing.2 = status;
+        } else {
+            d.current
+                .push((transport_pub, device_id.map(str::to_owned), status));
         }
     }
 
@@ -307,20 +327,22 @@ impl MemoryBackend {
         device_id: &str,
         transport_pub: [u8; 32],
     ) {
-        let mut s = self.lock();
-        let d = s.chat_devices.entry(did.to_owned()).or_default();
-        if let Some(existing) = d.current.iter_mut().find(|(k, _)| *k == transport_pub) {
-            existing.1 = Some(device_id.to_owned());
-        } else {
-            d.current.push((transport_pub, Some(device_id.to_owned())));
-        }
+        self.register_chat_device_with_status(
+            did,
+            Some(device_id),
+            transport_pub,
+            ChatDeviceStatus::Active,
+        );
     }
 
     /// Replaces `did`'s active chat device transport keys.
     pub fn set_chat_devices(&self, did: &str, keys: Vec<[u8; 32]>) {
         let mut s = self.lock();
         let d = s.chat_devices.entry(did.to_owned()).or_default();
-        d.current = keys.into_iter().map(|k| (k, None)).collect();
+        d.current = keys
+            .into_iter()
+            .map(|k| (k, None, ChatDeviceStatus::Active))
+            .collect();
     }
 
     /// Removes a chat device from the current MLS view at `removed_at_ms`.
@@ -328,7 +350,7 @@ impl MemoryBackend {
         let mut s = self.lock();
         let d = s.chat_devices.entry(did.to_owned()).or_default();
         let mut removed_id = None;
-        d.current.retain(|(k, id)| {
+        d.current.retain(|(k, id, _)| {
             if *k == transport_pub {
                 removed_id = id.clone();
                 false
@@ -474,16 +496,17 @@ impl MemoryBackend {
             .map(|d| {
                 d.current
                     .iter()
-                    .map(|(k, id)| ChatDeviceKey {
+                    .map(|(k, id, status)| ChatDeviceKey {
                         key: *k,
                         removed_at: None,
                         device_id: id.clone(),
+                        status: *status,
                     })
-                    .chain(d.removed.iter().map(|(k, at, id)| ChatDeviceKey {
-                        key: *k,
-                        removed_at: Some(*at),
-                        device_id: id.clone(),
-                    }))
+                    .chain(
+                        d.removed
+                            .iter()
+                            .map(|(k, at, id)| ChatDeviceKey::revoked(*k, *at, id.clone())),
+                    )
                     .collect()
             })
             .unwrap_or_default()

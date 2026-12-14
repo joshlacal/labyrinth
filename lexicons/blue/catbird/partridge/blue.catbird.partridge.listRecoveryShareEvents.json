@@ -1,0 +1,100 @@
+{
+  "lexicon": 1,
+  "id": "blue.catbird.partridge.listRecoveryShareEvents",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "Private Catbird surface (blue.catbird.partridge.*), not an ATProto or community-ratified lexicon. The log of recovery-share activity for the caller's DID, oldest first: stores, verify reads, restore fetches, refused fetches, deletions and account purges, each with the acting chat device where known. Active devices poll it to tell the user when a recovery code or passkey was used to fetch a share. Mailbox endpoint on the caller's home DS. Requires an active, non-revoked chat device of the caller DID, proven by the account-bound service JWT and a signed device request. A pending chat device may not store, delete or list shares; the clean-slate service has no Partridge-device binding table. Common errors: NotAuthorized, AccountSessionExpired, DeviceRevoked, RateLimited, InvalidRequest, PayloadTooLarge.",
+      "parameters": {
+        "type": "params",
+        "required": [],
+        "properties": {
+          "cursor": {
+            "type": "string",
+            "maxLength": 64,
+            "description": "Opaque cursor; returns events after it. Omit to start from the oldest retained event."
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "description": "Page size (at most 100)."
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "events"
+          ],
+          "properties": {
+            "events": {
+              "type": "array",
+              "maxLength": 100,
+              "items": {
+                "type": "ref",
+                "ref": "#event"
+              }
+            },
+            "cursor": {
+              "type": "string",
+              "maxLength": 64,
+              "description": "Opaque cursor for the next page; also the resume point for later polls."
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "ChatDeviceNotActive"
+        }
+      ]
+    },
+    "event": {
+      "type": "object",
+      "description": "Private Catbird surface (blue.catbird.partridge.*), not an ATProto or community-ratified lexicon. One recovery-share event.",
+      "required": [
+        "id",
+        "vdeviceId",
+        "kind",
+        "at"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Opaque, stable event id."
+        },
+        "vdeviceId": {
+          "type": "bytes",
+          "minLength": 16,
+          "maxLength": 16,
+          "description": "Recovery bundle (virtual device) id: the 16-byte vid derived from the recovery code, equal to the bundle's record key in hex."
+        },
+        "kind": {
+          "type": "string",
+          "maxLength": 32,
+          "knownValues": [
+            "put",
+            "verify",
+            "fetch",
+            "fetchDenied",
+            "delete",
+            "purge"
+          ]
+        },
+        "actorDeviceId": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Chat device that made the call, when known."
+        },
+        "at": {
+          "type": "string",
+          "format": "datetime"
+        }
+      }
+    }
+  }
+}

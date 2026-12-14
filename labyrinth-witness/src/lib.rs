@@ -544,23 +544,23 @@ pub fn router(state: Arc<WitnessState>) -> Router {
     Router::new()
         .route("/.well-known/did.json", get(well_known_did))
         .route(
-            "/xrpc/blue.catbird.labyrinth.publishEpochHead",
+            "/xrpc/blue.catbird.partridge.publishEpochHead",
             post(publish_epoch_head),
         )
         .route(
-            "/xrpc/blue.catbird.labyrinth.getEpochHead",
+            "/xrpc/blue.catbird.partridge.getEpochHead",
             get(get_epoch_head),
         )
         .route(
-            "/xrpc/blue.catbird.labyrinth.purgeMailbox",
+            "/xrpc/blue.catbird.partridge.purgeMailbox",
             post(purge_mailbox),
         )
         .route(
-            "/xrpc/blue.catbird.labyrinth.publishCustodianBinding",
+            "/xrpc/blue.catbird.partridge.publishCustodianBinding",
             post(publish_custodian_binding),
         )
         .route(
-            "/xrpc/blue.catbird.labyrinth.getCustodianBinding",
+            "/xrpc/blue.catbird.partridge.getCustodianBinding",
             get(get_custodian_binding),
         )
         .with_state(state)
@@ -586,15 +586,15 @@ fn extract_did_from_headers(headers: &HeaderMap) -> Result<Option<String>> {
     };
 
     if let Some(val) = headers
-        .get("catbird-labyrinth-write")
+        .get("catbird-partridge-write")
         .and_then(|v| v.to_str().ok())
     {
         let raw = URL_SAFE_NO_PAD
             .decode(val.trim())
             .or_else(|_| URL_SAFE.decode(val.trim()))
-            .map_err(|_| WitnessError::invalid("invalid catbird-labyrinth-write claim"))?;
+            .map_err(|_| WitnessError::invalid("invalid catbird-partridge-write claim"))?;
         let obj: Value = serde_json::from_slice(&raw)
-            .map_err(|_| WitnessError::invalid("invalid catbird-labyrinth-write JSON"))?;
+            .map_err(|_| WitnessError::invalid("invalid catbird-partridge-write JSON"))?;
         if let Some(did) = obj.get("did").and_then(|v| v.as_str()) {
             consider(did.to_owned())?;
         }
@@ -680,7 +680,6 @@ struct PublishEpochHeadIn {
     did: Option<String>,
     epoch: EpochPublicWire,
     #[serde(default)]
-    #[allow(dead_code)]
     promotion_sig: Option<AtBytes>,
 }
 
@@ -691,6 +690,9 @@ async fn publish_epoch_head(
 ) -> Result<Json<Value>> {
     let input: PublishEpochHeadIn =
         serde_json::from_slice(&body).map_err(|e| WitnessError::invalid(e.to_string()))?;
+    if let Some(ref sig) = input.promotion_sig {
+        fixed::<64>(&sig.0, "promotionSig")?;
+    }
     let did = resolve_caller_did(&headers, input.did.as_deref())?;
     let header = input.epoch.to_protocol_header()?;
     header.verify(&did, None).map_err(map_protocol_err)?;
@@ -1314,7 +1316,7 @@ mod tests {
         for ep in [&e0, &e1, &e2] {
             let res = client
                 .post(format!(
-                    "{base}/xrpc/blue.catbird.labyrinth.publishEpochHead"
+                    "{base}/xrpc/blue.catbird.partridge.publishEpochHead"
                 ))
                 .json(&json!({ "did": ALICE_DID, "epoch": ep }))
                 .send()
@@ -1338,7 +1340,7 @@ mod tests {
         // Idempotent re-publish succeeds.
         let idem = client
             .post(format!(
-                "{base}/xrpc/blue.catbird.labyrinth.publishEpochHead"
+                "{base}/xrpc/blue.catbird.partridge.publishEpochHead"
             ))
             .json(&json!({ "did": ALICE_DID, "epoch": &e1 }))
             .send()
@@ -1350,7 +1352,7 @@ mod tests {
         let (fork1, _, _) = make_epoch_wire(ALICE_DID, 1, &t_sk, Some(h0), Some(&s0), 99);
         let fork_res = client
             .post(format!(
-                "{base}/xrpc/blue.catbird.labyrinth.publishEpochHead"
+                "{base}/xrpc/blue.catbird.partridge.publishEpochHead"
             ))
             .json(&json!({ "did": ALICE_DID, "epoch": &fork1 }))
             .send()
@@ -1362,7 +1364,7 @@ mod tests {
         let (gap4, _, _) = make_epoch_wire(ALICE_DID, 4, &t_sk, Some(h1), Some(&s1), 55);
         let gap_res = client
             .post(format!(
-                "{base}/xrpc/blue.catbird.labyrinth.publishEpochHead"
+                "{base}/xrpc/blue.catbird.partridge.publishEpochHead"
             ))
             .json(&json!({ "did": ALICE_DID, "epoch": &gap4 }))
             .send()
@@ -1373,7 +1375,7 @@ mod tests {
         // getEpochHead returns full chain + floorSeq + witnessSignature.
         let head_res: Value = client
             .get(format!(
-                "{base}/xrpc/blue.catbird.labyrinth.getEpochHead?did={ALICE_DID}"
+                "{base}/xrpc/blue.catbird.partridge.getEpochHead?did={ALICE_DID}"
             ))
             .send()
             .await
@@ -1407,7 +1409,7 @@ mod tests {
         b1.sign(&t_sk).unwrap();
         let pub_b1 = client
             .post(format!(
-                "{base}/xrpc/blue.catbird.labyrinth.publishCustodianBinding"
+                "{base}/xrpc/blue.catbird.partridge.publishCustodianBinding"
             ))
             .json(&json!({ "binding": b1 }))
             .send()
@@ -1439,7 +1441,7 @@ mod tests {
         bad_sig_binding.sign(&rogue_sk).unwrap();
         let bad_sig_res = client
             .post(format!(
-                "{base}/xrpc/blue.catbird.labyrinth.publishCustodianBinding"
+                "{base}/xrpc/blue.catbird.partridge.publishCustodianBinding"
             ))
             .json(&json!({ "binding": bad_sig_binding }))
             .send()
@@ -1460,7 +1462,7 @@ mod tests {
         b2.sign(&t_sk).unwrap();
         let pub_b2 = client
             .post(format!(
-                "{base}/xrpc/blue.catbird.labyrinth.publishCustodianBinding"
+                "{base}/xrpc/blue.catbird.partridge.publishCustodianBinding"
             ))
             .json(&json!({ "binding": b2 }))
             .send()
@@ -1474,7 +1476,7 @@ mod tests {
         rollback_b.sign(&t_sk).unwrap();
         let rollback_res = client
             .post(format!(
-                "{base}/xrpc/blue.catbird.labyrinth.publishCustodianBinding"
+                "{base}/xrpc/blue.catbird.partridge.publishCustodianBinding"
             ))
             .json(&json!({ "binding": rollback_b }))
             .send()
@@ -1485,7 +1487,7 @@ mod tests {
         // getCustodianBinding returns b2 + witness signature.
         let got_b: Value = client
             .get(format!(
-                "{base}/xrpc/blue.catbird.labyrinth.getCustodianBinding?did={ALICE_DID}"
+                "{base}/xrpc/blue.catbird.partridge.getCustodianBinding?did={ALICE_DID}"
             ))
             .send()
             .await
@@ -1507,7 +1509,7 @@ mod tests {
 
         // 4. purgeMailbox raises floor to 2 (restartEpochNumber = 3) and rejects rollback to <= 2.
         let purge_res: Value = client
-            .post(format!("{base}/xrpc/blue.catbird.labyrinth.purgeMailbox"))
+            .post(format!("{base}/xrpc/blue.catbird.partridge.purgeMailbox"))
             .json(&json!({ "did": ALICE_DID }))
             .send()
             .await
@@ -1519,7 +1521,7 @@ mod tests {
 
         let rollback_epoch = client
             .post(format!(
-                "{base}/xrpc/blue.catbird.labyrinth.publishEpochHead"
+                "{base}/xrpc/blue.catbird.partridge.publishEpochHead"
             ))
             .json(&json!({ "did": ALICE_DID, "epoch": &e0 }))
             .send()
@@ -1530,7 +1532,7 @@ mod tests {
         let (e3, _, _) = make_epoch_wire(ALICE_DID, 3, &t_sk, None, None, 77);
         let restart_res = client
             .post(format!(
-                "{base}/xrpc/blue.catbird.labyrinth.publishEpochHead"
+                "{base}/xrpc/blue.catbird.partridge.publishEpochHead"
             ))
             .json(&json!({ "did": ALICE_DID, "epoch": &e3 }))
             .send()

@@ -22,7 +22,7 @@ const devEnv = pathToFileURL(
 ).href
 const { TestNetworkNoAppView } = await import(devEnv)
 
-const SPACE_TYPE = 'blue.catbird.labyrinth.mailbox'
+const SPACE_TYPE = 'blue.catbird.partridge.mailbox'
 const SKEY = 'self'
 const NAMES = ['alice', 'bob', 'carol', 'dave']
 

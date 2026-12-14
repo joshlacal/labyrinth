@@ -1,0 +1,24 @@
+{
+  "lexicon": 1,
+  "id": "blue.catbird.partridge.mailbox",
+  "defs": {
+    "main": {
+      "type": "space",
+      "key": "literal:self",
+      "title": "Catbird message backup",
+      "description": "Personal post-quantum encrypted MLS message backup and mailbox key epoch chain",
+      "collections": [
+        "blue.catbird.partridge.device",
+        "blue.catbird.partridge.virtualDevice",
+        "blue.catbird.partridge.epoch",
+        "blue.catbird.partridge.epochMember",
+        "blue.catbird.partridge.otcSession",
+        "blue.catbird.partridge.ownerBatch",
+        "blue.catbird.partridge.attachmentManifest",
+        "blue.catbird.partridge.readState",
+        "blue.catbird.partridge.circleOwnerState",
+        "blue.catbird.partridge.inviteLinkSecret"
+      ]
+    }
+  }
+}

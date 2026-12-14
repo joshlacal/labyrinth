@@ -361,7 +361,7 @@ proptest! {
         let host = MemorySpaceHost::new();
         let net = MemoryBackend::new();
         let owner_space = SpaceRef::parse_hedged(&format!(
-            "at:space/{ALICE}/blue.catbird.labyrinth.mailbox/self"
+            "at:space/{ALICE}/blue.catbird.partridge.mailbox/self"
         ))
         .expect("owner space");
         host.grant_space_member(&owner_space, ALICE);

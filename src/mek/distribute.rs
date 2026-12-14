@@ -40,7 +40,7 @@ pub struct MekRecipient {
     pub ciphertext: Vec<u8>,
 }
 
-/// A `blue.catbird.labyrinth.mek` record, as plain data.
+/// A `blue.catbird.partridge.mek` record, as plain data.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MekRecord {
     pub thread_id: String,

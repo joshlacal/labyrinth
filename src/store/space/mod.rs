@@ -29,10 +29,10 @@ use crate::sign::XVerifyingKey;
 use crate::{Error, Result};
 
 /// `spaceType` of the personal mailbox Space.
-pub const MAILBOX_SPACE_TYPE: &str = "blue.catbird.labyrinth.mailbox";
+pub const MAILBOX_SPACE_TYPE: &str = "blue.catbird.partridge.mailbox";
 
 /// `spaceType` of a conversation Space.
-pub const CONVERSATION_SPACE_TYPE: &str = "blue.catbird.labyrinth.conversation";
+pub const CONVERSATION_SPACE_TYPE: &str = "blue.catbird.partridge.conversation";
 
 /// `skey` of the personal mailbox Space (one per account).
 pub const MAILBOX_SKEY: &str = "self";
@@ -579,7 +579,7 @@ impl SpaceRef {
         }
     }
 
-    /// Conversation Space `at:space/{authority_did}/blue.catbird.labyrinth.conversation/{skey}`.
+    /// Conversation Space `at:space/{authority_did}/blue.catbird.partridge.conversation/{skey}`.
     pub fn conversation(authority_did: &str, skey: &str) -> Self {
         Self {
             space_did: authority_did.to_owned(),
@@ -868,7 +868,7 @@ impl SpaceMailboxStore {
             .with_key_publisher(mailbox_keys)
     }
 
-    /// Validated constructor checking `space` is `blue.catbird.labyrinth.mailbox` owned by `owner_did`.
+    /// Validated constructor checking `space` is `blue.catbird.partridge.mailbox` owned by `owner_did`.
     pub fn in_space(
         owner_did: &str,
         space: SpaceRef,
@@ -2244,7 +2244,7 @@ mod bounded_tests {
         let transport: Arc<dyn SpaceRpc> = Scripted::raw(std::iter::empty());
         let wrong_type = SpaceRef {
             space_did: "did:plc:alice".into(),
-            space_type: "blue.catbird.labyrinth.conversation".into(),
+            space_type: "blue.catbird.partridge.conversation".into(),
             skey: "self".into(),
         };
         assert_eq!(

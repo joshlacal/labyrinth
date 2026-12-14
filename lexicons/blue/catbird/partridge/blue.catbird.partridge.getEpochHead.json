@@ -1,0 +1,70 @@
+{
+  "lexicon": 1,
+  "id": "blue.catbird.partridge.getEpochHead",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "A DID's recorded epoch head; the latest when epochNumber is absent. Directory endpoint: any authenticated chat device may call it. Common errors: NotAuthorized, AccountSessionExpired, DeviceRevoked, RateLimited, InvalidRequest, PayloadTooLarge, QuotaExceeded.",
+      "parameters": {
+        "type": "params",
+        "required": [
+          "did"
+        ],
+        "properties": {
+          "did": {
+            "type": "string",
+            "format": "did",
+            "description": "The account."
+          },
+          "epochNumber": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1099511627776,
+            "description": "Epoch number."
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "epoch",
+            "receivedAt"
+          ],
+          "properties": {
+            "epoch": {
+              "type": "ref",
+              "ref": "blue.catbird.partridge.defs#epochPublic"
+            },
+            "chain": {
+              "type": "array",
+              "description": "[Gate 6] Contiguous verified hash-chained EpochPublic headers from floorSeq..=epoch.epochNumber proving directory consistency.",
+              "maxLength": 1024,
+              "items": {
+                "type": "ref",
+                "ref": "blue.catbird.partridge.defs#epochPublic"
+              }
+            },
+            "floorSeq": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1099511627776,
+              "description": "Lowest epochNumber retained in the directory hash chain."
+            },
+            "receivedAt": {
+              "type": "string",
+              "format": "datetime",
+              "description": "When mls-ds recorded it."
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "EpochNotFound"
+        }
+      ]
+    }
+  }
+}

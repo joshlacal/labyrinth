@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
-description = "Standalone rate-limited, HPKE-sealed v3 Labyrinth recovery-share custodian (#labyrinth_recovery)"
+description = "Standalone rate-limited, hybrid-PQ sealed v3 Partridge recovery-share custodian (#labyrinth_recovery)"
 
 [dependencies]
 aes-gcm = "0.10"
@@ -14,8 +14,7 @@ chrono = { version = "0.4", features = ["serde"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 hex = "0.4"
 hmac = "0.12"
-hpke-rs = "=0.8.1"
-hpke-rs-rust-crypto = "=0.8.0"
+labyrinth-protocol = { path = "../labyrinth-protocol" }
 multibase = "0.9"
 rand = "0.8"
 rusqlite = { version = "0.32", features = ["bundled"] }
@@ -31,7 +30,6 @@ x25519-dalek = { version = "2", features = ["static_secrets"] }
 zeroize = { version = "1.8", features = ["derive"] }
 
 [dev-dependencies]
-hpke-rs-libcrux = "=0.8.1"
 reqwest = { version = "0.12", features = ["json"] }
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }

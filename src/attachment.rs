@@ -2,7 +2,7 @@
 //!
 //! Encrypted attachment bytes are uploaded via `com.atproto.repo.uploadBlob` to
 //! the sender's PDS and immediately promoted from `.staged` to `.space` by
-//! committing a `blue.catbird.labyrinth.attachmentManifest` record inside the
+//! committing a `blue.catbird.partridge.attachmentManifest` record inside the
 //! conversation Space (or personal mailbox Space on leave re-archive).
 
 use subtle::ConstantTimeEq as _;

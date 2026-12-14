@@ -101,7 +101,7 @@ fn space_backends(
     convo_space: &SpaceRef,
 ) -> Backends {
     let mb_space = SpaceRef::parse(&format!(
-        "at:space/{did}/blue.catbird.labyrinth.mailbox/self"
+        "at:space/{did}/blue.catbird.partridge.mailbox/self"
     ))
     .unwrap();
     let mailbox = SpaceMailboxStore::new(host.client(did), mb_space, did.to_owned())
@@ -375,7 +375,7 @@ fn perf_labyrinth_spaces_suite() {
     );
     let host = MemorySpaceHost::new();
     let convo_space = SpaceRef::parse(&format!(
-        "at:space/{SEQUENCER_DID}/blue.catbird.labyrinth.conversation/{CONVO_ID}"
+        "at:space/{SEQUENCER_DID}/blue.catbird.partridge.conversation/{CONVO_ID}"
     ))
     .unwrap();
     let mut alice = make_space_client(ALICE_DID, 1, &net, &host, &convo_space);

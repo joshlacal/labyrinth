@@ -1,0 +1,60 @@
+{
+  "lexicon": 1,
+  "id": "blue.catbird.partridge.publishEpochHead",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Publish or re-publish the head of a Partridge mailbox epoch into the mls-ds head directory. Every call carries promotionSig signed over 'PARTRIDGE-PROMOTE-V1:' || did || ':' || device_id || ':' || caller_signing_key(32) || head(32) under the previous epoch's signing key (for chained promotions) or this epoch's signing key (for genesis). mls-ds enforces promotionSig unconditionally on every pending_approval chained promotion. Its attestation must be by the calling chat device's own key. Identical bytes succeed again. Common errors: NotAuthorized, AccountSessionExpired, DeviceRevoked, RateLimited, InvalidRequest, PayloadTooLarge, QuotaExceeded.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "epoch",
+            "promotionSig"
+          ],
+          "properties": {
+            "epoch": {
+              "type": "ref",
+              "ref": "blue.catbird.partridge.defs#epochPublic"
+            },
+            "promotionSig": {
+              "type": "bytes",
+              "minLength": 64,
+              "maxLength": 64,
+              "description": "Required 64-byte XEdDSA signature over 'PARTRIDGE-PROMOTE-V1:' || did || ':' || device_id || ':' || caller_signing_key(32) || head(32), signed by prev_signing_key (chained promotion) or epoch.signingPubkey (genesis)."
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [],
+          "properties": {}
+        }
+      },
+      "errors": [
+        {
+          "name": "InvalidEpochChain"
+        },
+        {
+          "name": "EpochHeadConflict"
+        },
+        {
+          "name": "AttestationNotCurrent"
+        },
+        {
+          "name": "EpochNotFound"
+        },
+        {
+          "name": "AttestationNotCaller"
+        },
+        {
+          "name": "PartridgeDeviceNotBound"
+        }
+      ]
+    }
+  }
+}

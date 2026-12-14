@@ -2,25 +2,31 @@
 name = "labyrinth-protocol"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "MIT OR Apache-2.0"
-description = "Zero-secrets Labyrinth protocol verification primitives (I13 sequencer receipts, archive commitments, EpochPublic chain + membersHash)"
+description = "Zero-secrets Partridge (Labyrinth) protocol verification & hybrid-PQ transit primitives (I13 receipts, archive commitments, EpochPublic chain + promotionSig, V3 PQ share transit)"
 
 [dependencies]
+aes-gcm = "0.11"
 curve25519-dalek = { version = "4", default-features = false, features = ["alloc", "precomputed-tables", "zeroize"] }
 ed25519-dalek = { version = "2", default-features = false, features = ["alloc", "zeroize"] }
+getrandom = "0.4"
 hex = "0.4"
 hkdf = "0.12"
 hmac = "0.12"
+ml-kem = { version = "0.3", features = ["zeroize", "hazmat"] }
 p256 = { version = "0.13", features = ["ecdsa"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 subtle = "2.6"
 thiserror = "2"
+x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"] }
+zeroize = { version = "1.9", features = ["derive"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-getrandom = { version = "0.2", features = ["js"] }
+getrandom = { version = "0.4", features = ["wasm_js"] }
+getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
 
 [dev-dependencies]
 ed25519-dalek = { version = "2", features = ["rand_core"] }

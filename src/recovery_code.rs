@@ -236,8 +236,20 @@ pub struct RecoveryCode {
 }
 
 impl RecoveryCode {
-    /// Generate a fresh code: 34 uniform entropy symbols plus ECC.
+    /// Generate a fresh version-3 recovery code (erasable share): 34 uniform
+    /// entropy symbols plus ECC.
     pub fn generate() -> Result<Self> {
+        Self::generate_version(CodeVersion::V3)
+    }
+
+    /// Generate a fresh version-2 recovery code (code-only, no server share;
+    /// used for offline/keychain bundles when no recovery-share store is attached).
+    pub fn generate_v2() -> Result<Self> {
+        Self::generate_version(CodeVersion::V2)
+    }
+
+    /// Generate a fresh code for the specified [`CodeVersion`].
+    pub fn generate_version(version: CodeVersion) -> Result<Self> {
         let mut bytes = Zeroizing::new([0u8; ENTROPY_LEN]);
         random(bytes.as_mut())?;
         // 256 is a multiple of 32, so masking is exactly uniform.
@@ -245,7 +257,7 @@ impl RecoveryCode {
         for (e, b) in entropy.iter_mut().zip(bytes.iter()) {
             *e = b & 0x1f;
         }
-        Ok(Self::from_entropy_versioned(&entropy, CodeVersion::V2))
+        Ok(Self::from_entropy_versioned(&entropy, version))
     }
 
     /// Build the code for given entropy symbols (each `< 32`). Deterministic;
@@ -762,7 +774,8 @@ mod tests {
             let c = RecoveryCode::generate().unwrap();
             let s = c.to_string();
             assert_eq!(s.len(), 40);
-            assert!(s.starts_with("20"));
+            assert!(s.starts_with("30"));
+            assert_eq!(c.version(), CodeVersion::V3);
             assert_eq!(RecoveryCode::parse(&s).unwrap(), c);
             let grouped = format!("{c:#}");
             assert_eq!(grouped.len(), 49);
@@ -819,12 +832,12 @@ mod tests {
                 Some(Error::UnsupportedCodeVersion)
             );
         }
-        // Version '3' on the same word is a different, valid code.
+        // Version '2' on the same word is a different, valid code.
         let mut t = s.clone();
-        t.replace_range(0..1, "3");
-        let v3 = RecoveryCode::parse(&t).unwrap();
-        assert_eq!(v3.version(), CodeVersion::V3);
-        assert_ne!(v3, c);
+        t.replace_range(0..1, "2");
+        let v2 = RecoveryCode::parse(&t).unwrap();
+        assert_eq!(v2.version(), CodeVersion::V2);
+        assert_ne!(v2, c);
         // Length.
         assert!(RecoveryCode::parse(&s[..39]).is_err());
         assert!(RecoveryCode::parse(&format!("{s}A")).is_err());

@@ -121,9 +121,9 @@ pub fn epoch_head(
     )
 }
 
-const SELF_SIG_PREFIX: &[u8] = b"minos.unstructured_signature.epoch_self:";
-const PREV_SIG_PREFIX: &[u8] = b"minos.unstructured_signature.epoch_prev:";
-const ATTEST_PREFIX: &str = "catbird.labyrinth.epoch_head_attest:";
+const SELF_SIG_PREFIX: &[u8] = labyrinth_protocol::transcripts::EPOCH_SELF_SIG_PREFIX;
+const PREV_SIG_PREFIX: &[u8] = labyrinth_protocol::transcripts::EPOCH_PREV_SIG_PREFIX;
+const ATTEST_PREFIX: &str = labyrinth_protocol::transcripts::EPOCH_ATTEST_PREFIX;
 
 #[inline]
 fn prefixed_self(head: &[u8; 32]) -> [u8; SELF_SIG_PREFIX.len() + 32] {
@@ -289,6 +289,52 @@ impl EpochPublic {
             return Err(Error::Malformed("epoch chain broken"));
         }
         prev_sig_key.verify(&prefixed_prev(&self.head), &prev_sig)
+    }
+
+    /// Sign a canonical `PARTRIDGE-PROMOTE-V1:` `promotionSig` (also reusable as
+    /// `recoveryChainProof`) binding `(did, device_id, caller_signing_key, self.head)`
+    /// under `epoch_signing_secret` (either this epoch's or its predecessor's signing secret).
+    pub fn sign_promotion_sig(
+        &self,
+        epoch_signing_secret: &XSigningKey,
+        did: &str,
+        device_id: &str,
+        caller_signing_key: &[u8; 32],
+    ) -> Result<[u8; 64]> {
+        let secret = zeroize::Zeroizing::new(epoch_signing_secret.to_bytes());
+        labyrinth_protocol::epoch_chain::sign_promotion_sig(
+            &secret,
+            did,
+            device_id,
+            caller_signing_key,
+            &self.head,
+        )
+        .map_err(|err| match err {
+            labyrinth_protocol::ProtocolError::RngFailure => Error::Rng,
+            _ => Error::Malformed("invalid promotionSig inputs"),
+        })
+    }
+
+    /// Verify a `PARTRIDGE-PROMOTE-V1:` `promotionSig` against `prev_signing_pubkey`
+    /// (if provided) or `self.keys.sig`.
+    pub fn verify_promotion_sig(
+        &self,
+        did: &str,
+        device_id: &str,
+        caller_signing_key: &[u8; 32],
+        prev_signing_pubkey: Option<&XVerifyingKey>,
+        promotion_sig: &[u8; 64],
+    ) -> Result<()> {
+        labyrinth_protocol::epoch_chain::verify_promotion_sig(
+            did,
+            device_id,
+            caller_signing_key,
+            &self.head,
+            prev_signing_pubkey.map(|k| &k.0),
+            &self.keys.sig.0,
+            promotion_sig,
+        )
+        .map_err(|_| Error::BadSignature)
     }
 
     /// Convert to [`labyrinth_protocol::epoch_chain::EpochPublicHeader`].
