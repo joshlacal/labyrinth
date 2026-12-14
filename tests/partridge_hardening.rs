@@ -28,7 +28,10 @@ use labyrinth::recovery_code::CodeVersion;
 use labyrinth::recovery_share::{RecoveryShare, RecoveryShares, ShareStore};
 use labyrinth::sign::TransportSigner;
 use labyrinth::store::memory::MemoryBackend;
-use labyrinth::store::{ChatDeviceStatus, KeyPublisher, MailboxStore as _, is_valid_uuid_v4};
+use labyrinth::store::{
+    ChatDeviceKey, ChatDeviceStatus, KeyPublisher, MailboxDirectory, MailboxStore as _,
+    MemberDeviceKey, SequencerReceiptKey, is_valid_uuid_v4,
+};
 use labyrinth::virtual_device::Mechanism;
 
 use net::{A, TestClock, backends};
@@ -408,4 +411,237 @@ fn otc_initiator_persists_across_processes() {
     ))
     .unwrap();
     assert_eq!(laptop.latest_epoch(), 1);
+}
+
+/// Directory wrapper mirroring S3 `mls-ds` `getChatDeviceKeys`, which filters
+/// `d.status = 'active'` and omits `pending_approval` devices.
+struct ActiveOnlyDirectory {
+    inner: Box<dyn MailboxDirectory>,
+}
+
+#[async_trait::async_trait]
+impl MailboxDirectory for ActiveOnlyDirectory {
+    async fn latest(
+        &self,
+        did: &str,
+    ) -> labyrinth::Result<Option<labyrinth::mailbox::EpochPublic>> {
+        self.inner.latest(did).await
+    }
+
+    async fn epoch(
+        &self,
+        did: &str,
+        seq: u64,
+    ) -> labyrinth::Result<Option<labyrinth::mailbox::EpochPublic>> {
+        self.inner.epoch(did, seq).await
+    }
+
+    async fn epoch_chain(
+        &self,
+        did: &str,
+    ) -> labyrinth::Result<Option<(Vec<labyrinth::protocol::EpochPublicHeader>, u64)>> {
+        self.inner.epoch_chain(did).await
+    }
+
+    async fn device_transport_keys(&self, did: &str) -> labyrinth::Result<Vec<ChatDeviceKey>> {
+        Ok(self
+            .inner
+            .device_transport_keys(did)
+            .await?
+            .into_iter()
+            .filter(ChatDeviceKey::is_current)
+            .collect())
+    }
+
+    async fn member_device_keys(
+        &self,
+        thread_id: &str,
+        did: &str,
+    ) -> labyrinth::Result<Option<Vec<MemberDeviceKey>>> {
+        self.inner.member_device_keys(thread_id, did).await
+    }
+
+    async fn sequencer_receipt_key(
+        &self,
+        thread_id: &str,
+    ) -> labyrinth::Result<Option<SequencerReceiptKey>> {
+        self.inner.sequencer_receipt_key(thread_id).await
+    }
+}
+
+struct NoDeviceIdSigner(SigningKey);
+
+impl TransportSigner for NoDeviceIdSigner {
+    fn transport_public_key(&self) -> [u8; 32] {
+        self.0.verifying_key().to_bytes()
+    }
+
+    fn sign_transport(&self, msg: &[u8]) -> [u8; 64] {
+        self.0.sign(msg).to_bytes()
+    }
+}
+
+#[test]
+fn pending_approval_devices_promote_via_recovery_and_otc_with_active_only_directory() {
+    let net = MemoryBackend::new();
+    let clock = TestClock::default();
+
+    let dev1_id = "10000000-0000-4000-8000-000000000001";
+    let dev2_id = "20000000-0000-4000-8000-000000000002";
+    let dev3_id = "30000000-0000-4000-8000-000000000003";
+    let dev_revoked_id = "40000000-0000-4000-8000-000000000004";
+    let dev_unatt_id = "50000000-0000-4000-8000-000000000005";
+    let dev_nosig_id = "60000000-0000-4000-8000-000000000006";
+
+    let dev1 = DeviceSigner::new(dev1_id, 11);
+    let dev2 = DeviceSigner::new(dev2_id, 12);
+    let dev3 = DeviceSigner::new(dev3_id, 13);
+    let dev_revoked = DeviceSigner::new(dev_revoked_id, 14);
+    let dev_unatt = DeviceSigner::new(dev_unatt_id, 15);
+    let dev_nosig = NoDeviceIdSigner(SigningKey::from_bytes(&[16; 32]));
+
+    let pk2 = dev2.transport_public_key();
+    let pk3 = dev3.transport_public_key();
+    let pk_nosig = dev_nosig.transport_public_key();
+
+    net.register_chat_device_with_id(A, dev1_id, dev1.transport_public_key());
+    net.register_chat_device_with_status(A, Some(dev2_id), pk2, ChatDeviceStatus::PendingApproval);
+    net.register_chat_device_with_status(A, Some(dev3_id), pk3, ChatDeviceStatus::PendingApproval);
+    net.register_chat_device_with_id(A, dev_revoked_id, dev_revoked.transport_public_key());
+    net.remove_chat_device(A, dev_revoked.transport_public_key(), 100);
+    net.register_chat_device_with_status(
+        A,
+        Some(dev_unatt_id),
+        dev_unatt.transport_public_key(),
+        ChatDeviceStatus::Unattested,
+    );
+    net.register_chat_device_with_status(
+        A,
+        Some(dev_nosig_id),
+        pk_nosig,
+        ChatDeviceStatus::PendingApproval,
+    );
+
+    let mut b1 = backends(&net, &clock, A);
+    b1.publishers.push(Box::new(net.ds_publisher(A)));
+    let mut phone = block_on(Labyrinth::initialize(A, Box::new(dev1), b1)).unwrap();
+
+    let shares = MemoryShares::new(A);
+    phone.set_recovery_shares(Some(RecoveryShares::read_write(shares.boxed())));
+    let setup = block_on(phone.create_recovery_code(Mechanism::Code)).unwrap();
+    assert_eq!(setup.code.version(), CodeVersion::V3);
+
+    // Revoked and unattested callers fail closed immediately on recovery restore.
+    assert_eq!(
+        block_on(Labyrinth::restore_with_recovery_code_shared(
+            A,
+            setup.code.as_str(),
+            Box::new(dev_revoked),
+            backends(&net, &clock, A),
+            Some(RecoveryShares::read_write(shares.boxed())),
+        ))
+        .err(),
+        Some(Error::Unattested)
+    );
+    assert_eq!(
+        block_on(Labyrinth::restore_with_recovery_code_shared(
+            A,
+            setup.code.as_str(),
+            Box::new(dev_unatt),
+            backends(&net, &clock, A),
+            Some(RecoveryShares::read_write(shares.boxed())),
+        ))
+        .err(),
+        Some(Error::Unattested)
+    );
+
+    // S1/S3 recovery restore: `dev2` is `PendingApproval` AND absent from the
+    // active-only `getChatDeviceKeys` directory, yet restores `E0 -> E1`, emits
+    // `promotionSig`, and is atomically promoted to `Active` by `MemoryDsPublisher`.
+    let mut b2 = backends(&net, &clock, A);
+    b2.directory = Box::new(ActiveOnlyDirectory {
+        inner: Box::new(net.directory()),
+    });
+    b2.publishers.push(Box::new(net.ds_publisher(A)));
+    let (mut laptop, enroll2) = block_on(Labyrinth::restore_with_recovery_code_shared(
+        A,
+        setup.code.as_str(),
+        Box::new(dev2),
+        b2,
+        Some(RecoveryShares::read_write(shares.boxed())),
+    ))
+    .unwrap();
+    assert_eq!(enroll2.unfinished, None);
+    assert_eq!(laptop.latest_epoch(), 1);
+    assert!(
+        block_on(net.directory().device_transport_keys(A))
+            .unwrap()
+            .iter()
+            .any(|k| k.key == pk2 && k.is_current()),
+        "dev2 must be promoted to Active by publishEpochHead(promotionSig)"
+    );
+    block_on(phone.sync_epochs()).unwrap();
+    assert_eq!(phone.latest_epoch(), 1);
+
+    // S1/S3 OTC enrollment: `dev3` is `PendingApproval` AND absent from the
+    // active-only directory, enrolls `E1 -> E2`, and promotes to `Active`.
+    let mut offer = phone.otc_offer().unwrap();
+    let (init3, hello3) = Labyrinth::otc_start(A, offer.code().as_str()).unwrap();
+    let reply3 = block_on(phone.otc_respond(&mut offer, &hello3)).unwrap();
+    let mut b3 = backends(&net, &clock, A);
+    b3.directory = Box::new(ActiveOnlyDirectory {
+        inner: Box::new(net.directory()),
+    });
+    b3.publishers.push(Box::new(net.ds_publisher(A)));
+    let (tablet, enroll3) = block_on(Labyrinth::enroll_via_otc(
+        A,
+        init3,
+        &reply3.message,
+        &reply3.sealed_payload,
+        Box::new(dev3),
+        b3,
+    ))
+    .unwrap();
+    assert_eq!(enroll3.unfinished, None);
+    assert_eq!(tablet.latest_epoch(), 2);
+    assert!(
+        block_on(net.directory().device_transport_keys(A))
+            .unwrap()
+            .iter()
+            .any(|k| k.key == pk3 && k.is_current()),
+        "dev3 must be promoted to Active by OTC publishEpochHead(promotionSig)"
+    );
+    block_on(laptop.sync_epochs()).unwrap();
+    assert_eq!(laptop.latest_epoch(), 2);
+
+    // A `PendingApproval` caller that omits `promotionSig` (no device_id) MUST NOT
+    // be promoted on `MemoryDsPublisher`.
+    let mut offer_nosig = phone.otc_offer().unwrap();
+    let (init_ns, hello_ns) = Labyrinth::otc_start(A, offer_nosig.code().as_str()).unwrap();
+    let reply_ns = block_on(phone.otc_respond(&mut offer_nosig, &hello_ns)).unwrap();
+    let mut b_ns = backends(&net, &clock, A);
+    b_ns.publishers.push(Box::new(net.ds_publisher(A)));
+    let (_nosig_client, enroll_ns) = block_on(Labyrinth::enroll_via_otc(
+        A,
+        init_ns,
+        &reply_ns.message,
+        &reply_ns.sealed_payload,
+        Box::new(dev_nosig),
+        b_ns,
+    ))
+    .unwrap();
+    assert_eq!(enroll_ns.unfinished, Some(Error::Unattested));
+    assert!(
+        !block_on(net.directory().device_transport_keys(A))
+            .unwrap()
+            .iter()
+            .any(|k| k.key == pk_nosig && k.is_current()),
+        "PendingApproval device without promotionSig must remain unpromoted"
+    );
+    // And `phone` syncing the unpromoted `PendingApproval` opener's epoch rejects it
+    // as `Error::Unattested` in `step_forward`.
+    assert_eq!(
+        block_on(phone.sync_epochs()).unwrap_err(),
+        Error::Unattested
+    );
 }

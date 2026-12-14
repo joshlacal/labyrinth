@@ -23,7 +23,7 @@ use crate::records::{Device, Epoch, EpochMember, VirtualDevice, datetime_from_ms
 use crate::recovery_code::{CodeVersion, RecoveryCode};
 use crate::recovery_share::{RecoveryShare, RecoveryShares};
 use crate::sign::{TransportSigner, XVerifyingKey};
-use crate::store::{AtomicEnrollBundle, EnrollCleanup};
+use crate::store::{AtomicEnrollBundle, ChatDeviceKey, ChatDeviceStatus, EnrollCleanup};
 use crate::virtual_device::{self, Mechanism, OtcPayload, RestoredState, passkey};
 use crate::{Error, Result};
 
@@ -704,9 +704,7 @@ impl Labyrinth {
         } = prepared;
         let mine = transport.transport_public_key();
         let current = b.directory.device_transport_keys(did).await?;
-        if !current.iter().any(|k| k.is_current() && k.key == mine) {
-            return Err(Error::Unattested);
-        }
+        check_enrolling_transport_key(&current, mine)?;
         let latest = reached.last().expect("non-empty");
         let vdev_key = restored.device.public().device_key_pub;
         let (device, public, _) = virtual_device::enroll_from_virtual(&restored, latest)?;
@@ -874,9 +872,7 @@ impl Labyrinth {
     ) -> Result<(Self, Enrollment)> {
         let mine = transport.transport_public_key();
         let current = b.directory.device_transport_keys(did).await?;
-        if !current.iter().any(|k| k.is_current() && k.key == mine) {
-            return Err(Error::Unattested);
-        }
+        check_enrolling_transport_key(&current, mine)?;
         let session_key = initiator.finish(response)?;
         let payload = OtcPayload::open(&session_key, sealed_payload)?;
         let epoch: &EpochSecret = &payload.epoch;
@@ -992,4 +988,27 @@ impl Labyrinth {
             },
         ))
     }
+}
+
+/// Pre-flight check on the enrolling device's transport key before atomic
+/// recovery-code, passkey, or OTC enrollment (`S1`/`S3`):
+/// - Rejects any key known to be `Revoked` (or carrying `removed_at`) or
+///   `Unattested`.
+/// - Permits `Active` keys, `PendingApproval` keys, and keys absent from an
+///   active-only `getChatDeviceKeys` response (`S3`), so the subsequent
+///   `publishEpochHead(promotionSig)` call can atomically promote the
+///   `pending_approval` device to `active` on `mls-ds`.
+fn check_enrolling_transport_key(current: &[ChatDeviceKey], mine: [u8; 32]) -> Result<()> {
+    let disallowed = current.iter().any(|k| {
+        k.key == mine
+            && (k.removed_at.is_some()
+                || matches!(
+                    k.status,
+                    ChatDeviceStatus::Revoked | ChatDeviceStatus::Unattested
+                ))
+    });
+    if disallowed {
+        return Err(Error::Unattested);
+    }
+    Ok(())
 }

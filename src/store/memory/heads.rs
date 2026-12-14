@@ -6,7 +6,8 @@ use super::MemoryBackend;
 use crate::mailbox::EpochPublic;
 use crate::records::MailboxKeysRecord;
 use crate::store::{
-    ChatDeviceKey, KeyPublisher, MailboxDirectory, MemberDeviceKey, SequencerReceiptKey,
+    ChatDeviceKey, ChatDeviceStatus, KeyPublisher, MailboxDirectory, MemberDeviceKey,
+    SequencerReceiptKey,
 };
 use crate::{Error, Result};
 
@@ -116,38 +117,130 @@ impl MemoryBackend {
 
     /// Records `epoch` as `did`'s next head with `mls-ds`'s checks.
     pub(crate) fn record_ds_head(&self, did: &str, epoch: &EpochPublic) -> Result<()> {
+        self.record_ds_head_with_promotion_sig(did, epoch, None)
+    }
+
+    /// Records `epoch` as `did`'s next head with `mls-ds`'s checks, atomically
+    /// promoting a `PendingApproval` caller to `Active` when `epoch` chains
+    /// contiguously from the current DS head and carries a valid
+    /// `PARTRIDGE-PROMOTE-V1:` `promotion_sig` (S1).
+    pub(crate) fn record_ds_head_with_promotion_sig(
+        &self,
+        did: &str,
+        epoch: &EpochPublic,
+        promotion_sig: Option<&[u8; 64]>,
+    ) -> Result<()> {
         epoch.verify(did, None)?;
-        let current = self
-            .chat_keys(did)
-            .iter()
-            .any(|k| k.is_current() && k.key == epoch.attestation.transport_public_key);
-        if !current {
+        let caller_key = epoch.attestation.transport_public_key;
+        let mut guard = self.lock();
+        let s = &mut *guard;
+
+        let caller_active = s.chat_devices.get(did).is_some_and(|d| {
+            d.current
+                .iter()
+                .any(|(k, _, status)| *k == caller_key && status.is_active_verified())
+        });
+        let pending_device_id = if caller_active {
+            None
+        } else {
+            s.chat_devices.get(did).and_then(|d| {
+                d.current.iter().find_map(|(k, id, status)| {
+                    if *k == caller_key && *status == ChatDeviceStatus::PendingApproval {
+                        id.clone()
+                    } else {
+                        None
+                    }
+                })
+            })
+        };
+        if !caller_active && pending_device_id.is_none() {
             return Err(Error::Unattested);
         }
-        let mut s = self.lock();
+
         let expected_genesis_seq = s.ds_floors.get(did).copied().unwrap_or(0);
         let chain = s.ds_heads.entry(did.to_owned()).or_default();
         if let Some(have) = chain.get(&epoch.seq) {
-            return if have == epoch {
-                Ok(())
-            } else {
-                Err(Error::Conflict)
-            };
+            if have != epoch {
+                return Err(Error::Conflict);
+            }
+            if !caller_active {
+                let device_id = pending_device_id.as_deref().ok_or(Error::Unattested)?;
+                let sig = promotion_sig.ok_or(Error::Unattested)?;
+                if epoch.is_genesis() {
+                    return Err(Error::Unattested);
+                }
+                let prev = epoch
+                    .seq
+                    .checked_sub(1)
+                    .and_then(|p| chain.get(&p))
+                    .ok_or(Error::Unattested)?;
+                labyrinth_protocol::epoch_chain::verify_promotion_sig(
+                    did,
+                    device_id,
+                    &caller_key,
+                    &epoch.head,
+                    Some(&prev.keys.sig.0),
+                    &epoch.keys.sig.0,
+                    sig,
+                )
+                .map_err(|_| Error::Unattested)?;
+                if let Some(d) = s.chat_devices.get_mut(did) {
+                    for (k, _, status) in &mut d.current {
+                        if *k == caller_key && *status == ChatDeviceStatus::PendingApproval {
+                            *status = ChatDeviceStatus::Active;
+                        }
+                    }
+                }
+            }
+            return Ok(());
         }
-        let contiguous = match chain.iter().next_back() {
-            None => epoch.seq == expected_genesis_seq && epoch.is_genesis(),
+
+        let prev_sig_pub = match chain.iter().next_back() {
+            None => {
+                if !(epoch.seq == expected_genesis_seq && epoch.is_genesis()) {
+                    return Err(Error::Malformed("InvalidEpochChain"));
+                }
+                None
+            }
             Some((n, prev)) => {
-                epoch.seq == n + 1
+                if !(epoch.seq == n + 1
                     && epoch.prev_head == Some(prev.head)
                     && epoch
                         .verify_link(prev.seq, &prev.head, &prev.keys.sig)
-                        .is_ok()
+                        .is_ok())
+                {
+                    return Err(Error::Malformed("InvalidEpochChain"));
+                }
+                Some(prev.keys.sig.0)
             }
         };
-        if !contiguous {
-            return Err(Error::Malformed("InvalidEpochChain"));
+
+        if !caller_active {
+            // S1: pending_approval promotion requires a contiguous chained epoch
+            // (never genesis) plus a valid PARTRIDGE-PROMOTE-V1 promotionSig.
+            let prev_pk = prev_sig_pub.ok_or(Error::Unattested)?;
+            let device_id = pending_device_id.as_deref().ok_or(Error::Unattested)?;
+            let sig = promotion_sig.ok_or(Error::Unattested)?;
+            labyrinth_protocol::epoch_chain::verify_promotion_sig(
+                did,
+                device_id,
+                &caller_key,
+                &epoch.head,
+                Some(&prev_pk),
+                &epoch.keys.sig.0,
+                sig,
+            )
+            .map_err(|_| Error::Unattested)?;
         }
+
         chain.insert(epoch.seq, epoch.clone());
+        if !caller_active && let Some(d) = s.chat_devices.get_mut(did) {
+            for (k, _, status) in &mut d.current {
+                if *k == caller_key && *status == ChatDeviceStatus::PendingApproval {
+                    *status = ChatDeviceStatus::Active;
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -157,6 +250,18 @@ impl MemoryBackend {
 impl KeyPublisher for MemoryDsPublisher {
     async fn publish(&self, record: &MailboxKeysRecord) -> Result<()> {
         self.backend.record_ds_head(&self.did, &record.to_public()?)
+    }
+
+    async fn publish_with_promotion_sig(
+        &self,
+        record: &MailboxKeysRecord,
+        promotion_sig: Option<&[u8; 64]>,
+    ) -> Result<()> {
+        self.backend.record_ds_head_with_promotion_sig(
+            &self.did,
+            &record.to_public()?,
+            promotion_sig,
+        )
     }
 
     async fn retract(&self) -> Result<()> {

@@ -204,6 +204,16 @@ fn parse_recipient_public_key(
     let pk_x: [u8; 32] = recipient_public_key[..32]
         .try_into()
         .expect("32-byte X25519 public key");
+    // Reject all small-order / non-contributory Curve25519 points (order dividing 8).
+    // `X25519StaticSecret::from([0u8; 32])` clamps to scalar `2^254`, which is a
+    // multiple of 8 and coprime to both prime subgroup orders `l` and `l'`, so
+    // `was_contributory()` is false iff `pk_x` has order dividing 8.
+    let probe = X25519StaticSecret::from([0u8; 32]).diffie_hellman(&X25519PublicKey::from(pk_x));
+    if !probe.was_contributory() {
+        return Err(ProtocolError::BadPublicKey(
+            "non-contributory X25519 recipient public key",
+        ));
+    }
     let ek_bytes = &recipient_public_key[32..];
     let arr = Array::try_from(ek_bytes)
         .map_err(|_| ProtocolError::BadPublicKey("invalid ML-KEM-768 encapsulation key length"))?;
@@ -402,14 +412,60 @@ mod tests {
             Err(ProtocolError::MalformedRecoveryTransit(_))
         ));
 
-        // All-zero (small-order) X25519 key with valid ML-KEM key is rejected.
+        // Small-order / non-contributory X25519 keys (all-zero, order-2/4/8 points,
+        // and non-canonical p-1 / p / p+1) are rejected by BOTH validation and seal.
         let kp = RecoveryTransitKeypair::generate().unwrap();
-        let mut bad_x = kp.public_key_bytes();
-        bad_x[..32].fill(0);
-        assert!(matches!(
-            seal_recovery_share(did, &vid, &bad_x, &share),
-            Err(ProtocolError::BadPublicKey(_))
-        ));
+        let small_order_points: [[u8; 32]; 7] = [
+            // 0
+            [0u8; 32],
+            // 1
+            [
+                1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0,
+            ],
+            // Order-8 point 1
+            [
+                0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f,
+                0xc4, 0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16,
+                0x5f, 0x49, 0xb8, 0x00,
+            ],
+            // Order-8 point 2
+            [
+                0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83,
+                0xef, 0x5b, 0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd,
+                0xd0, 0x9f, 0x11, 0x57,
+            ],
+            // p - 1
+            [
+                0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0x7f,
+            ],
+            // p
+            [
+                0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0x7f,
+            ],
+            // p + 1
+            [
+                0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0x7f,
+            ],
+        ];
+        for bad_point in small_order_points {
+            let mut bad_x = kp.public_key_bytes();
+            bad_x[..32].copy_from_slice(&bad_point);
+            assert!(matches!(
+                validate_recovery_recipient_public_key(&bad_x),
+                Err(ProtocolError::BadPublicKey(_))
+            ));
+            assert!(matches!(
+                seal_recovery_share(did, &vid, &bad_x, &share),
+                Err(ProtocolError::BadPublicKey(_))
+            ));
+        }
 
         // Invalid ML-KEM-768 encapsulation key modulus (FIPS 203 check) is rejected.
         let mut bad_ek = kp.public_key_bytes();

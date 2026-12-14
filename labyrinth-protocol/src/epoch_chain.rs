@@ -325,6 +325,11 @@ pub fn verify_recovery_chain_proof(
             "recoveryChainProof requires a chained epoch, not a genesis epoch",
         ));
     }
+    if anchor_head.is_none() && epoch_chain.len() < 2 {
+        return Err(ProtocolError::BadPromotionSignature(
+            "unanchored recoveryChainProof requires at least 2 chained epochs",
+        ));
+    }
     if let Some(anchor) = anchor_head {
         let anchored = epoch_chain.iter().any(|h| bool::from(h.head.ct_eq(anchor)));
         if !anchored {
@@ -962,6 +967,24 @@ mod tests {
                 0,
                 None,
                 &sig_fresh,
+            )
+            .is_err()
+        );
+
+        // Unanchored 1-element non-genesis header (forged `prev_head`/`prev_sig`
+        // without an ancestor in `epoch_chain`) is REJECTED.
+        let forged_e5 = make_header(did, 5, &sk_fresh, Some((&e0, &sk_fresh)), &attester);
+        let sig_forged_e5 =
+            sign_promotion_sig(&sk_fresh, did, device_id, &req_key, &forged_e5.head).unwrap();
+        assert!(
+            verify_recovery_chain_proof(
+                did,
+                device_id,
+                &req_key,
+                &[forged_e5],
+                0,
+                None,
+                &sig_forged_e5,
             )
             .is_err()
         );

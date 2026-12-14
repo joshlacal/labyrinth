@@ -155,6 +155,15 @@ impl ChatDeviceKey {
         self
     }
 
+    /// True iff this key is (or was) an active verified chat device, excluding
+    /// `PendingApproval` and `Unattested` devices that never earned account authority.
+    pub fn is_verified_device(&self) -> bool {
+        matches!(
+            self.status,
+            ChatDeviceStatus::Active | ChatDeviceStatus::Revoked
+        )
+    }
+
     /// True iff this key is unrevoked AND has `ChatDeviceStatus::Active`
     /// (explicitly rejecting `PendingApproval`, `Unattested`, and `Revoked`).
     pub fn is_current(&self) -> bool {
@@ -162,16 +171,16 @@ impl ChatDeviceKey {
     }
 
     /// Whether this key may vouch for something timestamped `at_ms`:
-    /// `PendingApproval` and `Unattested` devices never vouch; active/revoked
-    /// keys vouch while current or strictly before `removed_at`.
+    /// - `Active`: vouches while unrevoked, or strictly before `removed_at`.
+    /// - `Revoked`: vouches only strictly before an explicit `removed_at`
+    ///   (a revoked entry with `removed_at: None` fails closed).
+    /// - `PendingApproval` and `Unattested`: never vouch.
     pub fn valid_at(&self, at_ms: u64) -> bool {
-        if matches!(
-            self.status,
-            ChatDeviceStatus::PendingApproval | ChatDeviceStatus::Unattested
-        ) {
-            return false;
+        match self.status {
+            ChatDeviceStatus::Active => self.removed_at.is_none_or(|r| at_ms < r),
+            ChatDeviceStatus::Revoked => self.removed_at.is_some_and(|r| at_ms < r),
+            ChatDeviceStatus::PendingApproval | ChatDeviceStatus::Unattested => false,
         }
-        self.removed_at.is_none_or(|r| at_ms < r)
     }
 }
 
@@ -395,19 +404,31 @@ mod tests {
         let pending = ChatDeviceKey::pending([2; 32], Some(pending_id.into()));
         let unattested = ChatDeviceKey::unattested([3; 32], Some(unattested_id.into()));
         let revoked = ChatDeviceKey::revoked([4; 32], 500, Some(active_id.into()));
+        let revoked_no_ts = ChatDeviceKey::current([5; 32]).with_status(ChatDeviceStatus::Revoked);
 
         assert!(active.is_current());
         assert!(!pending.is_current());
         assert!(!unattested.is_current());
         assert!(!revoked.is_current());
+        assert!(!revoked_no_ts.is_current());
+
+        assert!(active.is_verified_device());
+        assert!(!pending.is_verified_device());
+        assert!(!unattested.is_verified_device());
+        assert!(revoked.is_verified_device());
+        assert!(revoked_no_ts.is_verified_device());
 
         assert!(active.valid_at(100));
         assert!(!pending.valid_at(100));
         assert!(!unattested.valid_at(100));
         assert!(revoked.valid_at(499));
         assert!(!revoked.valid_at(500));
+        // A revoked entry without an explicit `removed_at` timestamp MUST fail closed.
+        assert!(!revoked_no_ts.valid_at(0));
+        assert!(!revoked_no_ts.valid_at(100));
+        assert!(!revoked_no_ts.valid_at(u64::MAX));
 
-        let keys = [active, pending, unattested, revoked];
+        let keys = [active, pending, unattested, revoked, revoked_no_ts];
         assert_eq!(keys_valid_for(&keys, None, VouchAt::Current), [[1; 32]]);
         assert!(keys_valid_for_device(&keys, None, pending_id, VouchAt::Current).is_empty());
         assert!(keys_valid_for_device(&keys, None, unattested_id, VouchAt::Current).is_empty());

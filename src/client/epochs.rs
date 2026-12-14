@@ -192,7 +192,7 @@ pub(super) async fn check_own_attester(
         .device_transport_keys(did)
         .await?
         .iter()
-        .any(|k| k.key == attester)
+        .any(|k| k.is_verified_device() && k.key == attester)
     {
         Ok(())
     } else {
@@ -291,7 +291,7 @@ async fn step_forward(
         let known_transport = dir.device_transport_keys(did).await?;
         if !known_transport
             .iter()
-            .any(|k| k.key == binding.transport_public_key)
+            .any(|k| k.is_verified_device() && k.key == binding.transport_public_key)
         {
             return Err(Error::Unattested);
         }
