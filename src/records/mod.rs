@@ -1,4 +1,4 @@
-//! atproto record shapes for every `blue.catbird.labyrinth.*` lexicon
+//! atproto record shapes for every `blue.catbird.partridge.*` lexicon
 //! (SPEC §9), with lossless conversions to and from the protocol structs.
 //!
 //! These types serialize (with `serde_json`) to the exact atproto JSON data
@@ -39,19 +39,19 @@ use crate::{Error, Result};
 
 /// Record NSIDs.
 pub mod nsid {
-    pub const DEVICE: &str = "blue.catbird.labyrinth.device";
-    pub const EPOCH: &str = "blue.catbird.labyrinth.epoch";
-    pub const EPOCH_MEMBER: &str = "blue.catbird.labyrinth.epochMember";
-    pub const VIRTUAL_DEVICE: &str = "blue.catbird.labyrinth.virtualDevice";
-    pub const OWNER_BATCH: &str = "blue.catbird.labyrinth.ownerBatch";
-    pub const OTC_SESSION: &str = "blue.catbird.labyrinth.otcSession";
-    pub const MAILBOX_KEYS: &str = "blue.catbird.labyrinth.mailboxKeys";
-    pub const MEK: &str = "blue.catbird.labyrinth.mek";
-    pub const BATCH: &str = "blue.catbird.labyrinth.batch";
-    pub const AUTHOR_REDACTION: &str = "blue.catbird.labyrinth.authorRedaction";
-    pub const ATTACHMENT_MANIFEST: &str = "blue.catbird.labyrinth.attachmentManifest";
-    pub const READ_STATE: &str = "blue.catbird.labyrinth.readState";
-    pub const CIRCLE_OWNER_STATE: &str = "blue.catbird.labyrinth.circleOwnerState";
+    pub const DEVICE: &str = "blue.catbird.partridge.device";
+    pub const EPOCH: &str = "blue.catbird.partridge.epoch";
+    pub const EPOCH_MEMBER: &str = "blue.catbird.partridge.epochMember";
+    pub const VIRTUAL_DEVICE: &str = "blue.catbird.partridge.virtualDevice";
+    pub const OWNER_BATCH: &str = "blue.catbird.partridge.ownerBatch";
+    pub const OTC_SESSION: &str = "blue.catbird.partridge.otcSession";
+    pub const MAILBOX_KEYS: &str = "blue.catbird.partridge.mailboxKeys";
+    pub const MEK: &str = "blue.catbird.partridge.mek";
+    pub const BATCH: &str = "blue.catbird.partridge.batch";
+    pub const AUTHOR_REDACTION: &str = "blue.catbird.partridge.authorRedaction";
+    pub const ATTACHMENT_MANIFEST: &str = "blue.catbird.partridge.attachmentManifest";
+    pub const READ_STATE: &str = "blue.catbird.partridge.readState";
+    pub const CIRCLE_OWNER_STATE: &str = "blue.catbird.partridge.circleOwnerState";
 }
 
 /// Most messages per `batch` / `ownerBatch` record ([CB-20]).

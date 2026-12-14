@@ -262,15 +262,18 @@ fn recovery_from_virtual_device_with_typos() {
         epochs.push(b.open_next(&prev, &[], &a));
     }
 
-    // Create the virtual device at epoch 2.
+    // Create the virtual device at epoch 2 (V3 recovery code + erasable share).
     let code = RecoveryCode::generate().unwrap();
-    let (vrec, vmember) = virtual_device::create_at(
+    let share = labyrinth::recovery_share::RecoveryShare::generate().unwrap();
+    let (vrec, vmember) = virtual_device::create_with_share(
         DID,
         &code,
+        Some(&share),
         &a,
         &epochs[2],
         Mechanism::Code,
-        "2026-11-01T00:00:00.000Z",
+        Some("2026-11-01T00:00:00.000Z"),
+        None,
     )
     .unwrap();
     b.register(&vrec.public);
@@ -292,7 +295,7 @@ fn recovery_from_virtual_device_with_typos() {
         Some(Error::BadRecoveryCode)
     );
 
-    let restored = virtual_device::open(&vrec, &found, DID).unwrap();
+    let restored = virtual_device::open_with_share(&vrec, &found, Some(&share), DID).unwrap();
     let seq = restored.epoch.seq();
     assert_eq!(seq, 2);
     let start =

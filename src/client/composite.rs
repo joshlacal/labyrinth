@@ -42,12 +42,18 @@ fn map_protocol_error(err: labyrinth_protocol::ProtocolError) -> Error {
             offered: latest_seq,
         },
         PE::BadPublicKey(_) => Error::BadPublicKey,
-        PE::BadEpochSignature(_) | PE::BadReceiptSignature => Error::BadSignature,
+        PE::BadEpochSignature(_) | PE::BadPromotionSignature(_) | PE::BadReceiptSignature => {
+            Error::BadSignature
+        }
         PE::ReceiptCommitmentMismatch => Error::ReceiptCommitmentMismatch,
         PE::ReceiptAuthorityMismatch { .. } | PE::ReceiptKeyIdMismatch { .. } => {
             Error::Malformed("sequencer receipt authority or key_id mismatch")
         }
-        PE::MalformedEpochChain(msg) | PE::MalformedReceipt(msg) => Error::Malformed(msg),
+        PE::MalformedEpochChain(msg)
+        | PE::MalformedReceipt(msg)
+        | PE::MalformedRecoveryTransit(msg) => Error::Malformed(msg),
+        PE::RngFailure => Error::Rng,
+        PE::RecoveryTransitDecrypt => Error::Decrypt,
     }
 }
 

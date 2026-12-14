@@ -167,11 +167,7 @@ fn directory_tracks_current_and_removed_devices() {
         keys,
         vec![
             ChatDeviceKey::current([2; 32]),
-            ChatDeviceKey {
-                key: [1; 32],
-                removed_at: Some(500),
-                device_id: None,
-            }
+            ChatDeviceKey::revoked([1; 32], 500, None),
         ]
     );
     assert_eq!(keys_valid_at(&keys, None), vec![[2; 32]]);

@@ -16,7 +16,8 @@ use labyrinth::records::{
     AuthorRedaction, Batch, CircleOwnerStateRecord, Device, Epoch, EpochMember, MailboxKeysRecord,
     MekDistribution, OwnerBatch, ReadStateRecord, VirtualDevice, datetime_from_ms, nsid,
 };
-use labyrinth::recovery_code::RecoveryCode;
+use labyrinth::recovery_code::{CodeVersion, RecoveryCode};
+use labyrinth::recovery_share::RecoveryShare;
 use labyrinth::sign::Ed25519Transport;
 use labyrinth::virtual_device::{self, Mechanism, passkey};
 use lexicon::Lexicons;
@@ -28,7 +29,7 @@ const DID: &str = "did:plc:recordtest";
 const THREAD: &str = "conv-3f2a";
 
 fn lexicons() -> Lexicons {
-    Lexicons::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("lexicons/blue/catbird/labyrinth"))
+    Lexicons::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("lexicons/blue/catbird/partridge"))
 }
 
 fn transport(n: u8) -> Ed25519Transport {
@@ -52,7 +53,7 @@ fn check<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(
 #[test]
 fn lexicons_are_well_formed() {
     let lex = lexicons();
-    assert_eq!(lex.docs().count(), 60);
+    assert_eq!(lex.docs().count(), 31);
     for (id, doc) in lex.docs() {
         let main = &doc["defs"]["main"];
         if let Some(t @ ("query" | "procedure")) = main["type"].as_str() {
@@ -134,24 +135,57 @@ fn mailbox_records_round_trip() {
     }
     assert!(n1.members.iter().all(|m| m.encrypted_entropy.is_some()));
 
-    // Virtual devices, with and without the passkey wrap.
+    // Virtual devices (V3 erasable recovery share), with and without passkey wrap + rpId.
     let code = RecoveryCode::generate().unwrap();
-    let (vrec, _) =
-        virtual_device::create_at(DID, &code, &a, &e0, Mechanism::Passkey, &ts).unwrap();
+    assert_eq!(code.version(), CodeVersion::V3);
+    let share = RecoveryShare::generate().unwrap();
+    let (vrec_plain, _) = virtual_device::create_with_share(
+        DID,
+        &code,
+        Some(&share),
+        &a,
+        &e0,
+        Mechanism::Code,
+        Some(&ts),
+        None,
+    )
+    .unwrap();
+    let r_plain = VirtualDevice::from_bundle(&vrec_plain, None, ts.clone());
+    check(&lex, nsid::VIRTUAL_DEVICE, &r_plain);
+    assert_eq!(
+        r_plain.format_version,
+        virtual_device::RECORD_FORMAT_VERSION
+    );
+    let (back_plain, back_plain_pk) = r_plain.to_bundle().unwrap();
+    assert_eq!(back_plain, vrec_plain);
+    assert!(back_plain_pk.is_none());
+    assert_eq!(r_plain.rkey(), hex::encode(vrec_plain.vdevice_id));
+
+    let (vrec, _) = virtual_device::create_with_share(
+        DID,
+        &code,
+        Some(&share),
+        &a,
+        &e0,
+        Mechanism::Passkey,
+        Some(&ts),
+        Some("passkey.catbird.blue"),
+    )
+    .unwrap();
     let wrap = PasskeyWrap {
         wrapped_code: passkey::wrap_code(&[4u8; 32], &code).unwrap(),
         credential_id: vec![7u8; 64],
+        rp_id: Some("passkey.catbird.blue".into()),
     };
-    for pk in [None, Some(&wrap)] {
-        let r = VirtualDevice::from_bundle(&vrec, pk, ts.clone());
-        check(&lex, nsid::VIRTUAL_DEVICE, &r);
-        assert_eq!(r.format_version, virtual_device::RECORD_FORMAT_VERSION);
-        let (back, back_pk) = r.to_bundle().unwrap();
-        assert_eq!(back, vrec);
-        assert_eq!(back_pk.as_ref(), pk);
-        assert_eq!(r.rkey(), hex::encode(vrec.vdevice_id));
-    }
-    let mut old_format = VirtualDevice::from_bundle(&vrec, None, ts.clone());
+    let r = VirtualDevice::from_bundle(&vrec, Some(&wrap), ts.clone());
+    let v_json = check(&lex, nsid::VIRTUAL_DEVICE, &r);
+    assert_eq!(v_json["rpId"], json!("passkey.catbird.blue"));
+    assert_eq!(r.format_version, virtual_device::RECORD_FORMAT_VERSION);
+    let (back, back_pk) = r.to_bundle().unwrap();
+    assert_eq!(back, vrec);
+    assert_eq!(back_pk.as_ref(), Some(&wrap));
+    assert_eq!(r.rkey(), hex::encode(vrec.vdevice_id));
+    let mut old_format = VirtualDevice::from_bundle(&vrec, Some(&wrap), ts.clone());
     old_format.format_version = 1;
     assert_eq!(
         old_format.to_bundle().unwrap_err(),
@@ -231,7 +265,7 @@ fn thread_records_round_trip() {
     let v = check(&lex, nsid::MEK, &rec);
     assert_eq!(
         v["sender"]["$type"],
-        json!("blue.catbird.labyrinth.mek#labyrinthSender")
+        json!("blue.catbird.partridge.mek#partridgeSender")
     );
     assert_eq!(
         rec.to_record().unwrap(),
@@ -246,7 +280,7 @@ fn thread_records_round_trip() {
     let v = check(&lex, nsid::MEK, &rec2);
     assert_eq!(
         v["sender"]["$type"],
-        json!("blue.catbird.labyrinth.mek#transportSender")
+        json!("blue.catbird.partridge.mek#transportSender")
     );
     assert_eq!(rec2.to_record().unwrap(), (r2, None));
 
@@ -307,7 +341,7 @@ fn validator_rejects_bad_records() {
     let mut v = serde_json::to_value(MekDistribution::from_record(&r, Some(&m.epoch), ts).unwrap())
         .unwrap();
     lex.validate_record(nsid::MEK, &v).unwrap();
-    v["sender"]["$type"] = json!("blue.catbird.labyrinth.mek#other");
+    v["sender"]["$type"] = json!("blue.catbird.partridge.mek#other");
     assert!(lex.validate_record(nsid::MEK, &v).is_err());
     // Integer bounds.
     let ob = OwnerBatch::from_messages(
@@ -420,7 +454,7 @@ fn gap_fields_validate() {
     let a = DeviceSecrets::generate().unwrap();
     let (p0, _) = open_genesis(DID, &a, &transport(1)).unwrap();
     let e0 = p0.assign_id(space_epoch_id(0));
-    let code = RecoveryCode::generate().unwrap();
+    let code = RecoveryCode::generate_v2().unwrap();
     let (vrec, _) =
         virtual_device::create_at(DID, &code, &a, &e0, Mechanism::Keychain, &ts).unwrap();
     let mut vd = VirtualDevice::from_bundle(&vrec, None, ts.clone());

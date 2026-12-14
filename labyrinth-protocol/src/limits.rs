@@ -9,8 +9,26 @@ pub const MAX_SEALED_MESSAGE_BYTES: usize = 262_144;
 /// Maximum encrypted attachment blob size (128 MiB).
 pub const MAX_ATTACHMENT_CIPHERTEXT_BYTES: usize = 134_217_728;
 
+/// ML-KEM-768 encapsulation key length = 1,184 bytes (`I16`).
+pub const MLKEM768_EK_LEN: usize = 1184;
+
+/// ML-KEM-768 ciphertext length = 1,088 bytes (`I16`).
+pub const MLKEM768_CT_LEN: usize = 1088;
+
 /// `HawkEncPublic`: `X25519(32) || ML-KEM-768 ek(1184)` = 1,216 bytes (`I16`).
-pub const HAWK_ENC_PUBKEY_LEN: usize = 1216;
+pub const HAWK_ENC_PUBKEY_LEN: usize = 32 + MLKEM768_EK_LEN;
+
+/// Version-3 erasable recovery share length = 32 bytes.
+pub const RECOVERY_SHARE_LEN: usize = 32;
+
+/// Hybrid PQ recovery-share transit recipient public key (`X25519(32) || ML-KEM-768 ek(1184)` = 1,216 bytes).
+pub const RECOVERY_SHARE_RECIPIENT_PUBKEY_LEN: usize = HAWK_ENC_PUBKEY_LEN;
+
+/// Hybrid PQ recovery-share transit encapsulated key (`X25519_eph(32) || ML-KEM-768 ct(1088)` = 1,120 bytes).
+pub const RECOVERY_SHARE_ENC_LEN: usize = 32 + MLKEM768_CT_LEN;
+
+/// Hybrid PQ recovery-share transit ciphertext (`share(32) || AES-256-GCM tag(16)` = 48 bytes).
+pub const RECOVERY_SHARE_SEALED_LEN: usize = RECOVERY_SHARE_LEN + 16;
 
 /// `HawkAuthPublic`: X25519 Montgomery public key = 32 bytes.
 pub const HAWK_AUTH_PUBKEY_LEN: usize = 32;

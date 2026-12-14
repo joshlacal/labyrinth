@@ -389,18 +389,25 @@ fn acf_b5683982_and_acf_bdbc32bd_archive_v2_device_binding_and_removed_leaf_reje
         Error::BadSignature
     );
 
-    // Attack B: legacy v1 attestation forged by sibling `dev-2` claiming `dev-1` is still
-    // rejected by strict `(device_id, key)` binding (`keys_valid_for_device`), while honest
-    // `dev-1` v1 fallback remains accepted during the v1 -> v2 client rollout.
-    let forged_v1_att = OriginalSenderArchiveAttestation::sign_v1_for_test(
-        ALICE.to_owned(),
-        "dev-1".to_owned(),
-        THREAD,
-        "m-v1-forged",
-        &payload.archive_commitment,
-        &signer(12),
-    );
-    let forged_v1_receipt = ArchivedReceipt::new(signed.clone(), forged_v1_att);
+    // Attack B: legacy v1 attestation transcript is unconditionally REJECTED
+    // even when signed by honest `dev-1` (v1 fallback retired in Partridge clean-slate cutover).
+    let sign_legacy_v1 = |msg_id: &str,
+                          s: &dyn labyrinth::sign::TransportSigner|
+     -> OriginalSenderArchiveAttestation {
+        let mut t = Vec::new();
+        t.extend_from_slice(b"catbird.labyrinth.original_sender_archive.v1\0");
+        labyrinth::protocol::transcripts::push_len_prefixed(&mut t, THREAD.as_bytes());
+        labyrinth::protocol::transcripts::push_len_prefixed(&mut t, msg_id.as_bytes());
+        t.extend_from_slice(&payload.archive_commitment);
+        OriginalSenderArchiveAttestation {
+            sender_did: ALICE.to_owned(),
+            sender_device_id: "dev-1".to_owned(),
+            sender_transport_public_key: s.transport_public_key(),
+            signature: s.sign_transport(&t),
+        }
+    };
+    let forged_v1_receipt =
+        ArchivedReceipt::new(signed.clone(), sign_legacy_v1("m-v1-forged", &signer(12)));
     assert_eq!(
         block_on(alice.archive_outgoing_committed(
             THREAD,
@@ -414,25 +421,21 @@ fn acf_b5683982_and_acf_bdbc32bd_archive_v2_device_binding_and_removed_leaf_reje
         .unwrap_err(),
         Error::BadSignature
     );
-    let honest_v1_att = OriginalSenderArchiveAttestation::sign_v1_for_test(
-        ALICE.to_owned(),
-        "dev-1".to_owned(),
-        THREAD,
-        "m-v1-honest",
-        &payload.archive_commitment,
-        &signer(11),
+    let honest_v1_receipt =
+        ArchivedReceipt::new(signed.clone(), sign_legacy_v1("m-v1-honest", &signer(11)));
+    assert_eq!(
+        block_on(alice.archive_outgoing_committed(
+            THREAD,
+            &roster,
+            "m-v1-honest",
+            1_800_000_000_100,
+            &nonce,
+            frame,
+            &honest_v1_receipt,
+        ))
+        .unwrap_err(),
+        Error::BadSignature
     );
-    let honest_v1_receipt = ArchivedReceipt::new(signed.clone(), honest_v1_att);
-    block_on(alice.archive_outgoing_committed(
-        THREAD,
-        &roster,
-        "m-v1-honest",
-        1_800_000_000_100,
-        &nonce,
-        frame,
-        &honest_v1_receipt,
-    ))
-    .unwrap();
 
     // Honest v2 attestation by `dev-1` succeeds!
     let good_att = OriginalSenderArchiveAttestation::sign(

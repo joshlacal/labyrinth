@@ -3,10 +3,15 @@
 
 use std::cell::RefCell;
 
-use curve25519_dalek::{edwards::EdwardsPoint, montgomery::MontgomeryPoint, scalar::Scalar};
+use curve25519_dalek::{
+    edwards::EdwardsPoint,
+    montgomery::MontgomeryPoint,
+    scalar::{Scalar, clamp_integer},
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256, Sha512};
 use subtle::ConstantTimeEq as _;
+use zeroize::Zeroize as _;
 
 use crate::{
     ProtocolError, Result,
@@ -15,9 +20,16 @@ use crate::{
         HAWK_ENC_PUBKEY_LEN, MEMBERS_HASH_LEN, XEDDSA_PUBKEY_LEN, XEDDSA_SIG_LEN,
     },
     transcripts::{
-        EPOCH_ATTEST_PREFIX, EPOCH_PREV_SIG_PREFIX, EPOCH_SELF_SIG_PREFIX, MEMBERS_HASH_DOMAIN,
-        push_len_prefixed,
+        EPOCH_ATTEST_PREFIX, EPOCH_PREV_SIG_PREFIX, EPOCH_PROMOTE_SIG_PREFIX,
+        EPOCH_SELF_SIG_PREFIX, MEMBERS_HASH_DOMAIN, push_len_prefixed,
     },
+};
+
+/// Signal XEdDSA `hash_1` prefix: `2^256 - 1 - 1` little-endian = `0xFE || 0xFF^31`.
+const XEDDSA_HASH1_PREFIX: [u8; 32] = {
+    let mut b = [0xffu8; 32];
+    b[0] = 0xfe;
+    b
 };
 
 /// `2^255 - 19`, little-endian.
@@ -142,6 +154,204 @@ pub fn xeddsa_verify(
             "XEdDSA verification failed",
         ))
     }
+}
+
+/// Derive the 32-byte X25519 Montgomery public key `u` corresponding to an XEdDSA private scalar.
+pub fn xeddsa_public_from_secret(sk: &[u8; 32]) -> [u8; XEDDSA_PUBKEY_LEN] {
+    let mut clamped = clamp_integer(*sk);
+    let mut a = Scalar::from_bytes_mod_order(clamped);
+    clamped.zeroize();
+    let u = EdwardsPoint::mul_base(&a).to_montgomery().to_bytes();
+    a.zeroize();
+    u
+}
+
+/// Sign `msg` with XEdDSA (Signal XEdDSA rev. 1) using caller-supplied 64-byte randomness `z`.
+pub fn xeddsa_sign_with_z(sk: &[u8; 32], msg: &[u8], z: &[u8; 64]) -> [u8; XEDDSA_SIG_LEN] {
+    let mut clamped = clamp_integer(*sk);
+    let mut a = Scalar::from_bytes_mod_order(clamped);
+    clamped.zeroize();
+    let e = EdwardsPoint::mul_base(&a);
+    let mut a_bytes = e.compress().to_bytes();
+    if (a_bytes[31] >> 7) == 1 {
+        a = -a;
+        a_bytes[31] &= 0x7f;
+    }
+
+    let mut h1 = Sha512::new();
+    h1.update(XEDDSA_HASH1_PREFIX);
+    h1.update(a.as_bytes());
+    h1.update(msg);
+    h1.update(z);
+    let mut wide: [u8; 64] = h1.finalize().into();
+    let mut r = Scalar::from_bytes_mod_order_wide(&wide);
+    wide.zeroize();
+
+    let r_bytes = EdwardsPoint::mul_base(&r).compress().to_bytes();
+    let mut h_hasher = Sha512::new();
+    h_hasher.update(r_bytes);
+    h_hasher.update(a_bytes);
+    h_hasher.update(msg);
+    let mut h_wide: [u8; 64] = h_hasher.finalize().into();
+    let h = Scalar::from_bytes_mod_order_wide(&h_wide);
+    h_wide.zeroize();
+
+    let mut s = r + h * a;
+    r.zeroize();
+    a.zeroize();
+
+    let mut sig = [0u8; XEDDSA_SIG_LEN];
+    sig[..32].copy_from_slice(&r_bytes);
+    sig[32..].copy_from_slice(s.as_bytes());
+    s.zeroize();
+    sig
+}
+
+/// Sign `msg` with XEdDSA using 64 fresh CSPRNG bytes.
+pub fn xeddsa_sign(sk: &[u8; 32], msg: &[u8]) -> Result<[u8; XEDDSA_SIG_LEN]> {
+    let mut z = [0u8; 64];
+    getrandom::fill(&mut z).map_err(|_| ProtocolError::RngFailure)?;
+    let sig = xeddsa_sign_with_z(sk, msg, &z);
+    z.zeroize();
+    Ok(sig)
+}
+
+/// Canonical `PARTRIDGE-PROMOTE-V1:` byte transcript binding
+/// `(did, device_id, caller_signing_key, head)` for `publishEpochHead` promotion
+/// and peer `recoveryChainProof` leaf-recovery admission.
+///
+/// Format:
+/// `b"PARTRIDGE-PROMOTE-V1:" || did || b":" || device_id || b":" || caller_signing_key(32) || head(32)`
+pub fn promotion_sig_message(
+    did: &str,
+    device_id: &str,
+    caller_signing_key: &[u8; ED25519_PUBKEY_LEN],
+    head: &[u8; EPOCH_HEAD_LEN],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        EPOCH_PROMOTE_SIG_PREFIX.len()
+            + did.len()
+            + 1
+            + device_id.len()
+            + 1
+            + ED25519_PUBKEY_LEN
+            + EPOCH_HEAD_LEN,
+    );
+    out.extend_from_slice(EPOCH_PROMOTE_SIG_PREFIX);
+    out.extend_from_slice(did.as_bytes());
+    out.push(b':');
+    out.extend_from_slice(device_id.as_bytes());
+    out.push(b':');
+    out.extend_from_slice(caller_signing_key);
+    out.extend_from_slice(head);
+    out
+}
+
+fn validate_promotion_inputs(did: &str, device_id: &str) -> Result<()> {
+    if did.is_empty() || !did.starts_with("did:") || did.contains('#') {
+        return Err(ProtocolError::BadPromotionSignature("invalid did"));
+    }
+    if device_id.is_empty() || device_id.contains(':') || device_id.contains('#') {
+        return Err(ProtocolError::BadPromotionSignature("invalid device_id"));
+    }
+    Ok(())
+}
+
+/// Sign the canonical `PARTRIDGE-PROMOTE-V1:` transcript under `epoch_signing_secret`
+/// (either the predecessor epoch's signing secret or the new epoch's signing secret).
+pub fn sign_promotion_sig(
+    epoch_signing_secret: &[u8; 32],
+    did: &str,
+    device_id: &str,
+    caller_signing_key: &[u8; ED25519_PUBKEY_LEN],
+    head: &[u8; EPOCH_HEAD_LEN],
+) -> Result<[u8; XEDDSA_SIG_LEN]> {
+    validate_promotion_inputs(did, device_id)?;
+    let msg = promotion_sig_message(did, device_id, caller_signing_key, head);
+    xeddsa_sign(epoch_signing_secret, &msg)
+}
+
+/// Verify a `PARTRIDGE-PROMOTE-V1:` `promotionSig` under either `prev_signing_pubkey`
+/// (when provided for a chained epoch) or `epoch_signing_pubkey`.
+///
+/// Neither private key is disclosed in public `mailboxKeys`, so a hostile PDS or
+/// pending device that copies a public `EpochPublic` cannot forge `promotionSig`.
+pub fn verify_promotion_sig(
+    did: &str,
+    device_id: &str,
+    caller_signing_key: &[u8; ED25519_PUBKEY_LEN],
+    head: &[u8; EPOCH_HEAD_LEN],
+    prev_signing_pubkey: Option<&[u8; XEDDSA_PUBKEY_LEN]>,
+    epoch_signing_pubkey: &[u8; XEDDSA_PUBKEY_LEN],
+    promotion_sig: &[u8; XEDDSA_SIG_LEN],
+) -> Result<()> {
+    validate_promotion_inputs(did, device_id)?;
+    let msg = promotion_sig_message(did, device_id, caller_signing_key, head);
+    let ok_prev =
+        prev_signing_pubkey.is_some_and(|pk| xeddsa_verify(pk, &msg, promotion_sig).is_ok());
+    let ok_cur = xeddsa_verify(epoch_signing_pubkey, &msg, promotion_sig).is_ok();
+    if ok_prev || ok_cur {
+        Ok(())
+    } else {
+        Err(ProtocolError::BadPromotionSignature(
+            "promotionSig does not verify under prev or current epoch signing key",
+        ))
+    }
+}
+
+/// Verify a peer `recoveryChainProof` for MLS leaf-recovery `add` admission (`S2b`).
+///
+/// Enforces:
+/// 1. `epoch_chain` verifies cleanly via [`verify_epoch_public_chain`] above `floor_seq`.
+/// 2. The latest epoch is strictly chained (`!latest.is_genesis()`), rejecting unproven
+///    fresh-start / post-purge restarted genesis chains.
+/// 3. When `anchor_head` (e.g. a peer's pinned epoch head for `did`) is supplied, the
+///    verified chain cryptographically descends from `anchor_head`.
+/// 4. `promotion_sig` verifies under `PARTRIDGE-PROMOTE-V1:` binding
+///    `(did, device_id, requester_signing_key, latest.head)` under either the immediate
+///    predecessor epoch's signing key (when present in `epoch_chain`) or `latest.signing_pubkey`.
+pub fn verify_recovery_chain_proof(
+    did: &str,
+    device_id: &str,
+    requester_signing_key: &[u8; ED25519_PUBKEY_LEN],
+    epoch_chain: &[EpochPublicHeader],
+    floor_seq: u64,
+    anchor_head: Option<&[u8; EPOCH_HEAD_LEN]>,
+    promotion_sig: &[u8; XEDDSA_SIG_LEN],
+) -> Result<VerifiedEpochChain> {
+    let verified = verify_epoch_public_chain(did, epoch_chain, floor_seq)?;
+    if verified.latest.is_genesis() {
+        return Err(ProtocolError::BadPromotionSignature(
+            "recoveryChainProof requires a chained epoch, not a genesis epoch",
+        ));
+    }
+    if anchor_head.is_none() && epoch_chain.len() < 2 {
+        return Err(ProtocolError::BadPromotionSignature(
+            "unanchored recoveryChainProof requires at least 2 chained epochs",
+        ));
+    }
+    if let Some(anchor) = anchor_head {
+        let anchored = epoch_chain.iter().any(|h| bool::from(h.head.ct_eq(anchor)));
+        if !anchored {
+            return Err(ProtocolError::BadPromotionSignature(
+                "epoch chain does not descend from anchored epoch head",
+            ));
+        }
+    }
+    let prev_signing_pubkey = epoch_chain
+        .len()
+        .checked_sub(2)
+        .map(|i| &epoch_chain[i].signing_pubkey);
+    verify_promotion_sig(
+        did,
+        device_id,
+        requester_signing_key,
+        &verified.latest.head,
+        prev_signing_pubkey,
+        &verified.latest.signing_pubkey,
+        promotion_sig,
+    )?;
+    Ok(verified)
 }
 
 /// Verify an RFC 8032 strict Ed25519 signature.
@@ -508,4 +718,289 @@ pub fn verify_epoch_public_chain(
         first_seq: first.seq,
         latest,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer as _, SigningKey};
+
+    fn make_header(
+        did: &str,
+        seq: u64,
+        sig_sk: &[u8; 32],
+        prev: Option<(&EpochPublicHeader, &[u8; 32])>,
+        attester: &SigningKey,
+    ) -> EpochPublicHeader {
+        let auth_pubkey = [0x10u8.wrapping_add(seq as u8); 32];
+        let encryption_pubkey = vec![0x20u8.wrapping_add(seq as u8); HAWK_ENC_PUBKEY_LEN];
+        let signing_pubkey = xeddsa_public_from_secret(sig_sk);
+        let members_hash = [0x30u8.wrapping_add(seq as u8); 32];
+        let prev_head = prev.map(|(h, _)| h.head);
+        let head = compute_epoch_head(
+            seq,
+            &auth_pubkey,
+            &encryption_pubkey,
+            &signing_pubkey,
+            &members_hash,
+            prev_head.as_ref(),
+            did,
+        );
+        let self_sig = xeddsa_sign(sig_sk, &[EPOCH_SELF_SIG_PREFIX, head.as_slice()].concat())
+            .expect("self sig");
+        let prev_sig = prev.map(|(_, prev_sk)| {
+            xeddsa_sign(prev_sk, &[EPOCH_PREV_SIG_PREFIX, head.as_slice()].concat())
+                .expect("prev sig")
+        });
+        let attest_msg = [
+            format!("{EPOCH_ATTEST_PREFIX}{did}:").as_bytes(),
+            head.as_slice(),
+        ]
+        .concat();
+        let attestation_sig = attester.sign(&attest_msg).to_bytes();
+        EpochPublicHeader {
+            seq,
+            auth_pubkey,
+            encryption_pubkey,
+            signing_pubkey,
+            members_hash,
+            prev_head,
+            head,
+            self_sig,
+            prev_sig,
+            attestation_pubkey: attester.verifying_key().to_bytes(),
+            attestation_sig,
+        }
+    }
+
+    #[test]
+    fn promotion_sig_sign_verify_and_tamper_rejection() {
+        let did = "did:plc:alicepartridge000001";
+        let device_id = "018f3f6a-7b2c-4d91-8a5e-0f123456789a";
+        let other_device = "018f3f6a-7b2c-4d91-8a5e-999999999999";
+        let caller_key = [0x44u8; 32];
+        let other_caller_key = [0x55u8; 32];
+        let prev_sk = [0x11u8; 32];
+        let next_sk = [0x22u8; 32];
+        let wrong_sk = [0x33u8; 32];
+        let prev_pk = xeddsa_public_from_secret(&prev_sk);
+        let next_pk = xeddsa_public_from_secret(&next_sk);
+        let head = [0x7au8; 32];
+
+        let sig_by_prev = sign_promotion_sig(&prev_sk, did, device_id, &caller_key, &head).unwrap();
+        let sig_by_next = sign_promotion_sig(&next_sk, did, device_id, &caller_key, &head).unwrap();
+        let sig_by_wrong =
+            sign_promotion_sig(&wrong_sk, did, device_id, &caller_key, &head).unwrap();
+        let prev_sig_only =
+            xeddsa_sign(&prev_sk, &[EPOCH_PREV_SIG_PREFIX, head.as_slice()].concat()).unwrap();
+
+        verify_promotion_sig(
+            did,
+            device_id,
+            &caller_key,
+            &head,
+            Some(&prev_pk),
+            &next_pk,
+            &sig_by_prev,
+        )
+        .unwrap();
+        verify_promotion_sig(
+            did,
+            device_id,
+            &caller_key,
+            &head,
+            Some(&prev_pk),
+            &next_pk,
+            &sig_by_next,
+        )
+        .unwrap();
+        verify_promotion_sig(
+            did,
+            device_id,
+            &caller_key,
+            &head,
+            None,
+            &next_pk,
+            &sig_by_next,
+        )
+        .unwrap();
+
+        // Public prevSig cannot be replayed as promotionSig.
+        assert!(
+            verify_promotion_sig(
+                did,
+                device_id,
+                &caller_key,
+                &head,
+                Some(&prev_pk),
+                &next_pk,
+                &prev_sig_only,
+            )
+            .is_err()
+        );
+        // Wrong signer, wrong DID, wrong device_id, wrong caller key, wrong head all fail.
+        assert!(
+            verify_promotion_sig(
+                did,
+                device_id,
+                &caller_key,
+                &head,
+                Some(&prev_pk),
+                &next_pk,
+                &sig_by_wrong,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_promotion_sig(
+                "did:plc:otheruser00000000001",
+                device_id,
+                &caller_key,
+                &head,
+                Some(&prev_pk),
+                &next_pk,
+                &sig_by_next,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_promotion_sig(
+                did,
+                other_device,
+                &caller_key,
+                &head,
+                Some(&prev_pk),
+                &next_pk,
+                &sig_by_next,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_promotion_sig(
+                did,
+                device_id,
+                &other_caller_key,
+                &head,
+                Some(&prev_pk),
+                &next_pk,
+                &sig_by_next,
+            )
+            .is_err()
+        );
+        let mut wrong_head = head;
+        wrong_head[0] ^= 1;
+        assert!(
+            verify_promotion_sig(
+                did,
+                device_id,
+                &caller_key,
+                &wrong_head,
+                Some(&prev_pk),
+                &next_pk,
+                &sig_by_next,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn recovery_chain_proof_enforces_chaining_anchor_and_binding() {
+        let did = "did:plc:alicerecovery0000001";
+        let device_id = "11111111-2222-4333-8444-555555555555";
+        let attester = SigningKey::from_bytes(&[0x77; 32]);
+        let req_key = attester.verifying_key().to_bytes();
+        let sk0 = [0x11u8; 32];
+        let sk1 = [0x22u8; 32];
+        let sk_fresh = [0x99u8; 32];
+
+        let e0 = make_header(did, 0, &sk0, None, &attester);
+        let e1 = make_header(did, 1, &sk1, Some((&e0, &sk0)), &attester);
+        let sig_e1 = sign_promotion_sig(&sk1, did, device_id, &req_key, &e1.head).unwrap();
+        let sig_e0_for_e1 = sign_promotion_sig(&sk0, did, device_id, &req_key, &e1.head).unwrap();
+
+        // Valid chained recovery proof succeeds (signed by either e0 or e1).
+        let verified = verify_recovery_chain_proof(
+            did,
+            device_id,
+            &req_key,
+            &[e0.clone(), e1.clone()],
+            0,
+            Some(&e0.head),
+            &sig_e1,
+        )
+        .unwrap();
+        assert_eq!(verified.latest.seq, 1);
+        verify_recovery_chain_proof(
+            did,
+            device_id,
+            &req_key,
+            &[e0.clone(), e1.clone()],
+            0,
+            Some(&e0.head),
+            &sig_e0_for_e1,
+        )
+        .unwrap();
+
+        // Genesis epoch (epoch 0 or post-purge fresh-start genesis at seq=2) is REJECTED.
+        let sig_e0 = sign_promotion_sig(&sk0, did, device_id, &req_key, &e0.head).unwrap();
+        assert!(
+            verify_recovery_chain_proof(
+                did,
+                device_id,
+                &req_key,
+                std::slice::from_ref(&e0),
+                0,
+                None,
+                &sig_e0
+            )
+            .is_err()
+        );
+        let fresh_genesis = make_header(did, 2, &sk_fresh, None, &attester);
+        let sig_fresh =
+            sign_promotion_sig(&sk_fresh, did, device_id, &req_key, &fresh_genesis.head).unwrap();
+        assert!(
+            verify_recovery_chain_proof(
+                did,
+                device_id,
+                &req_key,
+                &[fresh_genesis],
+                0,
+                None,
+                &sig_fresh,
+            )
+            .is_err()
+        );
+
+        // Unanchored 1-element non-genesis header (forged `prev_head`/`prev_sig`
+        // without an ancestor in `epoch_chain`) is REJECTED.
+        let forged_e5 = make_header(did, 5, &sk_fresh, Some((&e0, &sk_fresh)), &attester);
+        let sig_forged_e5 =
+            sign_promotion_sig(&sk_fresh, did, device_id, &req_key, &forged_e5.head).unwrap();
+        assert!(
+            verify_recovery_chain_proof(
+                did,
+                device_id,
+                &req_key,
+                &[forged_e5],
+                0,
+                None,
+                &sig_forged_e5,
+            )
+            .is_err()
+        );
+
+        // Missing anchor head is REJECTED.
+        assert!(
+            verify_recovery_chain_proof(
+                did,
+                device_id,
+                &req_key,
+                &[e0, e1],
+                0,
+                Some(&[0xff; 32]),
+                &sig_e1,
+            )
+            .is_err()
+        );
+    }
 }

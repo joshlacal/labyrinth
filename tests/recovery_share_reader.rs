@@ -23,34 +23,102 @@ use net::{A, T, TestClock, backends, init, signer, tpub};
 use shares::{MemoryShares, Op};
 
 #[test]
-fn without_a_share_store_methods_stay_version_2() {
+fn v3_minting_requires_share_store_and_verifies_readback() {
     let net = MemoryBackend::new();
     let clock = TestClock::default();
     let mut phone = init(&net, &clock, A, 1);
-    let setup = block_on(phone.create_recovery_code(Mechanism::Code)).unwrap();
-    assert_eq!(setup.code.version(), CodeVersion::V2);
 
+    // Without a share store attached, offline bundles stay version 2.
+    let v2_setup = block_on(phone.create_recovery_code(Mechanism::Code)).unwrap();
+    assert_eq!(v2_setup.code.version(), CodeVersion::V2);
+
+    // With a share store attached, new code and passkey methods mint version 3
+    // by default, put the share, and verify read-back before returning.
     let store = MemoryShares::new(A);
-    phone.set_recovery_shares(Some(RecoveryShares::reader(store.boxed())));
-    let setup = block_on(phone.create_recovery_code(Mechanism::Code)).unwrap();
+    phone.set_recovery_shares(Some(RecoveryShares::read_write(store.boxed())));
+    let v3_setup = block_on(phone.create_recovery_code(Mechanism::Code)).unwrap();
+    assert_eq!(v3_setup.code.version(), CodeVersion::V3);
+    assert!(store.contains(&v3_setup.vdevice_id));
     assert_eq!(
-        setup.code.version(),
-        CodeVersion::V2,
-        "the reader never writes v3"
+        store.log(),
+        vec![Op::Put(v3_setup.vdevice_id), Op::Get(v3_setup.vdevice_id)]
     );
-    assert!(store.log().is_empty());
 
-    // A v2 code restores with or without a share store, and never fetches.
+    // A lying server that acknowledges put_share without storing it fails closed.
+    store.drop_on_put(true);
+    let err = block_on(phone.create_recovery_code(Mechanism::Code)).unwrap_err();
+    assert_eq!(err, Error::RecoveryShareUnavailable);
+    store.drop_on_put(false);
+
+    // Restoring with the v3 code fetches the share and enrolls cleanly.
     net.register_chat_device(A, tpub(9));
-    block_on(Labyrinth::restore_with_recovery_code_shared(
+    let (mut restored, _) = block_on(Labyrinth::restore_with_recovery_code_shared(
         A,
-        setup.code.as_str(),
+        v3_setup.code.as_str(),
         Box::new(signer(9)),
         backends(&net, &clock, A),
-        Some(RecoveryShares::reader(store.boxed())),
+        Some(RecoveryShares::read_write(store.boxed())),
     ))
     .unwrap();
-    assert!(store.log().is_empty());
+    assert_eq!(restored.latest_epoch(), 1);
+
+    // Revoking a physical device (D-8) deletes existing v3 shares and mints a
+    // new v3 replacement code + share.
+    let prev_vid = v3_setup.vdevice_id;
+    let old_vd = block_on(net.mailbox(A).get_virtual_device(&prev_vid))
+        .unwrap()
+        .expect("v3 bundle present before revocation");
+    let rep = block_on(restored.revoke_device(&phone.device_public().device_key_pub)).unwrap();
+    assert!(!store.contains(&prev_vid), "old v3 share deleted on D-8");
+    assert!(
+        block_on(net.mailbox(A).get_virtual_device(&prev_vid))
+            .unwrap()
+            .is_none(),
+        "old virtualDevice deleted on D-8"
+    );
+    let rekeyed = rep
+        .rekeyed_recovery
+        .expect("D-8 rekeys active recovery method");
+    assert_eq!(rekeyed.code.version(), CodeVersion::V3);
+    assert!(store.contains(&rekeyed.vdevice_id));
+    // Old v3 code fails closed when the bundle was removed from the PDS.
+    net.register_chat_device(A, tpub(10));
+    assert_eq!(
+        block_on(Labyrinth::restore_with_recovery_code_shared(
+            A,
+            v3_setup.code.as_str(),
+            Box::new(signer(10)),
+            backends(&net, &clock, A),
+            Some(RecoveryShares::read_write(store.boxed())),
+        ))
+        .err(),
+        Some(Error::BadRecoveryCode)
+    );
+    // Even if a hostile PDS retains the old virtualDevice record, the revoked
+    // v3 code still fails closed with RecoveryShareUnavailable because its
+    // erasable server share was deleted.
+    block_on(net.mailbox(A).create_virtual_device(&old_vd)).unwrap();
+    assert_eq!(
+        block_on(Labyrinth::restore_with_recovery_code_shared(
+            A,
+            v3_setup.code.as_str(),
+            Box::new(signer(10)),
+            backends(&net, &clock, A),
+            Some(RecoveryShares::read_write(store.boxed())),
+        ))
+        .err(),
+        Some(Error::RecoveryShareUnavailable)
+    );
+    // New v3 replacement code restores cleanly!
+    let (rekeyed_device, _) = block_on(Labyrinth::restore_with_recovery_code_shared(
+        A,
+        rekeyed.code.as_str(),
+        Box::new(signer(10)),
+        backends(&net, &clock, A),
+        Some(RecoveryShares::read_write(store.boxed())),
+    ))
+    .unwrap();
+    assert_eq!(rekeyed_device.latest_epoch(), 3);
 }
 
 #[test]

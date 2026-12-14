@@ -157,14 +157,14 @@ pub fn space_epoch_id(seq: u64) -> String {
 }
 
 /// Canonical 16-hex Space epoch rkey helper (`format!("{seq:016x}")`) when hex
-/// ordering is requested; note `blue.catbird.labyrinth.epoch` uses 12-digit
+/// ordering is requested; note `blue.catbird.partridge.epoch` uses 12-digit
 /// zero-padded decimal `space_epoch_id(seq)` (`000000000000..`) which is also
 /// lexicographically ascending!
 pub fn space_epoch_hex_rkey(seq: u64) -> String {
     format!("{seq:016x}")
 }
 
-/// The published part of an epoch (`blue.catbird.labyrinth.epoch`).
+/// The published part of an epoch (`blue.catbird.partridge.epoch`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EpochRecord {
     pub public: EpochPublic,
@@ -268,7 +268,7 @@ impl EpochRecord {
     }
 }
 
-/// One device's membership of one epoch (`blue.catbird.labyrinth.epochMember`).
+/// One device's membership of one epoch (`blue.catbird.partridge.epochMember`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EpochMemberRecord {
     pub seq: u64,

@@ -10,7 +10,7 @@ use crate::mek::{MekRecord, MekSender};
 use crate::message::SealedMessage;
 use crate::{Error, Result};
 
-/// `mek#labyrinthSender`. Carries the sender's full `epochPublic` so a
+/// `mek#partridgeSender`. Carries the sender's full `epochPublic` so a
 /// reader can authenticate a MEK from an epoch the sender has since
 /// rotated away from (the public `mailboxKeys` record shows only the
 /// latest one).
@@ -36,13 +36,13 @@ pub struct TransportSenderDef {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "$type")]
 pub enum MekSenderDef {
-    #[serde(rename = "blue.catbird.labyrinth.mek#labyrinthSender")]
+    #[serde(rename = "blue.catbird.partridge.mek#partridgeSender")]
     Labyrinth(LabyrinthSenderDef),
-    #[serde(rename = "blue.catbird.labyrinth.mek#transportSender")]
+    #[serde(rename = "blue.catbird.partridge.mek#transportSender")]
     Transport(TransportSenderDef),
 }
 
-/// `blue.catbird.labyrinth.mek`, rkey = `hex(mekId)`.
+/// `blue.catbird.partridge.mek`, rkey = `hex(mekId)`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MekDistribution {
@@ -242,7 +242,7 @@ impl AuthorRedaction {
     }
 }
 
-/// `blue.catbird.labyrinth.batch`, rkey = TID.
+/// `blue.catbird.partridge.batch`, rkey = TID.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Batch {
@@ -335,7 +335,7 @@ impl Batch {
     }
 }
 
-/// `blue.catbird.labyrinth.attachmentManifest` (`Gate 5`).
+/// `blue.catbird.partridge.attachmentManifest` (`Gate 5`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AttachmentManifest {

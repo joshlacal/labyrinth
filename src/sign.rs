@@ -332,6 +332,13 @@ impl XVerifyingKey {
 pub trait TransportSigner: crate::store::MaybeSend + crate::store::MaybeSync {
     fn transport_public_key(&self) -> [u8; 32];
     fn sign_transport(&self, msg: &[u8]) -> [u8; 64];
+
+    /// Optional UUIDv4 chat device identifier (`blue.catbird.chat.device` id)
+    /// used to compute `PARTRIDGE-PROMOTE-V1:` `promotionSig` automatically when
+    /// publishing epoch heads.
+    fn transport_device_id(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// Verify an Ed25519 transport signature (RFC 8032 strict: canonical `s`,

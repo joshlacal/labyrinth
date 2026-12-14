@@ -1,8 +1,8 @@
 //! Encrypted account-private state records in the personal OwnerMailbox Space:
 //!
-//! - [`ReadState`] (`blue.catbird.labyrinth.readState`, `rkey = <conversationId>`):
+//! - [`ReadState`] (`blue.catbird.partridge.readState`, `rkey = <conversationId>`):
 //!   monotonic `MAX(readThroughSeq)` read-watermark CRDT across sibling devices.
-//! - [`CircleOwnerState`] (`blue.catbird.labyrinth.circleOwnerState`, `rkey = <circleId>`):
+//! - [`CircleOwnerState`] (`blue.catbird.partridge.circleOwnerState`, `rkey = <circleId>`):
 //!   encrypted Circle membership, `joinedAtVersion` map, and pending Space ACL
 //!   operations with optimistic CAS updates and tombstone-wins merge semantics.
 //!
@@ -44,7 +44,7 @@ pub const ACL_REMOVE_PENDING: &str = "aclRemovePending";
 /// Pending Space ACL removal marker after the Circle key version has already rotated.
 pub const ACL_REMOVE_PENDING_ROTATED: &str = "aclRemovePending:rotated";
 
-/// Decrypted payload of `blue.catbird.labyrinth.readState` (`rkey = conversationId`).
+/// Decrypted payload of `blue.catbird.partridge.readState` (`rkey = conversationId`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReadState {
@@ -216,7 +216,7 @@ pub fn join_pending_op_value<'a>(a: Option<&'a str>, b: Option<&'a str>) -> Opti
     }
 }
 
-/// Decrypted payload of `blue.catbird.labyrinth.circleOwnerState` (`rkey = circleId`).
+/// Decrypted payload of `blue.catbird.partridge.circleOwnerState` (`rkey = circleId`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CircleOwnerState {
@@ -742,7 +742,7 @@ impl Labyrinth {
         CircleOwnerStateRecord::new(ct, epoch_seq, state.updated_at.clone())
     }
 
-    /// Fetch and decrypt `blue.catbird.labyrinth.readState/<conversation_id>`,
+    /// Fetch and decrypt `blue.catbird.partridge.readState/<conversation_id>`,
     /// across any current or historical mailbox epoch.
     pub async fn get_read_state(&mut self, conversation_id: &str) -> Result<Option<ReadState>> {
         if conversation_id.is_empty() || conversation_id.len() > 256 {
@@ -765,7 +765,7 @@ impl Labyrinth {
             .map(Some)
     }
 
-    /// Advance `blue.catbird.labyrinth.readState/<conversation_id>` monotonically
+    /// Advance `blue.catbird.partridge.readState/<conversation_id>` monotonically
     /// via optimistic CAS (`MAX(readThroughSeq)` CRDT), retrying bounded jittered
     /// merges on [`Error::Conflict`].
     pub async fn advance_read_state(
@@ -849,7 +849,7 @@ impl Labyrinth {
         Err(Error::Conflict)
     }
 
-    /// List and decrypt every `blue.catbird.labyrinth.readState` record in the
+    /// List and decrypt every `blue.catbird.partridge.readState` record in the
     /// personal mailbox Space across current and historical epochs.
     pub async fn list_read_states(&mut self) -> Result<Vec<ReadState>> {
         self.seed_store_writer_floors();
@@ -864,7 +864,7 @@ impl Labyrinth {
         Ok(out)
     }
 
-    /// Fetch and decrypt `blue.catbird.labyrinth.circleOwnerState/<circle_id>`
+    /// Fetch and decrypt `blue.catbird.partridge.circleOwnerState/<circle_id>`
     /// together with its store CID for optimistic CAS updates.
     pub async fn get_circle_owner_state(
         &mut self,
@@ -895,7 +895,7 @@ impl Labyrinth {
         Ok(Some((state, cid)))
     }
 
-    /// Encrypt and write `blue.catbird.labyrinth.circleOwnerState/<circle_id>`
+    /// Encrypt and write `blue.catbird.partridge.circleOwnerState/<circle_id>`
     /// with explicit CAS (`None` = create-if-absent `#create`, `Some(cid)` = CAS
     /// update). Returns the newly written record's CID.
     pub async fn put_circle_owner_state(
@@ -951,7 +951,7 @@ impl Labyrinth {
         Ok(written_cid)
     }
 
-    /// Read-merge-CAS write `blue.catbird.labyrinth.circleOwnerState/<circle_id>`,
+    /// Read-merge-CAS write `blue.catbird.partridge.circleOwnerState/<circle_id>`,
     /// enforcing monotonic `currentKeyVersion`, monotonic `joinedAtVersion = MAX`,
     /// and `__acl__:<did>` tombstone dominance across concurrent owner devices.
     pub async fn merge_circle_owner_state(
@@ -1022,7 +1022,7 @@ impl Labyrinth {
         Err(Error::Conflict)
     }
 
-    /// List and decrypt every `blue.catbird.labyrinth.circleOwnerState` record
+    /// List and decrypt every `blue.catbird.partridge.circleOwnerState` record
     /// in the personal mailbox Space across current and historical epochs.
     pub async fn list_circle_owner_states(&mut self) -> Result<Vec<CircleOwnerState>> {
         self.seed_store_writer_floors();

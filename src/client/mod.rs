@@ -44,7 +44,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub use crate::store::{AuthorQuarantine, LeaveArchiveReport, QuarantineReason};
 pub use composite::CompositeDirectory;
 pub use delete::{PurgeReport, delete_account_remote};
-pub use enroll::{Enrollment, OtcResponse, RecoverySetup};
+pub use enroll::{
+    Enrollment, OtcResponse, PasskeyBundleInfo, RecoverySetup, inspect_passkey_bundle,
+    list_passkey_bundles_for_rp_id, passkey_bundles_for_rp_id,
+};
 pub use epochs::{InvalidatedRecoveryMethod, RotationReport, SyncReport};
 pub use lookup::{ThreadCursor, ThreadList, ThreadPage, ThreadSummary};
 pub use members::{ExcludedMember, ExclusionReason};

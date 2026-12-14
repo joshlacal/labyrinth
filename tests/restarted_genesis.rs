@@ -136,7 +136,7 @@ fn restarted_genesis_supports_recovery_restore_otc_state_reload_and_peer_repin()
 
         // 2. Simulate Start fresh: purge DS heads monotonically (restartEpochNumber = 2)
         //    and delete Alice's old mailbox records while keeping public PDS history
-        //    (just as nest forbids deleteRecord on blue.catbird.labyrinth.mailboxKeys).
+        //    (just as nest forbids deleteRecord on blue.catbird.partridge.mailboxKeys).
         let restart_epoch = net.purge_ds_heads_monotonic(ALICE);
         assert_eq!(restart_epoch, 2);
         // Idempotent second purge repeats 2.

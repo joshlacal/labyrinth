@@ -358,11 +358,7 @@ fn removed_attester_cannot_publish_an_ahead_head() {
     let removed = signer(98);
     *controls.keys.lock().unwrap() = Some(vec![
         ChatDeviceKey::current(candidate.attestation.transport_public_key),
-        ChatDeviceKey {
-            key: removed.0.verifying_key().to_bytes(),
-            removed_at: Some(1),
-            device_id: None,
-        },
+        ChatDeviceKey::revoked(removed.0.verifying_key().to_bytes(), 1, None),
     ]);
     let previous = MailboxKeys::derive(&[8; 32], 1);
     let published = EpochPublic::sign(

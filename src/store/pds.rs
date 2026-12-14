@@ -1,5 +1,5 @@
 //! The PDS side of the directory ([CB-19], [CB-28], [CB-29], Gate 3): the public
-//! `blue.catbird.labyrinth.mailboxKeys` records in each account's own ATProto
+//! `blue.catbird.partridge.mailboxKeys` records in each account's own ATProto
 //! repo, with `swapRecord` optimistic CAS on `mailboxKeys/self`.
 
 use std::collections::HashMap;
@@ -21,7 +21,7 @@ pub fn epoch_rkey(seq: u64) -> String {
     format!("{seq:012}")
 }
 
-/// Transport for `blue.catbird.labyrinth.mailboxKeys` in public ATProto repos.
+/// Transport for `blue.catbird.partridge.mailboxKeys` in public ATProto repos.
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 pub trait PublicRepoBackend: MaybeSend + MaybeSync {

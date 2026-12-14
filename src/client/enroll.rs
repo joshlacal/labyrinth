@@ -23,7 +23,7 @@ use crate::records::{Device, Epoch, EpochMember, VirtualDevice, datetime_from_ms
 use crate::recovery_code::{CodeVersion, RecoveryCode};
 use crate::recovery_share::{RecoveryShare, RecoveryShares};
 use crate::sign::{TransportSigner, XVerifyingKey};
-use crate::store::{AtomicEnrollBundle, EnrollCleanup};
+use crate::store::{AtomicEnrollBundle, ChatDeviceKey, ChatDeviceStatus, EnrollCleanup};
 use crate::virtual_device::{self, Mechanism, OtcPayload, RestoredState, passkey};
 use crate::{Error, Result};
 
@@ -210,6 +210,67 @@ fn select_passkey_bundles<'a>(
     }
 }
 
+/// Inspected passkey bundle metadata (never reveals the wrapped recovery code).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PasskeyBundleInfo {
+    pub vdevice_id: [u8; 16],
+    pub credential_id: Vec<u8>,
+    pub rp_id: Option<String>,
+    pub created_at: String,
+    pub last_used_at: Option<String>,
+}
+
+/// Validate and inspect a single `VirtualDevice` record, returning `Some(PasskeyBundleInfo)`
+/// iff it is a valid passkey bundle for `did`.
+pub fn inspect_passkey_bundle(
+    did: &str,
+    bundle: &VirtualDevice,
+) -> Result<Option<PasskeyBundleInfo>> {
+    let (record, wrap) = bundle.to_bundle_for_did(did)?;
+    if record.mechanism != Mechanism::Passkey {
+        return Ok(None);
+    }
+    let Some(wrap) = wrap else {
+        return Ok(None);
+    };
+    Ok(Some(PasskeyBundleInfo {
+        vdevice_id: record.vdevice_id,
+        credential_id: wrap.credential_id,
+        rp_id: record.rp_id.or(wrap.rp_id),
+        created_at: bundle.created_at.clone(),
+        last_used_at: bundle.last_used_at.clone(),
+    }))
+}
+
+/// Filter `bundles` to passkey bundles whose `rpId` matches `rp_id` (e.g. `"passkey.catbird.blue"`).
+pub fn passkey_bundles_for_rp_id<'a>(
+    bundles: &'a [VirtualDevice],
+    rp_id: &str,
+) -> Vec<&'a VirtualDevice> {
+    bundles
+        .iter()
+        .filter(|b| {
+            b.mechanism == Mechanism::Passkey.as_str()
+                && b.passkey_credential_id.is_some()
+                && b.passkey_wrapped_code.is_some()
+                && b.rp_id.as_deref() == Some(rp_id)
+        })
+        .collect()
+}
+
+/// Validate against `did` and return metadata for every passkey bundle matching `rp_id`.
+pub fn list_passkey_bundles_for_rp_id(
+    did: &str,
+    bundles: &[VirtualDevice],
+    rp_id: &str,
+) -> Vec<PasskeyBundleInfo> {
+    bundles
+        .iter()
+        .filter_map(|b| inspect_passkey_bundle(did, b).ok().flatten())
+        .filter(|info| info.rp_id.as_deref() == Some(rp_id))
+        .collect()
+}
+
 /// Whether any passkey bundle selected by the unwrapped code needs a
 /// version-3 recovery share. No unwrapped code escapes this call.
 pub fn passkey_recovery_requires_share(
@@ -281,8 +342,21 @@ impl Labyrinth {
         prf_output: &[u8],
         credential_id: &[u8],
     ) -> Result<RecoverySetup> {
+        self.create_passkey_recovery_with_rp_id(prf_output, credential_id, None)
+            .await
+    }
+
+    /// [`create_passkey_recovery`](Self::create_passkey_recovery) tagging the
+    /// `virtualDevice` record with WebAuthn `rp_id` (e.g. `Some("passkey.catbird.blue")`)
+    /// so clients filter passkey prompts by Relying Party ID (`U3`).
+    pub async fn create_passkey_recovery_with_rp_id(
+        &mut self,
+        prf_output: &[u8],
+        credential_id: &[u8],
+        rp_id: Option<&str>,
+    ) -> Result<RecoverySetup> {
         let setup = self
-            .create_bundle(Mechanism::Passkey, Some((prf_output, credential_id)))
+            .create_bundle(Mechanism::Passkey, Some((prf_output, credential_id, rp_id)))
             .await?;
         self.rotate_epoch().await?;
         Ok(setup)
@@ -291,28 +365,77 @@ impl Labyrinth {
     async fn create_bundle(
         &mut self,
         mechanism: Mechanism,
-        passkey: Option<(&[u8], &[u8])>,
+        passkey: Option<(&[u8], &[u8], Option<&str>)>,
     ) -> Result<RecoverySetup> {
         self.sync_epochs().await?;
         let current = self.epoch_secret(self.latest).await?;
-        let code = RecoveryCode::generate()?;
+        let rp_id = passkey.and_then(|(_, _, rp)| rp);
+        let use_v3 =
+            self.shares.is_some() && matches!(mechanism, Mechanism::Code | Mechanism::Passkey);
+        let (code, share) = if use_v3 {
+            (RecoveryCode::generate()?, Some(RecoveryShare::generate()?))
+        } else {
+            (RecoveryCode::generate_v2()?, None)
+        };
         let now = self.now();
-        let (rec, member) =
-            virtual_device::create_at(&self.did, &code, &self.device, &current, mechanism, &now)?;
+        let (rec, member) = virtual_device::create_with_share(
+            &self.did,
+            &code,
+            share.as_ref(),
+            &self.device,
+            &current,
+            mechanism,
+            Some(&now),
+            rp_id,
+        )?;
         let wrap = passkey
-            .map(|(prf, cred)| {
+            .map(|(prf, cred, rp)| {
                 Ok::<_, Error>(PasskeyWrap {
                     wrapped_code: passkey::wrap_code(prf, &code)?,
                     credential_id: cred.to_vec(),
+                    rp_id: rp.map(str::to_owned),
                 })
             })
             .transpose()?;
+
+        // Store and verify the V3 erasable recovery share on the home delivery
+        // service BEFORE publishing the bundle or returning the code to the user.
+        if let (Some(shares), Some(share)) = (&self.shares, &share) {
+            let d = code.derive_v3(&self.did)?;
+            let verifier = d.fetch_verifier(&self.did);
+            shares
+                .store
+                .put_share(&d.vdevice_id, share, &verifier, mechanism)
+                .await?;
+            let readback = shares.store.get_share(&d.vdevice_id, &d.fetch_token).await;
+            match readback {
+                Ok(Some(got)) if got == *share => {}
+                Ok(_) => {
+                    let _ = shares.store.delete_share(&d.vdevice_id).await;
+                    return Err(Error::RecoveryShareUnavailable);
+                }
+                Err(err) => {
+                    let _ = shares.store.delete_share(&d.vdevice_id).await;
+                    return Err(err);
+                }
+            }
+        }
+
         let mb = self.b.mailbox.as_ref();
         let device = Device::from_public(&rec.public, now.clone());
         let bundle = VirtualDevice::from_bundle(&rec, wrap.as_ref(), now.clone());
         let epoch_member = EpochMember::from_record(&member, now);
-        mb.create_recovery_bundle(&device, &bundle, &epoch_member)
-            .await?;
+        if let Err(err) = mb
+            .create_recovery_bundle(&device, &bundle, &epoch_member)
+            .await
+        {
+            if share.is_some()
+                && let Some(shares) = &self.shares
+            {
+                let _ = shares.store.delete_share(&rec.vdevice_id).await;
+            }
+            return Err(err);
+        }
 
         // Registration succeeds only after the complete passkey/recovery
         // bundle can be read back and cryptographically verified.
@@ -329,6 +452,12 @@ impl Labyrinth {
                 .ok_or(Error::NotFound("persisted recovery bundle"))?;
             let (persisted_record, persisted_wrap) =
                 persisted_bundle.to_bundle_for_did(&self.did)?;
+            let _ = virtual_device::open_with_share(
+                &persisted_record,
+                &code,
+                share.as_ref(),
+                &self.did,
+            )?;
             let persisted_member = mb
                 .get_epoch_member(current.seq(), &rec.public.device_key_pub)
                 .await?
@@ -347,6 +476,11 @@ impl Labyrinth {
         .await;
         if let Err(err) = verify_persisted {
             let _ = mb.delete_virtual_device(&rec.vdevice_id).await;
+            if share.is_some()
+                && let Some(shares) = &self.shares
+            {
+                let _ = shares.store.delete_share(&rec.vdevice_id).await;
+            }
             return Err(err);
         }
         Ok(RecoverySetup {
@@ -570,9 +704,7 @@ impl Labyrinth {
         } = prepared;
         let mine = transport.transport_public_key();
         let current = b.directory.device_transport_keys(did).await?;
-        if !current.iter().any(|k| k.is_current() && k.key == mine) {
-            return Err(Error::Unattested);
-        }
+        check_enrolling_transport_key(&current, mine)?;
         let latest = reached.last().expect("non-empty");
         let vdev_key = restored.device.public().device_key_pub;
         let (device, public, _) = virtual_device::enroll_from_virtual(&restored, latest)?;
@@ -740,9 +872,7 @@ impl Labyrinth {
     ) -> Result<(Self, Enrollment)> {
         let mine = transport.transport_public_key();
         let current = b.directory.device_transport_keys(did).await?;
-        if !current.iter().any(|k| k.is_current() && k.key == mine) {
-            return Err(Error::Unattested);
-        }
+        check_enrolling_transport_key(&current, mine)?;
         let session_key = initiator.finish(response)?;
         let payload = OtcPayload::open(&session_key, sealed_payload)?;
         let epoch: &EpochSecret = &payload.epoch;
@@ -858,4 +988,27 @@ impl Labyrinth {
             },
         ))
     }
+}
+
+/// Pre-flight check on the enrolling device's transport key before atomic
+/// recovery-code, passkey, or OTC enrollment (`S1`/`S3`):
+/// - Rejects any key known to be `Revoked` (or carrying `removed_at`) or
+///   `Unattested`.
+/// - Permits `Active` keys, `PendingApproval` keys, and keys absent from an
+///   active-only `getChatDeviceKeys` response (`S3`), so the subsequent
+///   `publishEpochHead(promotionSig)` call can atomically promote the
+///   `pending_approval` device to `active` on `mls-ds`.
+fn check_enrolling_transport_key(current: &[ChatDeviceKey], mine: [u8; 32]) -> Result<()> {
+    let disallowed = current.iter().any(|k| {
+        k.key == mine
+            && (k.removed_at.is_some()
+                || matches!(
+                    k.status,
+                    ChatDeviceStatus::Revoked | ChatDeviceStatus::Unattested
+                ))
+    });
+    if disallowed {
+        return Err(Error::Unattested);
+    }
+    Ok(())
 }

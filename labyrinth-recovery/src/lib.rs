@@ -1,6 +1,8 @@
 //! Standalone rate-limited, HPKE-sealed v3 Labyrinth recovery-share custodian
 //! (`#labyrinth_recovery`, `CB-48`).
 
+#![forbid(unsafe_code)]
+
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead as _, BufReader, Write as _};
@@ -26,8 +28,11 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_S
 use chrono::{SecondsFormat, Utc};
 use ed25519_dalek::SigningKey;
 use hmac::{Hmac, Mac};
-use hpke_rs::{Hpke, HpkePublicKey, Mode, hpke_types::*};
-use hpke_rs_rust_crypto::HpkeRustCrypto;
+use labyrinth_protocol::{
+    RECOVERY_SHARE_ENC_LEN, RECOVERY_SHARE_PQ_SUITE, RECOVERY_SHARE_SEALED_LEN,
+    RECOVERY_SHARE_TRANSIT_PROTOCOL_VERSION, seal_recovery_share,
+    validate_recovery_recipient_public_key,
+};
 use rand::RngCore as _;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -38,8 +43,8 @@ use tokio::sync::oneshot;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::Zeroizing;
 
-pub const HPKE_SUITE: &str = "DHKEM_X25519_HKDF_SHA256_HKDF_SHA256_AES_256_GCM";
-pub const HPKE_INFO: &[u8] = b"catbird.labyrinth.recovery_share.seal.v1";
+pub const HPKE_SUITE: &str = RECOVERY_SHARE_PQ_SUITE;
+pub const TRANSIT_PROTOCOL_VERSION: u8 = RECOVERY_SHARE_TRANSIT_PROTOCOL_VERSION;
 pub const FETCH_PREFIX: &[u8] = b"catbird.labyrinth.recovery_share.fetch.v1|";
 const STORAGE_AAD: &[u8] = b"catbird.labyrinth.recovery_share.storage.v1\0";
 const TOMBSTONE_HEADER_PREFIX: &str = "catbird-labyrinth-recovery-tombstones-v1";
@@ -227,38 +232,21 @@ pub fn verifier_matches(stored: &[u8], supplied: &[u8; 32]) -> bool {
     bool::from(expected.ct_eq(supplied))
 }
 
-/// Seal `share` to caller's single-use X25519 `recipient_public_key` using RFC 9180 HPKE Base
-/// mode (`DHKEM(X25519, HKDF-SHA256)`, `HKDF-SHA256`, `AES-256-GCM`) with `HPKE_INFO` and
-/// `aad = did || 0x00 || vid`.
+/// Seal `share` to caller's single-use 1,216-byte hybrid PQ (`X25519 || ML-KEM-768`)
+/// `recipient_public_key` (`Rule I16` HNDL purity), bound to `aad = did || 0x00 || vid`.
 pub fn seal_to_ephemeral_key(
     did: &str,
     vid: &[u8; 16],
-    recipient_public_key: &[u8; 32],
+    recipient_public_key: &[u8],
     share: &[u8; 32],
-) -> Result<([u8; 32], [u8; 48])> {
-    let mut aad = Vec::with_capacity(did.len() + 1 + vid.len());
-    aad.extend_from_slice(did.as_bytes());
-    aad.push(0);
-    aad.extend_from_slice(vid);
-    let mut hpke = Hpke::<HpkeRustCrypto>::new(
-        Mode::Base,
-        KemAlgorithm::DhKem25519,
-        KdfAlgorithm::HkdfSha256,
-        AeadAlgorithm::Aes256Gcm,
-    );
-    let pk = HpkePublicKey::new(recipient_public_key.to_vec());
-    let (enc, sealed) = hpke
-        .seal(&pk, HPKE_INFO, &aad, share, None, None, None)
-        .map_err(|_| RecoveryError::invalid("recipientPublicKey is unusable"))?;
-    let enc: [u8; 32] = enc
-        .as_slice()
-        .try_into()
-        .map_err(|_| RecoveryError::internal())?;
-    let sealed: [u8; 48] = sealed
-        .as_slice()
-        .try_into()
-        .map_err(|_| RecoveryError::internal())?;
-    Ok((enc, sealed))
+) -> Result<(
+    [u8; RECOVERY_SHARE_ENC_LEN],
+    [u8; RECOVERY_SHARE_SEALED_LEN],
+)> {
+    seal_recovery_share(did, vid, recipient_public_key, share).map_err(|e| match e {
+        labyrinth_protocol::ProtocolError::RngFailure => RecoveryError::internal(),
+        other => RecoveryError::invalid(format!("recipientPublicKey is unusable: {other}")),
+    })
 }
 
 /// KEK protecting recovery shares at rest via AES-256-GCM.
@@ -914,23 +902,23 @@ pub fn router(state: Arc<RecoveryState>) -> Router {
     Router::new()
         .route("/.well-known/did.json", get(well_known_did))
         .route(
-            "/xrpc/blue.catbird.labyrinth.getRecoveryShareCapabilities",
+            "/xrpc/blue.catbird.partridge.getRecoveryShareCapabilities",
             get(get_capabilities),
         )
         .route(
-            "/xrpc/blue.catbird.labyrinth.putRecoveryShare",
+            "/xrpc/blue.catbird.partridge.putRecoveryShare",
             post(put_recovery_share),
         )
         .route(
-            "/xrpc/blue.catbird.labyrinth.getRecoveryShare",
+            "/xrpc/blue.catbird.partridge.getRecoveryShare",
             post(get_recovery_share),
         )
         .route(
-            "/xrpc/blue.catbird.labyrinth.deleteRecoveryShare",
+            "/xrpc/blue.catbird.partridge.deleteRecoveryShare",
             post(delete_recovery_share),
         )
         .route(
-            "/xrpc/blue.catbird.labyrinth.listRecoveryShares",
+            "/xrpc/blue.catbird.partridge.listRecoveryShares",
             get(list_recovery_shares),
         )
         .with_state(state)
@@ -955,7 +943,7 @@ fn extract_did_from_headers(headers: &HeaderMap) -> Result<Option<String>> {
         Ok(())
     };
 
-    for claim_header in ["catbird-labyrinth-write", "catbird-labyrinth-read"] {
+    for claim_header in ["catbird-partridge-write", "catbird-partridge-read"] {
         if let Some(val) = headers.get(claim_header).and_then(|v| v.to_str().ok()) {
             let raw = URL_SAFE_NO_PAD
                 .decode(val.trim())
@@ -1065,7 +1053,7 @@ async fn well_known_did(State(state): State<Arc<RecoveryState>>) -> Json<Value> 
 async fn get_capabilities(State(state): State<Arc<RecoveryState>>) -> Json<Value> {
     Json(json!({
         "supported": true,
-        "version": 1,
+        "version": TRANSIT_PROTOCOL_VERSION,
         "hpkeSuite": HPKE_SUITE,
         "keyId": state.crypto.key_id(),
     }))
@@ -1219,7 +1207,9 @@ async fn get_recovery_share(
     let did = resolve_caller_did(&headers, input.did.as_deref())?;
     let vid = fixed::<16>(&input.vdevice_id.0, "vdeviceId")?;
     let token = Zeroizing::new(fixed::<32>(&input.fetch_token.0, "fetchToken")?);
-    let recipient_key = fixed::<32>(&input.recipient_public_key.0, "recipientPublicKey")?;
+    validate_recovery_recipient_public_key(&input.recipient_public_key.0)
+        .map_err(|e| RecoveryError::invalid(format!("invalid recipientPublicKey: {e}")))?;
+    let recipient_key = input.recipient_public_key.0.as_slice();
     if input
         .purpose
         .as_deref()
@@ -1294,7 +1284,7 @@ async fn get_recovery_share(
         &matched_row.nonce,
         &matched_row.ciphertext,
     )?;
-    let (enc, sealed) = seal_to_ephemeral_key(&did, &vid, &recipient_key, &share)?;
+    let (enc, sealed) = seal_to_ephemeral_key(&did, &vid, recipient_key, &share)?;
 
     let now = now_rfc3339();
     if input.purpose.as_deref() != Some("verify") {
@@ -1538,7 +1528,7 @@ async fn list_recovery_shares(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hpke_rs_libcrux::HpkeLibcrux;
+    use labyrinth_protocol::RecoveryTransitKeypair;
 
     const ALICE_DID: &str = "did:plc:alicerecovery0000000000000";
 
@@ -1556,7 +1546,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let base = server.base_url().to_owned();
 
         // 1. /.well-known/did.json + capabilities
@@ -1571,7 +1561,7 @@ mod tests {
         assert_eq!(did_doc["id"], "did:web:recovery.catbird.test");
         let caps: Value = client
             .get(format!(
-                "{base}/xrpc/blue.catbird.labyrinth.getRecoveryShareCapabilities"
+                "{base}/xrpc/blue.catbird.partridge.getRecoveryShareCapabilities"
             ))
             .send()
             .await
@@ -1580,10 +1570,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(caps["supported"], true);
-        assert_eq!(caps["version"], 1);
+        assert_eq!(caps["version"], 2);
         assert_eq!(caps["hpkeSuite"], HPKE_SUITE);
 
-        // 2. putRecoveryShare + getRecoveryShare + HPKE unseal (using HpkeLibcrux like catbird-mls!)
+        // 2. putRecoveryShare + getRecoveryShare + hybrid-PQ unseal (Rule I16)
         let vid = [0x12u8; 16];
         let share = [0x99u8; 32];
         let token = [0x44u8; 32];
@@ -1591,7 +1581,7 @@ mod tests {
 
         let put_res = client
             .post(format!(
-                "{base}/xrpc/blue.catbird.labyrinth.putRecoveryShare"
+                "{base}/xrpc/blue.catbird.partridge.putRecoveryShare"
             ))
             .json(&json!({
                 "did": ALICE_DID,
@@ -1608,7 +1598,7 @@ mod tests {
         // listRecoveryShares shows the stored share
         let list_res: Value = client
             .get(format!(
-                "{base}/xrpc/blue.catbird.labyrinth.listRecoveryShares?did={ALICE_DID}"
+                "{base}/xrpc/blue.catbird.partridge.listRecoveryShares?did={ALICE_DID}"
             ))
             .send()
             .await
@@ -1622,23 +1612,18 @@ mod tests {
         drop(server.state().db.lock().unwrap());
         std::fs::copy(&db_path, &backup_db_path).unwrap();
 
-        // getRecoveryShare & HPKE unseal
-        let mut hpke = Hpke::<HpkeLibcrux>::new(
-            Mode::Base,
-            KemAlgorithm::DhKem25519,
-            KdfAlgorithm::HkdfSha256,
-            AeadAlgorithm::Aes256Gcm,
-        );
-        let (eph_sk, eph_pk) = hpke.generate_key_pair().unwrap().into_keys();
+        // getRecoveryShare & hybrid-PQ unseal
+        let transit_kp = RecoveryTransitKeypair::generate().unwrap();
+        let eph_pk = transit_kp.public_key_bytes();
         let get_res = client
             .post(format!(
-                "{base}/xrpc/blue.catbird.labyrinth.getRecoveryShare"
+                "{base}/xrpc/blue.catbird.partridge.getRecoveryShare"
             ))
             .json(&json!({
                 "did": ALICE_DID,
                 "vdeviceId": AtBytes(vid.to_vec()),
                 "fetchToken": AtBytes(token.to_vec()),
-                "recipientPublicKey": AtBytes(eph_pk.as_slice().to_vec()),
+                "recipientPublicKey": AtBytes(eph_pk.to_vec()),
                 "purpose": "restore",
             }))
             .send()
@@ -1648,21 +1633,13 @@ mod tests {
         let get_body: Value = get_res.json().await.unwrap();
         let enc: AtBytes = serde_json::from_value(get_body["enc"].clone()).unwrap();
         let sealed: AtBytes = serde_json::from_value(get_body["sealedShare"].clone()).unwrap();
-        let mut aad = Vec::new();
-        aad.extend_from_slice(ALICE_DID.as_bytes());
-        aad.push(0);
-        aad.extend_from_slice(&vid);
-        let unsealed = hpke
-            .open(
-                &enc.0, &eph_sk, HPKE_INFO, &aad, &sealed.0, None, None, None,
-            )
-            .unwrap();
+        let unsealed = transit_kp.open(ALICE_DID, &vid, &enc.0, &sealed.0).unwrap();
         assert_eq!(unsealed.as_slice(), &share);
 
         // 3. Delete share -> fsyncs external tombstone file BEFORE wiping SQLite
         let del_res = client
             .post(format!(
-                "{base}/xrpc/blue.catbird.labyrinth.deleteRecoveryShare"
+                "{base}/xrpc/blue.catbird.partridge.deleteRecoveryShare"
             ))
             .json(&json!({
                 "did": ALICE_DID,
@@ -1676,7 +1653,7 @@ mod tests {
         // Re-putting a deleted share fails with 409 Conflict.
         let reput = client
             .post(format!(
-                "{base}/xrpc/blue.catbird.labyrinth.putRecoveryShare"
+                "{base}/xrpc/blue.catbird.partridge.putRecoveryShare"
             ))
             .json(&json!({
                 "did": ALICE_DID,
@@ -1706,13 +1683,13 @@ mod tests {
 
         let get_after_restore = client
             .post(format!(
-                "{rbase}/xrpc/blue.catbird.labyrinth.getRecoveryShare"
+                "{rbase}/xrpc/blue.catbird.partridge.getRecoveryShare"
             ))
             .json(&json!({
                 "did": ALICE_DID,
                 "vdeviceId": AtBytes(vid.to_vec()),
                 "fetchToken": AtBytes(token.to_vec()),
-                "recipientPublicKey": AtBytes(eph_pk.as_slice().to_vec()),
+                "recipientPublicKey": AtBytes(eph_pk.to_vec()),
             }))
             .send()
             .await
@@ -1721,7 +1698,7 @@ mod tests {
 
         let list_after_restore: Value = client
             .get(format!(
-                "{rbase}/xrpc/blue.catbird.labyrinth.listRecoveryShares?did={ALICE_DID}"
+                "{rbase}/xrpc/blue.catbird.partridge.listRecoveryShares?did={ALICE_DID}"
             ))
             .send()
             .await
@@ -1739,7 +1716,7 @@ mod tests {
         let verifier2 = fetch_verifier(ALICE_DID, &vid2, &good_token);
         let put2 = client
             .post(format!(
-                "{rbase}/xrpc/blue.catbird.labyrinth.putRecoveryShare"
+                "{rbase}/xrpc/blue.catbird.partridge.putRecoveryShare"
             ))
             .json(&json!({
                 "did": ALICE_DID,
@@ -1756,13 +1733,13 @@ mod tests {
         for _ in 0..MAX_BAD_ATTEMPTS {
             let bad = client
                 .post(format!(
-                    "{rbase}/xrpc/blue.catbird.labyrinth.getRecoveryShare"
+                    "{rbase}/xrpc/blue.catbird.partridge.getRecoveryShare"
                 ))
                 .json(&json!({
                     "did": ALICE_DID,
                     "vdeviceId": AtBytes(vid2.to_vec()),
                     "fetchToken": AtBytes(bad_token.to_vec()),
-                    "recipientPublicKey": AtBytes(eph_pk.as_slice().to_vec()),
+                    "recipientPublicKey": AtBytes(eph_pk.to_vec()),
                 }))
                 .send()
                 .await
@@ -1773,13 +1750,13 @@ mod tests {
         // Next attempt (even with valid token!) is locked out with 429 RateLimited.
         let locked = client
             .post(format!(
-                "{rbase}/xrpc/blue.catbird.labyrinth.getRecoveryShare"
+                "{rbase}/xrpc/blue.catbird.partridge.getRecoveryShare"
             ))
             .json(&json!({
                 "did": ALICE_DID,
                 "vdeviceId": AtBytes(vid2.to_vec()),
                 "fetchToken": AtBytes(good_token.to_vec()),
-                "recipientPublicKey": AtBytes(eph_pk.as_slice().to_vec()),
+                "recipientPublicKey": AtBytes(eph_pk.to_vec()),
             }))
             .send()
             .await

@@ -1,5 +1,7 @@
 //! Standalone `labyrinth-recovery` HTTP server binary (`#labyrinth_recovery`).
 
+#![forbid(unsafe_code)]
+
 use std::path::PathBuf;
 
 use labyrinth_recovery::{

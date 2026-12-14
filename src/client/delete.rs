@@ -167,6 +167,15 @@ impl Labyrinth {
             }
         }
         report.publishers_not_retracted = not_retracted;
+        if let Some(shares) = &self.shares
+            && let Ok(bundles) = self.b.mailbox.list_virtual_devices().await
+        {
+            for bundle in bundles {
+                if let Ok(vid) = <[u8; 16]>::try_from(bundle.vdevice_id.0.as_slice()) {
+                    let _ = shares.store.delete_share(&vid).await;
+                }
+            }
+        }
         self.b.mailbox.purge_mailbox().await?;
         Ok(report)
     }

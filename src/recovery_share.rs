@@ -140,11 +140,12 @@ pub fn vdevice_key(
 }
 
 /// Where version-3 recovery shares live: the account's home delivery
-/// service. Labyrinth never sends a share to the PDS.
+/// service. Partridge never sends a share to the PDS.
 ///
-/// Implementations talk to the private `blue.catbird.labyrinth.*`
+/// Implementations talk to the private `blue.catbird.partridge.*`
 /// recovery-share procedures. `get_share` must be a signed procedure with
-/// the fetch token in the request body, never a query parameter.
+/// the fetch token in the request body, never a query parameter, and open
+/// the hybrid-PQ response via [`labyrinth_protocol::recovery_transit`].
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 pub trait ShareStore: MaybeSend + MaybeSync {
@@ -171,15 +172,25 @@ pub trait ShareStore: MaybeSend + MaybeSync {
 
 /// The recovery-share configuration a [`crate::client::Labyrinth`] runs with.
 ///
-/// Supplying a store enables reading version-3 codes and deleting shares
-/// when methods are removed or re-keyed. New recovery methods stay version 2.
+/// Supplying a store enables full version-3 erasable recovery share minting
+/// (`put_share` + verify read-back), restoration (`get_share`), and deletion
+/// (`delete_share`) on method removal or physical-device revocation (`D-8`).
 pub struct RecoveryShares {
     pub(crate) store: Box<dyn ShareStore>,
 }
 
 impl RecoveryShares {
-    /// Version-3 codes restore and removals delete shares; new methods are
-    /// still version 2.
+    /// Full version-3 recovery-share support (write, read, and delete).
+    pub fn new(store: Box<dyn ShareStore>) -> Self {
+        Self { store }
+    }
+
+    /// Full version-3 recovery-share support (write, read, and delete).
+    pub fn read_write(store: Box<dyn ShareStore>) -> Self {
+        Self { store }
+    }
+
+    /// Compatibility constructor alias for [`Self::read_write`].
     pub fn reader(store: Box<dyn ShareStore>) -> Self {
         Self { store }
     }

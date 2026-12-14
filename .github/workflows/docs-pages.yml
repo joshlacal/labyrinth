@@ -53,10 +53,10 @@ jobs:
       - name: Check out Petrel and the Spaces compatibility crate
         run: |
           git init -q ../Petrel
-          git -C ../Petrel fetch -q --depth 1 https://github.com/joshlacal/Petrel 5e67a9da6379853b96a81febe3348ad337c07e5b
+          git -C ../Petrel fetch -q --depth 1 https://github.com/joshlacal/Petrel 75784f9d7a3b1219fb97143b9fca90e3ca1985f4
           git -C ../Petrel checkout -q FETCH_HEAD
           git init -q ../catbird-atproto
-          git -C ../catbird-atproto fetch -q --depth 1 https://github.com/joshlacal/catbird-atproto 4b74ef3d7dbe40d3850d88dfe72a6bb43460c439
+          git -C ../catbird-atproto fetch -q --depth 1 https://github.com/joshlacal/catbird-atproto 4eda55e2df18f7f34a5513bfc2b5fcda632a8d64
           git -C ../catbird-atproto checkout -q FETCH_HEAD
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2

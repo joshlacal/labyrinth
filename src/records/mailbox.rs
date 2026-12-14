@@ -14,7 +14,7 @@ use crate::sign::XVerifyingKey;
 use crate::virtual_device::{Mechanism, RECORD_FORMAT_VERSION, VirtualDeviceRecord};
 use crate::{Error, Result};
 
-/// `blue.catbird.labyrinth.device`, rkey = `hex(deviceKeyPubkey)`.
+/// `blue.catbird.partridge.device`, rkey = `hex(deviceKeyPubkey)`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Device {
@@ -167,7 +167,7 @@ pub(crate) fn should_replace_device_revocation(
     is_bound_revocation(new_revoked_at, new_revocation)
 }
 
-/// `blue.catbird.labyrinth.epoch`, rkey = the backend's `epochID` ([CB-9]).
+/// `blue.catbird.partridge.epoch`, rkey = the backend's `epochID` ([CB-9]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Epoch {
@@ -242,7 +242,7 @@ impl Epoch {
     }
 }
 
-/// `blue.catbird.labyrinth.epochMember`, rkey = [`EpochMember::rkey`].
+/// `blue.catbird.partridge.epochMember`, rkey = [`EpochMember::rkey`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EpochMember {
@@ -295,9 +295,11 @@ pub struct PasskeyWrap {
     pub wrapped_code: Vec<u8>,
     /// WebAuthn credential id the PRF output came from.
     pub credential_id: Vec<u8>,
+    /// Optional WebAuthn Relying Party ID (e.g. `"passkey.catbird.blue"`).
+    pub rp_id: Option<String>,
 }
 
-/// `blue.catbird.labyrinth.virtualDevice`, rkey = `hex(vdeviceId)`.
+/// `blue.catbird.partridge.virtualDevice`, rkey = `hex(vdeviceId)`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct VirtualDevice {
@@ -317,6 +319,9 @@ pub struct VirtualDevice {
     pub passkey_wrapped_code: Option<Bytes>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passkey_credential_id: Option<Bytes>,
+    /// Optional WebAuthn Relying Party ID for passkey bundles (e.g. `"passkey.catbird.blue"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rp_id: Option<String>,
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata_sig: Option<Bytes>,
@@ -332,6 +337,10 @@ impl VirtualDevice {
         passkey: Option<&PasskeyWrap>,
         created_at: String,
     ) -> Self {
+        let rp_id = r
+            .rp_id
+            .clone()
+            .or_else(|| passkey.and_then(|p| p.rp_id.clone()));
         Self {
             type_: nsid::VIRTUAL_DEVICE.into(),
             format_version: RECORD_FORMAT_VERSION,
@@ -346,6 +355,7 @@ impl VirtualDevice {
             mechanism: r.mechanism.as_str().into(),
             passkey_wrapped_code: passkey.map(|p| Bytes(p.wrapped_code.clone())),
             passkey_credential_id: passkey.map(|p| Bytes(p.credential_id.clone())),
+            rp_id,
             created_at,
             metadata_sig: r.metadata_sig.map(|s| Bytes::from_slice(&s)),
             last_used_at: None,
@@ -366,10 +376,17 @@ impl VirtualDevice {
             is_virtual: true,
         };
         public.verify()?;
+        if let Some(ref rp) = self.rp_id {
+            crate::virtual_device::validate_rp_id(rp)?;
+            if self.passkey_wrapped_code.is_none() || self.passkey_credential_id.is_none() {
+                return Err(Error::Malformed("rpId requires passkey wrap fields"));
+            }
+        }
         let passkey = match (&self.passkey_wrapped_code, &self.passkey_credential_id) {
             (Some(w), Some(c)) => Some(PasskeyWrap {
                 wrapped_code: w.0.clone(),
                 credential_id: c.0.clone(),
+                rp_id: self.rp_id.clone(),
             }),
             (None, None) => None,
             _ => return Err(Error::Malformed("passkey fields must come together")),
@@ -392,6 +409,7 @@ impl VirtualDevice {
             encrypted_epoch_root_key: self.encrypted_epoch_root_key.0.clone(),
             encrypted_epoch_number: self.encrypted_epoch_number.0.clone(),
             mechanism: Mechanism::parse(&self.mechanism)?,
+            rp_id: self.rp_id.clone(),
             bound_created_at,
             metadata_sig,
         };
@@ -415,7 +433,7 @@ impl VirtualDevice {
     }
 }
 
-/// `blue.catbird.labyrinth.ownerBatch`, rkey = TID. One thread per batch.
+/// `blue.catbird.partridge.ownerBatch`, rkey = TID. One thread per batch.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OwnerBatch {
@@ -465,7 +483,7 @@ impl OwnerBatch {
     }
 }
 
-/// `blue.catbird.labyrinth.otcSession`, ephemeral hybrid PQ OTC pairing session (`I16`, Gate 3).
+/// `blue.catbird.partridge.otcSession`, ephemeral hybrid PQ OTC pairing session (`I16`, Gate 3).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OtcSession {
@@ -521,7 +539,7 @@ impl OtcSession {
     }
 }
 
-/// `blue.catbird.labyrinth.mailboxKeys/self` in the PUBLIC repo ([CB-19]).
+/// `blue.catbird.partridge.mailboxKeys/self` in the PUBLIC repo ([CB-19]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MailboxKeysRecord {
@@ -549,13 +567,13 @@ impl MailboxKeysRecord {
     }
 }
 
-/// Maximum ciphertext byte length in `blue.catbird.labyrinth.readState` (`maxLength: 16384`).
+/// Maximum ciphertext byte length in `blue.catbird.partridge.readState` (`maxLength: 16384`).
 pub const MAX_READ_STATE_CIPHERTEXT: usize = 16_384;
 
-/// Maximum ciphertext byte length in `blue.catbird.labyrinth.circleOwnerState` (`maxLength: 262144`).
+/// Maximum ciphertext byte length in `blue.catbird.partridge.circleOwnerState` (`maxLength: 262144`).
 pub const MAX_CIRCLE_OWNER_STATE_CIPHERTEXT: usize = 262_144;
 
-/// `blue.catbird.labyrinth.readState` in the personal OwnerMailbox Space (`rkey = <conversationId>`).
+/// `blue.catbird.partridge.readState` in the personal OwnerMailbox Space (`rkey = <conversationId>`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReadStateRecord {
@@ -589,7 +607,7 @@ impl ReadStateRecord {
     }
 }
 
-/// `blue.catbird.labyrinth.circleOwnerState` in the personal OwnerMailbox Space (`rkey = <circleId>`).
+/// `blue.catbird.partridge.circleOwnerState` in the personal OwnerMailbox Space (`rkey = <circleId>`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CircleOwnerStateRecord {

@@ -1,0 +1,18 @@
+{
+  "lexicon": 1,
+  "id": "blue.catbird.partridge.conversation",
+  "defs": {
+    "main": {
+      "type": "space",
+      "key": "any",
+      "title": "Catbird chat history",
+      "description": "Sender-written post-quantum encrypted MLS conversation history, MEKs, attachment manifests, and author redactions",
+      "collections": [
+        "blue.catbird.partridge.batch",
+        "blue.catbird.partridge.mek",
+        "blue.catbird.partridge.attachmentManifest",
+        "blue.catbird.partridge.authorRedaction"
+      ]
+    }
+  }
+}

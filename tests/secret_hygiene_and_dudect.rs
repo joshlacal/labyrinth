@@ -947,10 +947,17 @@ fn debug_display_and_error_paths_never_leak_labyrinth_canaries() {
         encrypted_epoch_root_key: vec![0x02; 105],
         encrypted_epoch_number: vec![0x02; 80],
         mechanism: labyrinth::virtual_device::Mechanism::Code,
+        rp_id: None,
         bound_created_at: None,
         metadata_sig: None,
     };
-    let vd_err = match labyrinth::virtual_device::open(&vd, &wrong_code, "did:plc:vdcanary") {
+    let share = labyrinth::recovery_share::RecoveryShare::generate().unwrap();
+    let vd_err = match labyrinth::virtual_device::open_with_share(
+        &vd,
+        &wrong_code,
+        Some(&share),
+        "did:plc:vdcanary",
+    ) {
         Ok(_) => panic!("expected virtual device open to fail"),
         Err(e) => e,
     };

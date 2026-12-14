@@ -1,16 +1,22 @@
-//! Shared zero-secrets Labyrinth protocol verification primitives (`I13` receipts,
-//! blinded `archive_commitment`, `EpochPublic` chain + `membersHash`, and `L-F01` rollback floors).
+//! Shared zero-secrets Partridge (Labyrinth) protocol verification and hybrid-PQ
+//! transit primitives (`I13` receipts, blinded `archive_commitment`, `EpochPublic`
+//! chain + `membersHash`, `PARTRIDGE-PROMOTE-V1:` `promotionSig`, V3 hybrid-PQ
+//! recovery-share transit seal/open, and `L-F01` rollback floors).
+
+#![forbid(unsafe_code)]
 
 pub mod bindings;
 pub mod epoch_chain;
 pub mod limits;
 pub mod receipt;
+pub mod recovery_transit;
 pub mod transcripts;
 
 pub use bindings::*;
 pub use epoch_chain::*;
 pub use limits::*;
 pub use receipt::*;
+pub use recovery_transit::*;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ProtocolError {
@@ -28,10 +34,18 @@ pub enum ProtocolError {
     BadPublicKey(&'static str),
     #[error("invalid epoch signature: {0}")]
     BadEpochSignature(&'static str),
+    #[error("invalid promotion signature: {0}")]
+    BadPromotionSignature(&'static str),
     #[error("malformed epoch chain: {0}")]
     MalformedEpochChain(&'static str),
     #[error("epoch chain rollback detected: latest seq {latest_seq} < floor seq {floor_seq}")]
     EpochRollback { latest_seq: u64, floor_seq: u64 },
+    #[error("cryptographic RNG failure")]
+    RngFailure,
+    #[error("malformed recovery share transit input: {0}")]
+    MalformedRecoveryTransit(&'static str),
+    #[error("recovery share transit decryption failed")]
+    RecoveryTransitDecrypt,
 }
 
 pub type Result<T> = core::result::Result<T, ProtocolError>;

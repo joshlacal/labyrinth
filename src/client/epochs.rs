@@ -192,7 +192,7 @@ pub(super) async fn check_own_attester(
         .device_transport_keys(did)
         .await?
         .iter()
-        .any(|k| k.key == attester)
+        .any(|k| k.is_verified_device() && k.key == attester)
     {
         Ok(())
     } else {
@@ -291,7 +291,7 @@ async fn step_forward(
         let known_transport = dir.device_transport_keys(did).await?;
         if !known_transport
             .iter()
-            .any(|k| k.key == binding.transport_public_key)
+            .any(|k| k.is_verified_device() && k.key == binding.transport_public_key)
         {
             return Err(Error::Unattested);
         }
@@ -798,20 +798,84 @@ impl Labyrinth {
     /// be purged, which raises the floor and restarts the chain above it.
     pub(super) async fn publish_keys(&self, public: &crate::mailbox::EpochPublic) -> Result<()> {
         let record = MailboxKeysRecord::from_public(public, None, self.now());
+        let promotion_sig = match (
+            self.transport.transport_device_id(),
+            self.epochs.get(&public.seq),
+        ) {
+            (Some(device_id), Some(epoch)) => {
+                let keys = epoch.mailbox_keys();
+                Some(public.sign_promotion_sig(
+                    &keys.sig_secret,
+                    &self.did,
+                    device_id,
+                    &self.transport.transport_public_key(),
+                )?)
+            }
+            _ => None,
+        };
         if public.is_genesis() {
             for p in &self.b.publishers {
-                p.publish(&record).await?;
+                p.publish_with_promotion_sig(&record, promotion_sig.as_ref())
+                    .await?;
             }
             return self.b.mailbox.publish_mailbox_keys(&record).await;
         }
         let mut result = self.b.mailbox.publish_mailbox_keys(&record).await;
         for p in &self.b.publishers {
-            let r = p.publish(&record).await;
+            let r = p
+                .publish_with_promotion_sig(&record, promotion_sig.as_ref())
+                .await;
             if result.is_ok() {
                 result = r;
             }
         }
         result
+    }
+
+    /// Sign a canonical `PARTRIDGE-PROMOTE-V1:` `promotionSig` (also usable as a
+    /// `recoveryChainProof` for MLS leaf-recovery `add` admission) for an explicit
+    /// `(seq, head)` using this device's cached epoch signing secret.
+    pub fn sign_promotion_sig_for_head(
+        &self,
+        seq: u64,
+        head: &[u8; 32],
+        device_id: &str,
+    ) -> Result<[u8; 64]> {
+        let epoch = self.epochs.get(&seq).ok_or(Error::NotFound("epoch"))?;
+        let keys = epoch.mailbox_keys();
+        let secret = zeroize::Zeroizing::new(keys.sig_secret.to_bytes());
+        labyrinth_protocol::epoch_chain::sign_promotion_sig(
+            &secret,
+            &self.did,
+            device_id,
+            &self.transport.transport_public_key(),
+            head,
+        )
+        .map_err(|err| match err {
+            labyrinth_protocol::ProtocolError::RngFailure => Error::Rng,
+            _ => Error::Malformed("invalid promotionSig inputs"),
+        })
+    }
+
+    /// Synchronously sign `PARTRIDGE-PROMOTE-V1:` for the cached latest epoch,
+    /// returning `(epoch_head, promotion_sig)`.
+    pub fn sign_latest_promotion_sig(&self, device_id: &str) -> Result<([u8; 32], [u8; 64])> {
+        let public = self.latest_public()?;
+        let sig = self.sign_promotion_sig_for_head(public.seq, &public.head, device_id)?;
+        Ok((public.head, sig))
+    }
+
+    /// Sign `PARTRIDGE-PROMOTE-V1:` for `self.latest`, loading the latest epoch
+    /// header from the mailbox if not yet cached in memory.
+    pub async fn sign_promotion_sig(&self, device_id: &str) -> Result<([u8; 32], [u8; 64])> {
+        let head = if let Ok(public) = self.latest_public() {
+            public.head
+        } else {
+            let (_, rec) = self.epoch_record(self.latest).await?;
+            rec.public.head
+        };
+        let sig = self.sign_promotion_sig_for_head(self.latest, &head, device_id)?;
+        Ok((head, sig))
     }
 
     /// Durably mark and publish the newest epoch again. This is the retry
@@ -1859,13 +1923,24 @@ impl Labyrinth {
                 shares.store.delete_share(&inv.vdevice_id).await?;
             }
         }
-        let mut replacement_vdev: Option<(RecoveryCode, DeviceSecrets)> = None;
+        let mut replacement_vdev: Option<(
+            RecoveryCode,
+            Option<crate::recovery_share::RecoveryShare>,
+            DeviceSecrets,
+        )> = None;
         let mut added_virtual_pubs = Vec::new();
         if !invalidated_recovery_methods.is_empty() {
-            let new_code = RecoveryCode::generate()?;
+            let (new_code, new_share) = if self.shares.is_some() {
+                (
+                    RecoveryCode::generate()?,
+                    Some(crate::recovery_share::RecoveryShare::generate()?),
+                )
+            } else {
+                (RecoveryCode::generate_v2()?, None)
+            };
             let new_vsecrets = DeviceSecrets::generate_virtual()?;
             added_virtual_pubs.push(new_vsecrets.public().clone());
-            replacement_vdev = Some((new_code, new_vsecrets));
+            replacement_vdev = Some((new_code, new_share, new_vsecrets));
         }
 
         let mut cumulative_revoked: BTreeSet<[u8; 32]> =
@@ -1944,23 +2019,60 @@ impl Labyrinth {
             return Err(Error::Malformed("rotation would re-admit a revoked device"));
         }
 
-        let prepared_replacement = if let Some((new_code, new_vsecrets)) = replacement_vdev {
-            let vrec = virtual_device::seal_virtual_device(
-                &self.did,
-                &new_code,
-                &new_vsecrets,
-                &pending,
-                Mechanism::Code,
-                Some(now.as_str()),
-            )?;
-            let bundle = VirtualDevice::from_bundle(&vrec, None, now.clone());
-            mb.create_device(&Device::from_public(new_vsecrets.public(), now.clone()))
-                .await?;
-            mb.create_virtual_device(&bundle).await?;
-            Some((vrec.vdevice_id, new_code))
-        } else {
-            None
-        };
+        let prepared_replacement =
+            if let Some((new_code, new_share, new_vsecrets)) = replacement_vdev {
+                let vrec = virtual_device::seal_virtual_device_with_share(
+                    &self.did,
+                    &new_code,
+                    new_share.as_ref(),
+                    &new_vsecrets,
+                    &pending,
+                    Mechanism::Code,
+                    Some(now.as_str()),
+                )?;
+                if let (Some(shares), Some(share)) = (&self.shares, &new_share) {
+                    let d = new_code.derive_v3(&self.did)?;
+                    let verifier = d.fetch_verifier(&self.did);
+                    shares
+                        .store
+                        .put_share(&d.vdevice_id, share, &verifier, Mechanism::Code)
+                        .await?;
+                    match shares.store.get_share(&d.vdevice_id, &d.fetch_token).await {
+                        Ok(Some(got)) if got == *share => {}
+                        Ok(_) => {
+                            let _ = shares.store.delete_share(&d.vdevice_id).await;
+                            return Err(Error::RecoveryShareUnavailable);
+                        }
+                        Err(err) => {
+                            let _ = shares.store.delete_share(&d.vdevice_id).await;
+                            return Err(err);
+                        }
+                    }
+                }
+                let bundle = VirtualDevice::from_bundle(&vrec, None, now.clone());
+                if let Err(err) = mb
+                    .create_device(&Device::from_public(new_vsecrets.public(), now.clone()))
+                    .await
+                {
+                    if new_share.is_some()
+                        && let Some(shares) = &self.shares
+                    {
+                        let _ = shares.store.delete_share(&vrec.vdevice_id).await;
+                    }
+                    return Err(err);
+                }
+                if let Err(err) = mb.create_virtual_device(&bundle).await {
+                    if new_share.is_some()
+                        && let Some(shares) = &self.shares
+                    {
+                        let _ = shares.store.delete_share(&vrec.vdevice_id).await;
+                    }
+                    return Err(err);
+                }
+                Some((vrec.vdevice_id, new_code, new_share.is_some()))
+            } else {
+                None
+            };
         let members: Vec<_> = new
             .members
             .iter()
@@ -1970,8 +2082,11 @@ impl Labyrinth {
         let id = match create_epoch_reconciled(mb, &epoch, &members).await {
             Ok(id) => id,
             Err(err) => {
-                if let Some((ref vdevice_id, _)) = prepared_replacement {
+                if let Some((ref vdevice_id, _, has_share)) = prepared_replacement {
                     let _ = mb.delete_virtual_device(vdevice_id).await;
+                    if has_share && let Some(shares) = &self.shares {
+                        let _ = shares.store.delete_share(vdevice_id).await;
+                    }
                 }
                 return Err(err);
             }
@@ -2006,7 +2121,7 @@ impl Labyrinth {
         }
 
         let rekeyed_recovery =
-            prepared_replacement.map(|(vdevice_id, code)| RecoverySetup { vdevice_id, code });
+            prepared_replacement.map(|(vdevice_id, code, _)| RecoverySetup { vdevice_id, code });
         let unfinished = self.retry_pending_directory_publication().await.err();
         let excluded = audit
             .excluded

@@ -212,6 +212,7 @@ impl ReadDirectoryCache {
                     key: b.signing_public_key,
                     removed_at: None,
                     device_id: Some(b.device_id.clone()),
+                    status: crate::store::ChatDeviceStatus::Active,
                 })
                 .collect();
             if !archived_for_did.is_empty() {
@@ -1189,24 +1190,12 @@ impl Labyrinth {
             return Err(Error::BadSignature);
         }
 
-        // Verify the v2 attestation transcript first, falling back to legacy v1 while existing
-        // clients (`catbird-mls` / `catbird-mls-web`) still emit v1 attestations. In both cases,
-        // `keys_valid_for_device` below enforces strict `(sender_device_id, transport_pubkey)`
-        // binding so a sibling device cannot forge an attestation claiming another device ID.
-        if attestation
-            .verify(
-                thread_id,
-                message_id,
-                &archived.signed.payload.archive_commitment,
-            )
-            .is_err()
-        {
-            attestation.verify_v1_fallback(
-                thread_id,
-                message_id,
-                &archived.signed.payload.archive_commitment,
-            )?;
-        }
+        // Enforce v2 per-device key binding unconditionally (legacy v1 fallback retired).
+        attestation.verify(
+            thread_id,
+            message_id,
+            &archived.signed.payload.archive_commitment,
+        )?;
 
         let issued_ms = u64::try_from(archived.signed.payload.issued_at_ms)
             .map_err(|_| Error::Malformed("negative receipt issuedAtMs"))?;
