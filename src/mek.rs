@@ -121,6 +121,18 @@ impl Mek {
         }
     }
 
+    /// Reconstruct a read-only MEK from an authenticated [`crate::vault_key_table::VaultKeyTable`]
+    /// ingested entry (`Workstream D §2`). Marked [`MekProvenance::Unsent`] so it
+    /// can never be reused to encrypt new outgoing messages.
+    pub(crate) fn from_ingested(id: [u8; 12], secret: Zeroizing<[u8; 32]>) -> Self {
+        Self {
+            id,
+            secret,
+            roster_hash: [0u8; 32],
+            provenance: MekProvenance::Unsent,
+        }
+    }
+
     pub fn id(&self) -> &[u8; 12] {
         &self.id
     }

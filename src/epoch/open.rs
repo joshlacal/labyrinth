@@ -13,6 +13,7 @@ use crate::hpke::X25519Secret;
 use crate::hpke::hawk::hawk_encrypt_with_psk;
 use crate::mailbox::{EpochPublic, members_hash_for_devices};
 use crate::sign::TransportSigner;
+use crate::vault_key_table::VaultKeyTable;
 use crate::{Error, Result};
 
 /// Everything the opener publishes for a new epoch: the epoch record and
@@ -84,6 +85,9 @@ pub fn open_genesis_at(
         opened_by: me.public().device_key_pub,
         revocations: Vec::new(),
         revocations_sig: None,
+        compaction_cut: false,
+        compacted_key_table: None,
+        compacted_key_table_cid: None,
     };
     record.sign_revocations(did, &mb_keys.sig_secret, core::iter::empty())?;
     Ok((epoch, NewEpoch { record, members }))
@@ -193,6 +197,9 @@ pub fn open_next_with_additions(
         opened_by: me.public().device_key_pub,
         revocations: Vec::new(),
         revocations_sig: None,
+        compaction_cut: false,
+        compacted_key_table: None,
+        compacted_key_table_cid: None,
     };
     record.sign_revocations(did, &mb_keys.sig_secret, core::iter::empty())?;
 
@@ -291,6 +298,136 @@ pub fn open_next_enrolling(
         opened_by: new_device.public().device_key_pub,
         revocations: Vec::new(),
         revocations_sig: None,
+        compaction_cut: false,
+        compacted_key_table: None,
+        compacted_key_table_cid: None,
+    };
+    record.sign_revocations(did, &mb_keys.sig_secret, core::iter::empty())?;
+
+    let auth_pub = auth.public();
+    let aad = entropy_aad(seq);
+    let members = recipients
+        .iter()
+        .map(|d| {
+            let ct = hawk_encrypt_with_psk(
+                &d.epoch_storage_key_pub,
+                auth,
+                &auth_pub,
+                psk.as_slice(),
+                &aad,
+                entropy.as_slice(),
+            )?;
+            Ok(member_record(
+                &epoch,
+                &d.device_key_pub,
+                d.is_virtual,
+                Some(ct),
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((epoch, NewEpoch { record, members }))
+}
+
+/// Open an **explicit user-triggered** Hard Shred Compaction Cut epoch after
+/// `prev` (`Workstream D §2`).
+///
+/// Never triggered automatically. Preserves the complete `EpochPublic` hash
+/// chain (`seq = prev.seq + 1`, `prev_head = Some(prev_public.head)`,
+/// `prev_sig` signed by `prev`'s mailbox key) so directory and witness
+/// monotonicity stay unbroken, while permanently severing backward root
+/// recovery (`encrypted_prev_seq = None`, `encrypted_prev_root = None`) and
+/// embedding the authenticated `AES-256-DNDK-GCM`-sealed [`VaultKeyTable`].
+#[allow(clippy::too_many_arguments)]
+pub fn open_hard_shred_epoch(
+    did: &str,
+    prev: &EpochSecret,
+    prev_public: &EpochPublic,
+    prev_members: &[EpochMemberRecord],
+    continuing: &[DevicePublic],
+    added_virtual: &[DevicePublic],
+    key_table: &VaultKeyTable,
+    me: &DeviceSecrets,
+    transport: &dyn TransportSigner,
+) -> Result<(PendingEpoch, NewEpoch)> {
+    let auth = require_physical(me)?;
+    verify_public(prev, prev_public)?;
+    let seq = prev
+        .seq
+        .checked_add(1)
+        .ok_or(Error::Malformed("epoch sequence overflow"))?;
+    if key_table
+        .compacted_through_epoch
+        .is_some_and(|through| through != prev.seq)
+    {
+        return Err(Error::Malformed(
+            "vault key table compacted_through_epoch does not match predecessor epoch",
+        ));
+    }
+
+    let mut recipients: Vec<DevicePublic> =
+        Vec::with_capacity(continuing.len() + added_virtual.len() + 1);
+    for d in continuing.iter().chain(core::iter::once(me.public())) {
+        if !recipients
+            .iter()
+            .any(|r| r.device_key_pub == d.device_key_pub)
+        {
+            recipients.push(d.clone());
+        }
+    }
+    for d in &recipients {
+        let rec = prev_members
+            .iter()
+            .find(|m| m.device_key_pub == d.device_key_pub)
+            .ok_or(Error::NotEpochMember)?;
+        verify_member(prev, rec, d.is_virtual)?;
+        d.verify()?;
+    }
+    for v in added_virtual {
+        if !v.is_virtual {
+            return Err(Error::DeviceTampered);
+        }
+        v.verify()?;
+        if recipients
+            .iter()
+            .any(|r| r.device_key_pub == v.device_key_pub)
+        {
+            return Err(Error::Conflict);
+        }
+        recipients.push(v.clone());
+    }
+
+    let mut entropy = Zeroizing::new([0u8; 32]);
+    random(entropy.as_mut())?;
+    let (chain_key, psk) = prev.chaining_keys();
+    let epoch = PendingEpoch::new(seq, root_from_entropy(&entropy, &chain_key));
+    let members_hash = members_hash_for_devices(&recipients)?;
+
+    let prev_keys = prev.mailbox_keys();
+    let mb_keys = epoch.mailbox_keys();
+    let public = EpochPublic::sign(
+        did,
+        seq,
+        &mb_keys,
+        members_hash,
+        Some(prev_public.head),
+        Some(&prev_keys.sig_secret),
+        transport,
+    )?;
+
+    let mut stamped_table = key_table.clone();
+    stamped_table.compacted_through_epoch = Some(prev.seq);
+    let sealed_table = stamped_table.seal(epoch.root(), did, seq, &public.head)?;
+
+    let mut record = EpochRecord {
+        public,
+        encrypted_prev_seq: None,
+        encrypted_prev_root: None,
+        opened_by: me.public().device_key_pub,
+        revocations: Vec::new(),
+        revocations_sig: None,
+        compaction_cut: true,
+        compacted_key_table: Some(sealed_table),
+        compacted_key_table_cid: None,
     };
     record.sign_revocations(did, &mb_keys.sig_secret, core::iter::empty())?;
 

@@ -1201,6 +1201,10 @@ impl ThreadStore for SpaceThreadStore {
         &self.did
     }
 
+    fn thread_space_uri(&self, thread_id: &str) -> Option<String> {
+        self.space_for(thread_id).ok().map(|s| s.to_string())
+    }
+
     async fn create_mek(&self, mek: &MekDistribution) -> Result<()> {
         let space = self.space_for(&mek.thread_id)?;
         self.create_and_verify(&space, nsid::MEK, mek.rkey(), mek)

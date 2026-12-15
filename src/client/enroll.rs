@@ -650,6 +650,7 @@ impl Labyrinth {
         )
         .await?;
         let mut cumulative_revoked = BTreeSet::new();
+        let mut latest_cut_seq: Option<u64> = None;
         for s in &reached {
             let (_, rec) = epoch_record(b.mailbox.as_ref(), s.seq).await?;
             verify_public(s, &rec.public)?;
@@ -663,6 +664,13 @@ impl Labyrinth {
                 .to_record()?;
             crate::epoch::verify_member(s, &epoch_member, true)?;
             cumulative_revoked.extend(rec.revocations.iter().map(|k| k.0));
+            if rec.is_hard_shred_boundary() {
+                latest_cut_seq = Some(s.seq);
+            }
+        }
+        let mut reached = reached;
+        if let Some(cut_seq) = latest_cut_seq {
+            reached.retain(|e| e.seq >= cut_seq);
         }
         if cumulative_revoked.contains(&restored.device.public().device_key_pub.0) {
             return Err(Error::NotEpochMember);

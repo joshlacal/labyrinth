@@ -12,6 +12,7 @@ use crate::message::{
 };
 use crate::records::{BATCH_BYTE_BUDGET, MAX_BATCH_ITEMS};
 use crate::store::{LeaveArchiveReport, TimeRange};
+use crate::vault_key_table::{VaultKeyTable, seal_owner_ggm_committed_item, seal_owner_ggm_item};
 use crate::{Error, Result};
 
 impl Labyrinth {
@@ -101,6 +102,91 @@ impl Labyrinth {
             e.root(),
             e.seq,
             thread_id,
+            message_id,
+            timestamp,
+            frame_nonce,
+            frame,
+            receipt,
+        )?;
+        self.queue_owner(thread_id, m).await
+    }
+
+    /// Archive a message into my own mailbox in GGM-puncturable owner mode
+    /// (`Workstream D §2`), keyed by `(thread_id, bucket_id, slot_index)` inside
+    /// `table` so surviving items remain decryptable after a Hard Shred
+    /// Compaction Cut while punctured slots become cryptographically uncomputable.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn archive_owner_ggm(
+        &mut self,
+        thread_id: &str,
+        message_id: &str,
+        timestamp: u64,
+        frame: &[u8],
+        bucket_id: u32,
+        slot_index: u16,
+        table: &VaultKeyTable,
+    ) -> Result<Option<super::FlushedBatch>> {
+        if self.receipt_required(thread_id).await? {
+            return Err(Error::ReceiptCommitmentMismatch);
+        }
+        self.sync_epochs_for_archive().await?;
+        let m = seal_owner_ggm_item(
+            table,
+            self.latest,
+            thread_id,
+            bucket_id,
+            slot_index,
+            message_id,
+            timestamp,
+            frame,
+        )?;
+        self.queue_owner(thread_id, m).await
+    }
+
+    /// Archive an `I13` receipt-committed message into my own mailbox in
+    /// GGM-puncturable owner mode (`Workstream D §2`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn archive_owner_ggm_committed(
+        &mut self,
+        thread_id: &str,
+        message_id: &str,
+        timestamp: u64,
+        frame_nonce: &[u8; 32],
+        frame: &[u8],
+        receipt: &ArchivedReceipt,
+        bucket_id: u32,
+        slot_index: u16,
+        table: &VaultKeyTable,
+    ) -> Result<Option<super::FlushedBatch>> {
+        if receipt.signed.payload.conversation_id != thread_id {
+            return Err(Error::Malformed("receipt conversation_id mismatch"));
+        }
+        let (sender_did, sender_device_id) = receipt
+            .signed
+            .payload
+            .split_sender_device()
+            .map_err(|_| Error::Malformed("invalid senderDevice in receipt"))?;
+        if receipt.original_sender_attestation.sender_did != sender_did
+            || receipt.original_sender_attestation.sender_device_id != sender_device_id
+        {
+            return Err(Error::BadSignature);
+        }
+        receipt.original_sender_attestation.verify(
+            thread_id,
+            message_id,
+            &receipt.signed.payload.archive_commitment,
+        )?;
+        labyrinth_protocol::verify_archived_item_commitment(&receipt.signed, frame_nonce, frame)
+            .map_err(|_| Error::ReceiptCommitmentMismatch)?;
+        self.verify_and_remember_receipt(thread_id, &receipt.signed)
+            .await?;
+        self.sync_epochs_for_archive().await?;
+        let m = seal_owner_ggm_committed_item(
+            table,
+            self.latest,
+            thread_id,
+            bucket_id,
+            slot_index,
             message_id,
             timestamp,
             frame_nonce,

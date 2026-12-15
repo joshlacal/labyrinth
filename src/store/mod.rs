@@ -633,6 +633,12 @@ pub trait ThreadStore: MaybeSend + MaybeSync {
     /// The DID whose repo this handle writes.
     fn author(&self) -> &str;
 
+    /// Canonical ATProto Space URI for `thread_id`, when known by this store
+    /// (verified against v6 [`crate::message::MlsTranscriptBinding::space_uri`]).
+    fn thread_space_uri(&self, _thread_id: &str) -> Option<String> {
+        None
+    }
+
     /// rkey = `hex(mekId)`.
     async fn create_mek(&self, mek: &MekDistribution) -> Result<()>;
     /// Every MEK record in the thread with this id, across all repos.

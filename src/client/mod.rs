@@ -76,6 +76,7 @@ use crate::store::{
     KeyPublisher, MailboxDirectory, MailboxStore, MaybeSend, MaybeSync, ThreadStore, VouchAt,
     keys_valid_for,
 };
+use crate::vault_key_table::VaultKeyTable;
 use crate::{Error, Result};
 
 /// Wall-clock source (milliseconds since the Unix epoch) for `createdAt`.
@@ -202,6 +203,13 @@ pub struct Labyrinth {
     outbox_rosters: BTreeMap<String, Vec<(String, [u8; 32])>>,
     owner_outbox: BTreeMap<String, Vec<OwnerMessage>>,
     flush_cache: send::FlushDirectoryCache,
+    /// Authenticated [`VaultKeyTable`] (either attached locally before a cut or
+    /// opened from the most recent Hard Shred Compaction Cut epoch).
+    vault_key_table: Option<VaultKeyTable>,
+    /// Epoch sequence number that supplied `vault_key_table` from storage, if any.
+    vault_key_table_epoch: Option<u64>,
+    /// Highest `self.latest` already scanned backward for a compaction-cut key table.
+    vault_key_table_checked_up_to: Option<u64>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -305,6 +313,9 @@ impl Labyrinth {
             outbox_rosters: BTreeMap::new(),
             owner_outbox: BTreeMap::new(),
             flush_cache: send::FlushDirectoryCache::default(),
+            vault_key_table: None,
+            vault_key_table_epoch: None,
+            vault_key_table_checked_up_to: None,
         })
     }
 
@@ -999,6 +1010,90 @@ impl Labyrinth {
         self.latest
     }
 
+    /// Returns `true` iff this device currently holds epoch `seq`'s root key in
+    /// local memory (and thus in [`export_state`](Self::export_state)).
+    pub fn has_epoch_root(&self, seq: u64) -> bool {
+        self.epochs.contains_key(&seq)
+    }
+
+    /// Ascending list of epoch sequence numbers whose root keys are currently
+    /// cached in local memory.
+    pub fn cached_epoch_seqs(&self) -> Vec<u64> {
+        self.epochs.keys().copied().collect()
+    }
+
+    /// Cached Conversation Space MEKs for `thread_id` (useful for ingesting
+    /// surviving MEKs into a [`VaultKeyTable`] before an explicit Hard Shred).
+    pub fn cached_meks(&self, thread_id: &str) -> &[Mek] {
+        self.meks.get(thread_id).map_or(&[], Vec::as_slice)
+    }
+
+    /// Currently loaded [`VaultKeyTable`], if any.
+    pub fn vault_key_table(&self) -> Option<&VaultKeyTable> {
+        self.vault_key_table.as_ref()
+    }
+
+    /// Attach or replace the client's local [`VaultKeyTable`] (e.g. before an
+    /// explicit Hard Shred Compaction Cut while archiving GGM `ownerBatch` items).
+    pub fn set_vault_key_table(&mut self, table: VaultKeyTable) {
+        self.vault_key_table = Some(table);
+        self.vault_key_table_epoch = None;
+        self.vault_key_table_checked_up_to = None;
+    }
+
+    /// Ensure `self.vault_key_table` reflects the most recent Hard Shred
+    /// Compaction Cut epoch at or below `self.latest`.
+    pub(super) async fn ensure_vault_key_table(&mut self) -> Result<()> {
+        if self.vault_key_table_checked_up_to == Some(self.latest) {
+            return Ok(());
+        }
+        let mut seq = self.latest;
+        loop {
+            let (_, record) = self.epoch_record(seq).await?;
+            if record.is_hard_shred_boundary() {
+                if self.vault_key_table_epoch != Some(seq)
+                    && let Some(ref blob) = record.compacted_key_table
+                {
+                    let secret = self.epoch_secret(seq).await?;
+                    let table = VaultKeyTable::open(
+                        blob,
+                        secret.root(),
+                        &self.did,
+                        seq,
+                        &record.public.head,
+                    )?;
+                    let expected_prev = seq
+                        .checked_sub(1)
+                        .ok_or(Error::Malformed("epoch 0 has no predecessor"))?;
+                    if table.compacted_through_epoch != Some(expected_prev) {
+                        return Err(Error::Malformed("compaction cut epoch mismatch"));
+                    }
+                    self.vault_key_table = Some(table);
+                    self.vault_key_table_epoch = Some(seq);
+                }
+                self.vault_key_table_checked_up_to = Some(self.latest);
+                return Ok(());
+            }
+            if record.public.is_genesis() || seq == 0 {
+                self.vault_key_table_checked_up_to = Some(self.latest);
+                return Ok(());
+            }
+            // Walk back only while we can still reach predecessors.
+            if self.epoch_secret(seq - 1).await.is_err() {
+                self.vault_key_table_checked_up_to = Some(self.latest);
+                return Ok(());
+            }
+            seq -= 1;
+        }
+    }
+
+    /// Load and authenticate the active [`VaultKeyTable`] from the most recent
+    /// Hard Shred Compaction Cut epoch (if any), returning a clone.
+    pub async fn load_vault_key_table(&mut self) -> Result<Option<VaultKeyTable>> {
+        self.ensure_vault_key_table().await?;
+        Ok(self.vault_key_table.clone())
+    }
+
     /// The published data of the newest epoch this device has reached:
     /// the copy verified when the device reached it ([CB-43]), not a fresh
     /// read from the mailbox.
@@ -1038,11 +1133,11 @@ impl Labyrinth {
             let seq = latest - (offset as u64);
             let keys = self.mailbox_keys_for(seq).await?;
             let (_, record) = self.epoch_record(seq).await?;
-            let genesis = record.public.is_genesis();
+            let stop = record.public.is_genesis() || record.is_hard_shred_boundary();
             out.push((seq, record.public.head, keys));
-            // A chain restarted after a purge ("Start fresh") begins with an
-            // unchained genesis above 0; nothing below it exists any more.
-            if genesis {
+            // A chain restarted after a purge ("Start fresh") or cut by an
+            // explicit Hard Shred has no recoverable root below this epoch.
+            if stop {
                 break;
             }
         }

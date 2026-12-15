@@ -437,8 +437,10 @@ impl Labyrinth {
         }
         let tampered = audit.excluded.iter().any(|x| {
             !matches!(x.reason, ExclusionReason::ChatDeviceNotCurrent)
-                && !(x.reason == ExclusionReason::UnsignedRevocation
-                    && x.device_key.is_some_and(|k| chain_revoked.contains(&k.0)))
+                && !(matches!(
+                    x.reason,
+                    ExclusionReason::UnsignedRevocation | ExclusionReason::MissingRecoveryBundle
+                ) && x.device_key.is_some_and(|k| chain_revoked.contains(&k.0)))
                 && x.device_key.is_some_and(|k| self.verified.1.contains(&k.0))
         });
         let all_revoked = self.all_revoked_keys();

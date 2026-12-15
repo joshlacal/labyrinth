@@ -26,6 +26,7 @@ pub mod recovery_code;
 pub mod recovery_share;
 pub mod sign;
 pub mod store;
+pub mod vault_key_table;
 pub mod virtual_device;
 
 pub use error::{Error, Result};

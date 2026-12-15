@@ -7,8 +7,9 @@ use super::Labyrinth;
 use crate::mailbox::EpochPublic;
 use crate::mek::{self, Mek, MekRecord};
 use crate::message::{
-    ArchivedReceipt, ControlSeqMarker, seal_sender, seal_sender_committed,
+    ArchivedReceipt, ControlSeqMarker, MlsTranscriptBinding, seal_sender, seal_sender_committed,
     seal_sender_control_marker, seal_sender_control_marker_unchecked_for_test,
+    seal_sender_mls_bound,
 };
 use crate::records::defs::SealedMessageDef;
 use crate::records::{BATCH_BYTE_BUDGET, Batch, MAX_BATCH_ITEMS, MekDistribution, OwnerBatch};
@@ -119,6 +120,7 @@ enum OutgoingPayload<'a> {
         frame_nonce: &'a [u8; 32],
         payload_bytes: &'a [u8],
         receipt: &'a ArchivedReceipt,
+        binding: Option<&'a MlsTranscriptBinding>,
         verify_commitment: bool,
     },
     ControlMarker {
@@ -256,8 +258,66 @@ impl Labyrinth {
                 frame_nonce,
                 payload_bytes,
                 receipt,
+                binding: None,
                 verify_commitment: true,
             },
+        )
+        .await
+    }
+
+    /// Archive one outgoing MLS application frame bound to both an `I13`
+    /// sequencer receipt and a version-6 [`MlsTranscriptBinding`]
+    /// (`CIPHER_VERSION_SENDER_MLS_BOUND = 6`, Workstream D §1b).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn archive_outgoing_mls_bound(
+        &mut self,
+        thread_id: &str,
+        roster: &[(String, EpochPublic)],
+        message_id: &str,
+        timestamp: u64,
+        frame_nonce: &[u8; 32],
+        payload_bytes: &[u8],
+        receipt: &ArchivedReceipt,
+        binding: &MlsTranscriptBinding,
+    ) -> Result<ArchiveOutcome> {
+        self.archive_outgoing_inner(
+            thread_id,
+            roster,
+            message_id,
+            timestamp,
+            OutgoingPayload::Committed {
+                frame_nonce,
+                payload_bytes,
+                receipt,
+                binding: Some(binding),
+                verify_commitment: true,
+            },
+        )
+        .await
+    }
+
+    /// Alias for [`archive_outgoing_mls_bound`](Self::archive_outgoing_mls_bound).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_mls_bound(
+        &mut self,
+        thread_id: &str,
+        roster: &[(String, EpochPublic)],
+        message_id: &str,
+        timestamp: u64,
+        frame_nonce: &[u8; 32],
+        payload_bytes: &[u8],
+        receipt: &ArchivedReceipt,
+        binding: &MlsTranscriptBinding,
+    ) -> Result<ArchiveOutcome> {
+        self.archive_outgoing_mls_bound(
+            thread_id,
+            roster,
+            message_id,
+            timestamp,
+            frame_nonce,
+            payload_bytes,
+            receipt,
+            binding,
         )
         .await
     }
@@ -338,6 +398,7 @@ impl Labyrinth {
                 frame_nonce,
                 payload_bytes,
                 receipt,
+                binding: None,
                 verify_commitment: false,
             },
         )
@@ -357,6 +418,7 @@ impl Labyrinth {
                 frame_nonce,
                 payload_bytes,
                 receipt,
+                binding,
                 verify_commitment,
             } => {
                 if receipt.signed.payload.conversation_id != thread_id {
@@ -372,6 +434,10 @@ impl Labyrinth {
                     || receipt.original_sender_attestation.sender_device_id != sender_device_id
                 {
                     return Err(Error::BadSignature);
+                }
+                if let Some(mls_binding) = binding {
+                    let expected_space_uri = self.b.threads.thread_space_uri(thread_id);
+                    mls_binding.verify_against_receipt(receipt, expected_space_uri.as_deref())?;
                 }
                 self.verify_original_sender_attestation(thread_id, message_id, receipt)
                     .await?;
@@ -547,6 +613,24 @@ impl Labyrinth {
                 frame_nonce,
                 payload_bytes,
                 receipt,
+                binding: Some(mls_binding),
+                ..
+            } => seal_sender_mls_bound(
+                &mek,
+                thread_id,
+                message_id,
+                timestamp,
+                frame_nonce,
+                payload_bytes,
+                receipt,
+                mls_binding,
+                self.transport.as_ref(),
+            )?,
+            OutgoingPayload::Committed {
+                frame_nonce,
+                payload_bytes,
+                receipt,
+                binding: None,
                 ..
             } => seal_sender_committed(
                 &mek,
