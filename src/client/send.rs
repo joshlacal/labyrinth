@@ -6,7 +6,10 @@ use std::collections::HashMap;
 use super::Labyrinth;
 use crate::mailbox::EpochPublic;
 use crate::mek::{self, Mek, MekRecord};
-use crate::message::{ArchivedReceipt, seal_sender, seal_sender_committed};
+use crate::message::{
+    ArchivedReceipt, ControlSeqMarker, seal_sender, seal_sender_committed,
+    seal_sender_control_marker, seal_sender_control_marker_unchecked_for_test,
+};
 use crate::records::defs::SealedMessageDef;
 use crate::records::{BATCH_BYTE_BUDGET, Batch, MAX_BATCH_ITEMS, MekDistribution, OwnerBatch};
 use crate::{Error, Result};
@@ -117,6 +120,10 @@ enum OutgoingPayload<'a> {
         payload_bytes: &'a [u8],
         receipt: &'a ArchivedReceipt,
         verify_commitment: bool,
+    },
+    ControlMarker {
+        marker: &'a ControlSeqMarker,
+        verify_marker: bool,
     },
 }
 
@@ -255,6 +262,58 @@ impl Labyrinth {
         .await
     }
 
+    /// Archive one encrypted `I13` control-entry sequence marker (`P2-6`) into
+    /// the conversation Space's sender batch buffer.
+    ///
+    /// Validates the marker's non-application `entry_kind` and coordinates and
+    /// cryptographically verifies its `SignedSequencerReceipt` under the thread's
+    /// `#mls-receipt-N` authority before sealing under the conversation MEK.
+    pub async fn archive_control_marker(
+        &mut self,
+        thread_id: &str,
+        roster: &[(String, EpochPublic)],
+        marker: &ControlSeqMarker,
+    ) -> Result<ArchiveOutcome> {
+        let message_id = marker.canonical_message_id();
+        let timestamp = marker.timestamp_ms();
+        self.archive_outgoing_inner(
+            thread_id,
+            roster,
+            &message_id,
+            timestamp,
+            OutgoingPayload::ControlMarker {
+                marker,
+                verify_marker: true,
+            },
+        )
+        .await
+    }
+
+    /// Test-only helper for `P2-6` adversarial control-marker tests: seals an
+    /// unvalidated control marker (e.g. bad signature, application `entry_kind`,
+    /// or foreign `conversation_id`) so reader-side rejection can be verified.
+    #[doc(hidden)]
+    pub async fn archive_control_marker_unchecked_for_test(
+        &mut self,
+        thread_id: &str,
+        roster: &[(String, EpochPublic)],
+        marker: &ControlSeqMarker,
+    ) -> Result<ArchiveOutcome> {
+        let message_id = marker.canonical_message_id();
+        let timestamp = marker.timestamp_ms();
+        self.archive_outgoing_inner(
+            thread_id,
+            roster,
+            &message_id,
+            timestamp,
+            OutgoingPayload::ControlMarker {
+                marker,
+                verify_marker: false,
+            },
+        )
+        .await
+    }
+
     /// Test-only helper for `Gate 1` adversarial substitution tests: seals an
     /// item with a mismatched `(frame_nonce, payload_bytes)` against `receipt`
     /// so reader-side commitment rejection can be verified end-to-end.
@@ -293,40 +352,55 @@ impl Labyrinth {
         timestamp: u64,
         payload: OutgoingPayload<'_>,
     ) -> Result<ArchiveOutcome> {
-        if let OutgoingPayload::Committed {
-            frame_nonce,
-            payload_bytes,
-            receipt,
-            verify_commitment,
-        } = &payload
-        {
-            if receipt.signed.payload.conversation_id != thread_id {
-                return Err(Error::Malformed("receipt conversation_id mismatch"));
+        match &payload {
+            OutgoingPayload::Committed {
+                frame_nonce,
+                payload_bytes,
+                receipt,
+                verify_commitment,
+            } => {
+                if receipt.signed.payload.conversation_id != thread_id {
+                    return Err(Error::Malformed("receipt conversation_id mismatch"));
+                }
+                let (sender_did, sender_device_id) =
+                    receipt
+                        .signed
+                        .payload
+                        .split_sender_device()
+                        .map_err(|_| Error::Malformed("invalid senderDevice in receipt"))?;
+                if receipt.original_sender_attestation.sender_did != sender_did
+                    || receipt.original_sender_attestation.sender_device_id != sender_device_id
+                {
+                    return Err(Error::BadSignature);
+                }
+                self.verify_original_sender_attestation(thread_id, message_id, receipt)
+                    .await?;
+                if *verify_commitment {
+                    labyrinth_protocol::verify_archived_item_commitment(
+                        &receipt.signed,
+                        frame_nonce,
+                        payload_bytes,
+                    )
+                    .map_err(|_| Error::ReceiptCommitmentMismatch)?;
+                }
+                self.verify_and_remember_receipt(thread_id, &receipt.signed)
+                    .await?;
             }
-            let (sender_did, sender_device_id) = receipt
-                .signed
-                .payload
-                .split_sender_device()
-                .map_err(|_| Error::Malformed("invalid senderDevice in receipt"))?;
-            if receipt.original_sender_attestation.sender_did != sender_did
-                || receipt.original_sender_attestation.sender_device_id != sender_device_id
-            {
-                return Err(Error::BadSignature);
+            OutgoingPayload::ControlMarker {
+                marker,
+                verify_marker,
+            } => {
+                if *verify_marker {
+                    marker.validate(thread_id)?;
+                    self.verify_and_remember_receipt(thread_id, &marker.sequencer_receipt)
+                        .await?;
+                }
             }
-            self.verify_original_sender_attestation(thread_id, message_id, receipt)
-                .await?;
-            if *verify_commitment {
-                labyrinth_protocol::verify_archived_item_commitment(
-                    &receipt.signed,
-                    frame_nonce,
-                    payload_bytes,
-                )
-                .map_err(|_| Error::ReceiptCommitmentMismatch)?;
+            OutgoingPayload::Plain(_) => {
+                if self.receipt_required(thread_id).await? {
+                    return Err(Error::ReceiptCommitmentMismatch);
+                }
             }
-            self.verify_and_remember_receipt(thread_id, &receipt.signed)
-                .await?;
-        } else if self.receipt_required(thread_id).await? {
-            return Err(Error::ReceiptCommitmentMismatch);
         }
 
         let now_ms = self.b.clock.now_ms();
@@ -482,6 +556,19 @@ impl Labyrinth {
                 frame_nonce,
                 payload_bytes,
                 receipt,
+                self.transport.as_ref(),
+            )?,
+            OutgoingPayload::ControlMarker {
+                marker,
+                verify_marker: true,
+            } => seal_sender_control_marker(&mek, thread_id, marker, self.transport.as_ref())?,
+            OutgoingPayload::ControlMarker {
+                marker,
+                verify_marker: false,
+            } => seal_sender_control_marker_unchecked_for_test(
+                &mek,
+                thread_id,
+                marker,
                 self.transport.as_ref(),
             )?,
         };

@@ -31,6 +31,190 @@ const KIND_COMMITTED_FRAME: u8 = 0x02;
 /// v5 content kind: an attributed frame (`[u16 sender_len || sender_did || frame]`)
 /// preserving authenticated sender attribution across `[CB-22]` leave and kick fallbacks.
 const KIND_ATTRIBUTED_FRAME: u8 = 0x03;
+/// v5 content kind: an encrypted `I13` control-seq marker (`P2-6`).
+const KIND_CONTROL_MARKER: u8 = 0x04;
+
+/// Domain-separated 16-byte magic prefix inside a sender `SealedMessage` AEAD
+/// plaintext identifying an encrypted [`ControlSeqMarker`] (v1). Starts with
+/// NUL so it cannot collide with UTF-8 / JSON MLS application frames.
+pub const CONTROL_SEQ_MARKER_MAGIC_V1: &[u8; 16] = b"\x00CBCTRLSEQMK\x00\x01\x00\x00";
+
+/// Canonical non-application `blue.catbird.chat.defs#*` entry kinds permitted
+/// inside an encrypted [`ControlSeqMarker`]. Application entry kinds and
+/// unrecognized values are strictly rejected.
+pub const ALLOWED_CONTROL_ENTRY_KINDS: &[&str] = &[
+    "blue.catbird.chat.defs#commitEntry",
+    "blue.catbird.chat.defs#policyEntry",
+    "blue.catbird.chat.defs#metadataEntry",
+    "blue.catbird.chat.defs#creationEntry",
+    "blue.catbird.chat.defs#participantAcceptanceEntry",
+    "blue.catbird.chat.defs#conversationCloseEntry",
+    "blue.catbird.chat.defs#resetRequestEntry",
+    "blue.catbird.chat.defs#resetActivationEntry",
+    "blue.catbird.chat.defs#leafRecoveryFulfillmentEntry",
+    "blue.catbird.chat.defs#leaveRequestEntry",
+    "blue.catbird.chat.defs#zeroLeafLeaveEntry",
+    "blue.catbird.chat.defs#leaveCancellationEntry",
+    "blue.catbird.chat.defs#leaveCommitFulfillmentEntry",
+    "blue.catbird.chat.defs#inviteLinkCreatedEntry",
+    "blue.catbird.chat.defs#inviteLinkRevokedEntry",
+    "blue.catbird.chat.defs#inviteLinkRedemptionEntry",
+    "blue.catbird.chat.defs#joinRequestApprovedEntry",
+    "blue.catbird.chat.defs#directRequestEntry",
+    "blue.catbird.chat.defs#directRequestAcceptanceEntry",
+];
+
+/// Returns `true` iff `entry_kind` is a canonical non-application control entry kind.
+pub fn is_valid_control_entry_kind(entry_kind: &str) -> bool {
+    ALLOWED_CONTROL_ENTRY_KINDS.contains(&entry_kind)
+}
+
+/// Compact, encrypted control-entry sequence marker (`P2-6`, `I13`).
+///
+/// Stored inside existing MEK-encrypted sender batches (`SealedMessage`) or
+/// owner-encrypted v5 batches (`OwnerMessage`, `KIND_CONTROL_MARKER = 0x04`)
+/// so gap detection distinguishes genuine application-message censorship from
+/// Commit, Reset, and other control-entry sequence slots without altering any
+/// ATProto Space lexicon schema.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct ControlSeqMarker {
+    pub seq: u64,
+    pub entry_kind: String,
+    pub generation: u64,
+    pub epoch: u64,
+    pub sequencer_receipt: labyrinth_protocol::receipt::SignedSequencerReceipt,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ControlSeqMarkerWire {
+    v: u8,
+    seq: u64,
+    entry_kind: String,
+    generation: u64,
+    epoch: u64,
+    sequencer_did: String,
+    conversation_id: String,
+    group_id: crate::records::Bytes,
+    sender_device_did_url: String,
+    entry_id: String,
+    archive_commitment: crate::records::Bytes,
+    issued_at_ms: i64,
+    key_id: String,
+    signature: crate::records::Bytes,
+}
+
+impl ControlSeqMarker {
+    /// Validate structural, non-application, and coordinate consistency invariants
+    /// for `thread_id`. Does NOT verify the ES256 signature (callers verify via
+    /// the thread's `#mls-receipt-N` authority).
+    pub fn validate(&self, thread_id: &str) -> Result<()> {
+        if !is_valid_control_entry_kind(&self.entry_kind) {
+            return Err(Error::Malformed("control marker entry_kind invalid"));
+        }
+        self.sequencer_receipt
+            .payload
+            .validate_structure()
+            .map_err(|_| Error::Malformed("control marker receipt structure"))?;
+        let p = &self.sequencer_receipt.payload;
+        if p.conversation_id != thread_id {
+            return Err(Error::ReceiptCommitmentMismatch);
+        }
+        if self.seq == 0 || p.seq != self.seq {
+            return Err(Error::ReceiptCommitmentMismatch);
+        }
+        if p.epoch != self.epoch {
+            return Err(Error::ReceiptCommitmentMismatch);
+        }
+        if p.entry_id.is_empty()
+            || p.entry_id.len() > 128
+            || p.entry_id
+                .chars()
+                .any(|c| c.is_control() || c == ';' || c == ':')
+        {
+            return Err(Error::Malformed("control marker entry_id invalid"));
+        }
+        let _ = u64::try_from(p.issued_at_ms)
+            .map_err(|_| Error::Malformed("negative control marker issued_at_ms"))?;
+        Ok(())
+    }
+
+    /// Deterministic outer `message_id` bound into the AEAD AAD.
+    pub fn canonical_message_id(&self) -> String {
+        format!(
+            "ctrl-{}-{}",
+            self.seq, self.sequencer_receipt.payload.entry_id
+        )
+    }
+
+    /// Canonical outer `timestamp` derived from the signed receipt's `issued_at_ms`.
+    pub fn timestamp_ms(&self) -> u64 {
+        u64::try_from(self.sequencer_receipt.payload.issued_at_ms).unwrap_or(0)
+    }
+
+    /// Encode this marker as compact canonical DAG-CBOR bytes (version 1).
+    pub fn encode_bytes(&self) -> Result<Vec<u8>> {
+        let p = &self.sequencer_receipt.payload;
+        let wire = ControlSeqMarkerWire {
+            v: 1,
+            seq: self.seq,
+            entry_kind: self.entry_kind.clone(),
+            generation: self.generation,
+            epoch: self.epoch,
+            sequencer_did: p.sequencer_did.clone(),
+            conversation_id: p.conversation_id.clone(),
+            group_id: crate::records::Bytes::from_slice(&p.group_id),
+            sender_device_did_url: p.sender_device_did_url.clone(),
+            entry_id: p.entry_id.clone(),
+            archive_commitment: crate::records::Bytes::from_slice(&p.archive_commitment),
+            issued_at_ms: p.issued_at_ms,
+            key_id: self.sequencer_receipt.key_id.clone(),
+            signature: crate::records::Bytes::from_slice(&self.sequencer_receipt.signature),
+        };
+        serde_ipld_dagcbor::to_vec(&wire)
+            .map_err(|_| Error::Malformed("control marker DAG-CBOR encode"))
+    }
+
+    /// Decode a version-1 compact DAG-CBOR control-seq marker.
+    pub fn decode_bytes(bytes: &[u8]) -> Result<Self> {
+        let wire: ControlSeqMarkerWire = serde_ipld_dagcbor::from_slice(bytes)
+            .map_err(|_| Error::Malformed("control marker DAG-CBOR decode"))?;
+        if wire.v != 1 {
+            return Err(Error::Unsupported(wire.v));
+        }
+        let group_id = wire
+            .group_id
+            .array::<32>("control marker group_id length")?
+            .to_vec();
+        let archive_commitment = wire
+            .archive_commitment
+            .array::<32>("control marker archive_commitment length")?;
+        let signature = wire
+            .signature
+            .array::<64>("control marker signature length")?;
+        Ok(Self {
+            seq: wire.seq,
+            entry_kind: wire.entry_kind,
+            generation: wire.generation,
+            epoch: wire.epoch,
+            sequencer_receipt: labyrinth_protocol::receipt::SignedSequencerReceipt {
+                payload: labyrinth_protocol::receipt::SequencerReceiptPayload {
+                    sequencer_did: wire.sequencer_did,
+                    conversation_id: wire.conversation_id,
+                    group_id,
+                    epoch: wire.epoch,
+                    sender_device_did_url: wire.sender_device_did_url,
+                    entry_id: wire.entry_id,
+                    archive_commitment,
+                    seq: wire.seq,
+                    issued_at_ms: wire.issued_at_ms,
+                },
+                key_id: wire.key_id,
+                signature,
+            },
+        })
+    }
+}
 
 /// Original sender's device-key attestation for an archived frame.
 ///
@@ -135,6 +319,10 @@ pub enum OwnerContent {
     /// this record's `messageId` on every device of the account; only the
     /// copies from `author` when it is set.
     Tombstone { author: Option<String> },
+    /// An encrypted `I13` control-seq marker (`P2-6`, v5 only): records a
+    /// verified Commit, Reset, or control entry sequence slot without appearing
+    /// as a displayable chat message.
+    ControlMarker(Box<ControlSeqMarker>),
 }
 
 impl core::fmt::Debug for OwnerContent {
@@ -157,6 +345,13 @@ impl core::fmt::Debug for OwnerContent {
             Self::Tombstone { author } => {
                 f.debug_struct("Tombstone").field("author", author).finish()
             }
+            Self::ControlMarker(marker) => f
+                .debug_struct("ControlMarker")
+                .field("seq", &marker.seq)
+                .field("entry_kind", &marker.entry_kind)
+                .field("generation", &marker.generation)
+                .field("epoch", &marker.epoch)
+                .finish(),
         }
     }
 }
@@ -458,6 +653,51 @@ pub fn seal_owner_tombstone(
     )
 }
 
+/// Encrypt an `I13` [`ControlSeqMarker`] as an owner v5 record (`KIND_CONTROL_MARKER = 0x04`).
+pub fn seal_owner_control_marker(
+    epoch_root: &[u8; 32],
+    epoch_seq: u64,
+    thread_id: &str,
+    marker: &ControlSeqMarker,
+) -> Result<OwnerMessage> {
+    marker.validate(thread_id)?;
+    let encoded = marker.encode_bytes()?;
+    seal_owner_kind(
+        epoch_root,
+        epoch_seq,
+        thread_id,
+        &marker.canonical_message_id(),
+        Some(marker.seq),
+        marker.timestamp_ms(),
+        KIND_CONTROL_MARKER,
+        &encoded,
+        None,
+    )
+}
+
+/// Test-only helper that seals an unvalidated [`ControlSeqMarker`] into an owner v5 record
+/// so reader-side rejection of forged/application markers can be verified end-to-end.
+#[doc(hidden)]
+pub fn seal_owner_control_marker_unchecked_for_test(
+    epoch_root: &[u8; 32],
+    epoch_seq: u64,
+    thread_id: &str,
+    marker: &ControlSeqMarker,
+) -> Result<OwnerMessage> {
+    let encoded = marker.encode_bytes()?;
+    seal_owner_kind(
+        epoch_root,
+        epoch_seq,
+        thread_id,
+        &marker.canonical_message_id(),
+        Some(marker.seq),
+        marker.timestamp_ms(),
+        KIND_CONTROL_MARKER,
+        &encoded,
+        None,
+    )
+}
+
 /// Decrypt an owner record; `epoch_root` is the root of `msg.epoch_seq`.
 pub fn open_owner_content(epoch_root: &[u8; 32], msg: &OwnerMessage) -> Result<OwnerContent> {
     let key = owner_message_key_versioned(msg.version, epoch_root, msg.epoch_seq, &msg.thread_id)?;
@@ -528,11 +768,18 @@ pub fn open_owner_content(epoch_root: &[u8; 32], msg: &OwnerMessage) -> Result<O
                 author: (!author.is_empty()).then_some(author),
             })
         }
+        KIND_CONTROL_MARKER => {
+            if msg.sequencer_receipt.is_some() {
+                return Err(Error::ReceiptCommitmentMismatch);
+            }
+            let marker = ControlSeqMarker::decode_bytes(body)?;
+            Ok(OwnerContent::ControlMarker(Box::new(marker)))
+        }
         other => Err(Error::Unsupported(other)),
     }
 }
 
-/// Decrypt an owner message frame; a tombstone fails with
+/// Decrypt an owner message frame; a tombstone or control marker fails with
 /// [`Error::Malformed`] (use [`open_owner_content`] to read those).
 pub fn open_owner(epoch_root: &[u8; 32], msg: &OwnerMessage) -> Result<Vec<u8>> {
     match open_owner_content(epoch_root, msg)? {
@@ -554,6 +801,7 @@ pub fn open_owner(epoch_root: &[u8; 32], msg: &OwnerMessage) -> Result<Vec<u8>> 
             Ok(frame)
         }
         OwnerContent::Tombstone { .. } => Err(Error::Malformed("owner record is a tombstone")),
+        OwnerContent::ControlMarker(_) => Err(Error::Malformed("owner record is a control marker")),
     }
 }
 
@@ -763,6 +1011,98 @@ pub fn seal_sender_committed(
     sealed.seq = Some(receipt.signed.payload.seq);
     sealed.sequencer_receipt = Some(receipt.clone());
     Ok(sealed)
+}
+
+/// What a receiptless outer [`SealedMessage`] holds once opened.
+#[derive(Clone, PartialEq, Eq)]
+pub enum SenderContent {
+    /// Legacy uncommitted application frame bytes.
+    Frame(Vec<u8>),
+    /// An encrypted `I13` control-seq marker (`P2-6`) whose signed sequencer
+    /// receipt is stored strictly inside MEK AEAD ciphertext.
+    ControlMarker(Box<ControlSeqMarker>),
+}
+
+impl core::fmt::Debug for SenderContent {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Frame(frame) => f
+                .debug_tuple("Frame")
+                .field(&format_args!("<redacted {}B>", frame.len()))
+                .finish(),
+            Self::ControlMarker(marker) => f
+                .debug_struct("ControlMarker")
+                .field("seq", &marker.seq)
+                .field("entry_kind", &marker.entry_kind)
+                .field("generation", &marker.generation)
+                .field("epoch", &marker.epoch)
+                .finish(),
+        }
+    }
+}
+
+/// Encrypt and sign an `I13` [`ControlSeqMarker`] under `mek` for storage inside
+/// an existing `ConversationSpace` sender batch without altering its lexicon schema.
+pub fn seal_sender_control_marker(
+    mek: &Mek,
+    thread_id: &str,
+    marker: &ControlSeqMarker,
+    transport: &dyn TransportSigner,
+) -> Result<SealedMessage> {
+    marker.validate(thread_id)?;
+    let encoded = marker.encode_bytes()?;
+    let mut sealed = seal_sender_parts(
+        mek,
+        thread_id,
+        &marker.canonical_message_id(),
+        marker.timestamp_ms(),
+        &[CONTROL_SEQ_MARKER_MAGIC_V1.as_slice(), &encoded],
+        transport,
+    )?;
+    sealed.seq = Some(marker.seq);
+    sealed.sequencer_receipt = None;
+    Ok(sealed)
+}
+
+/// Test-only helper that seals an unvalidated [`ControlSeqMarker`] into a sender
+/// batch item so reader-side adversarial rejection can be verified end-to-end.
+#[doc(hidden)]
+pub fn seal_sender_control_marker_unchecked_for_test(
+    mek: &Mek,
+    thread_id: &str,
+    marker: &ControlSeqMarker,
+    transport: &dyn TransportSigner,
+) -> Result<SealedMessage> {
+    let encoded = marker.encode_bytes()?;
+    let mut sealed = seal_sender_parts(
+        mek,
+        thread_id,
+        &marker.canonical_message_id(),
+        marker.timestamp_ms(),
+        &[CONTROL_SEQ_MARKER_MAGIC_V1.as_slice(), &encoded],
+        transport,
+    )?;
+    sealed.seq = Some(marker.seq);
+    sealed.sequencer_receipt = None;
+    Ok(sealed)
+}
+
+/// Verify and decrypt a sender item, classifying encrypted [`ControlSeqMarker`]
+/// payloads separately from legacy raw application frames.
+pub fn open_sender_content(
+    sealed: &SealedMessage,
+    thread_id: &str,
+    mek: &Mek,
+) -> Result<SenderContent> {
+    let raw = open_sender(sealed, thread_id, mek)?;
+    if let Some(body) = raw.strip_prefix(CONTROL_SEQ_MARKER_MAGIC_V1) {
+        if sealed.sequencer_receipt.is_some() {
+            return Err(Error::ReceiptCommitmentMismatch);
+        }
+        let marker = ControlSeqMarker::decode_bytes(body)?;
+        return Ok(SenderContent::ControlMarker(Box::new(marker)));
+    }
+    Ok(SenderContent::Frame(raw))
 }
 
 /// Verify and decrypt a sender message (p.41). The caller must also check
