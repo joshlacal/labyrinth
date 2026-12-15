@@ -8,8 +8,8 @@ use crate::deletion::StoredRedaction;
 use crate::epoch::EpochKeys as _;
 use crate::mek::{self, Mek, MekSender};
 use crate::message::{
-    ArchivedReceipt, OwnerContent, SealedMessage, open_owner_content, open_sender,
-    open_sender_committed, verify_sender_device,
+    ArchivedReceipt, ControlSeqMarker, OwnerContent, SealedMessage, SenderContent,
+    open_owner_content, open_sender_committed, open_sender_content, verify_sender_device,
 };
 use crate::records::{Batch, BatchEntry, MekDistribution, OwnerBatch};
 use crate::store::{
@@ -109,10 +109,28 @@ pub struct ShardReadStatus {
     pub error: Option<String>,
 }
 
+/// A verified, decrypted `I13` control-entry sequence marker (`P2-6`).
+///
+/// Kept strictly separate from [`ThreadHistory::messages`] so UI layers and
+/// message importers never mistake a Commit/Reset/control entry for a chat
+/// message, while [`detect_receipt_seq_gaps`] accounts for its verified `seq`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadedControlMarker {
+    pub thread_id: String,
+    pub message_id: String,
+    pub timestamp: u64,
+    pub marker: ControlSeqMarker,
+    /// Writer DID of the batch that archived this marker (or own DID for owner batches).
+    pub archived_by: Option<String>,
+    pub source: MessageSource,
+}
+
 /// Result of [`Labyrinth::load_thread`], ordered by `(timestamp, messageId)`.
 #[derive(Clone, Debug, Default)]
 pub struct ThreadHistory {
     pub messages: Vec<LoadedMessage>,
+    /// Verified non-application control-entry sequence markers (`P2-6`, `I13`).
+    pub control_markers: Vec<LoadedControlMarker>,
     pub undecryptable: Vec<Undecryptable>,
     /// Items unsent by their author ([CB-38]).
     pub redacted: Vec<RedactedMessage>,
@@ -131,7 +149,7 @@ pub struct ThreadHistory {
     /// Per-writer shard read statuses observed while loading this thread (`CB-45`).
     pub shard_statuses: Vec<ShardReadStatus>,
     /// Missing `I13` receipt sequence numbers detected as gaps between verified
-    /// receipt sequences (`CB-45`).
+    /// receipt sequences (`CB-45`, `P2-6`).
     pub missing_receipt_seqs: Vec<u64>,
 }
 
@@ -247,10 +265,14 @@ impl ReadDirectoryCache {
     }
 }
 
-pub(super) fn detect_receipt_seq_gaps(messages: &[LoadedMessage]) -> Vec<u64> {
+pub(super) fn detect_receipt_seq_gaps(
+    messages: &[LoadedMessage],
+    control_markers: &[LoadedControlMarker],
+) -> Vec<u64> {
     let mut seqs: Vec<u64> = messages
         .iter()
         .filter_map(|m| m.archived_receipt.as_ref().map(|r| r.signed.payload.seq))
+        .chain(control_markers.iter().map(|c| c.marker.seq))
         .collect();
     seqs.sort_unstable();
     seqs.dedup();
@@ -303,6 +325,7 @@ pub(super) enum OpenedSealed {
         /// sender of a witness copy.
         sender: String,
     },
+    ControlMarker(Box<ControlSeqMarker>),
 }
 
 impl Labyrinth {
@@ -413,7 +436,8 @@ impl Labyrinth {
             )
             .await?;
         finish(&mut history, &tombstones);
-        history.missing_receipt_seqs = detect_receipt_seq_gaps(&history.messages);
+        history.missing_receipt_seqs =
+            detect_receipt_seq_gaps(&history.messages, &history.control_markers);
         Ok(history)
     }
 
@@ -442,6 +466,8 @@ impl Labyrinth {
             )
             .await?;
         finish(&mut history, &tombstones);
+        history.missing_receipt_seqs =
+            detect_receipt_seq_gaps(&history.messages, &history.control_markers);
         Ok(history)
     }
 
@@ -488,9 +514,11 @@ impl Labyrinth {
             receipts_required,
         )
         .await?;
-        let space_gaps = detect_receipt_seq_gaps(&h.messages);
+        let space_gaps = detect_receipt_seq_gaps(&h.messages, &h.control_markers);
         let space_message_ids: HashSet<String> =
             h.messages.iter().map(|m| m.message_id.clone()).collect();
+        let space_control_seqs: HashSet<u64> =
+            h.control_markers.iter().map(|c| c.marker.seq).collect();
         let tombstones = self
             .open_owner_batches(thread_id, owner, &keep, None, &mut h, receipts_required)
             .await?;
@@ -499,20 +527,25 @@ impl Labyrinth {
         // when conversation-Space batches have missing `I13` seq gaps, OR when
         // any peer shard failed/quarantined (which can hide edge sequences),
         // merge verified `ownerBatch` copies for message IDs absent from the
-        // conversation Space (`CB-45`).
+        // conversation Space (`CB-45`, `P2-6`).
         if h.space_readable {
             if space_gaps.is_empty() && h.quarantined.is_empty() {
                 h.messages.retain(|m| m.source != MessageSource::Owner);
+                h.control_markers
+                    .retain(|c| c.source != MessageSource::Owner);
             } else {
                 h.messages.retain(|m| {
                     m.source != MessageSource::Owner || !space_message_ids.contains(&m.message_id)
+                });
+                h.control_markers.retain(|c| {
+                    c.source != MessageSource::Owner || !space_control_seqs.contains(&c.marker.seq)
                 });
             }
         }
         self.sync_store_writer_floors()?;
         finish(&mut h, &tombstones);
         h.shard_statuses = populate_shard_statuses(&batch_authors, &h.quarantined);
-        h.missing_receipt_seqs = detect_receipt_seq_gaps(&h.messages);
+        h.missing_receipt_seqs = detect_receipt_seq_gaps(&h.messages, &h.control_markers);
         Ok(h)
     }
 
@@ -733,33 +766,54 @@ impl Labyrinth {
                     )
                     .await
                 {
-                    Ok(opened) => {
-                        let (frame, archived_receipt, frame_nonce, sender) = match opened {
-                            OpenedSealed::Plain(frame) => (frame, None, None, b.author.clone()),
-                            OpenedSealed::Committed {
+                    Ok(opened) => match opened {
+                        OpenedSealed::Plain(frame) => {
+                            h.messages.push(LoadedMessage {
+                                thread_id: thread_id.to_owned(),
+                                message_id: s.message_id.clone(),
+                                timestamp: s.timestamp,
+                                sender: Some(b.author.clone()),
                                 frame,
-                                receipt,
-                                frame_nonce,
-                                sender,
-                            } => (frame, Some(receipt), Some(frame_nonce), sender),
-                        };
-                        let source = if sender == b.author {
-                            MessageSource::Sender
-                        } else {
-                            MessageSource::Witness
-                        };
-                        h.messages.push(LoadedMessage {
-                            thread_id: thread_id.to_owned(),
-                            message_id: s.message_id.clone(),
-                            timestamp: s.timestamp,
-                            sender: Some(sender),
+                                archived_receipt: None,
+                                frame_nonce: None,
+                                source: MessageSource::Sender,
+                                conflict: false,
+                            });
+                        }
+                        OpenedSealed::Committed {
                             frame,
-                            archived_receipt,
+                            receipt,
                             frame_nonce,
-                            source,
-                            conflict: false,
-                        });
-                    }
+                            sender,
+                        } => {
+                            let source = if sender == b.author {
+                                MessageSource::Sender
+                            } else {
+                                MessageSource::Witness
+                            };
+                            h.messages.push(LoadedMessage {
+                                thread_id: thread_id.to_owned(),
+                                message_id: s.message_id.clone(),
+                                timestamp: s.timestamp,
+                                sender: Some(sender),
+                                frame,
+                                archived_receipt: Some(receipt),
+                                frame_nonce: Some(frame_nonce),
+                                source,
+                                conflict: false,
+                            });
+                        }
+                        OpenedSealed::ControlMarker(marker) => {
+                            h.control_markers.push(LoadedControlMarker {
+                                thread_id: thread_id.to_owned(),
+                                message_id: s.message_id.clone(),
+                                timestamp: s.timestamp,
+                                marker: *marker,
+                                archived_by: Some(b.author.clone()),
+                                source: MessageSource::Sender,
+                            });
+                        }
+                    },
                     Err(error) => h.undecryptable.push(Undecryptable {
                         message_id: s.message_id.clone(),
                         timestamp: s.timestamp,
@@ -976,6 +1030,39 @@ impl Labyrinth {
                     Ok(OwnerContent::Tombstone { author }) => {
                         tombstones.push((m.message_id, author));
                     }
+                    Ok(OwnerContent::ControlMarker(marker)) if selected => {
+                        let verified = async {
+                            if m.sequencer_receipt.is_some() {
+                                return Err(Error::ReceiptCommitmentMismatch);
+                            }
+                            marker.validate(thread_id)?;
+                            if m.seq != Some(marker.seq)
+                                || m.message_id != marker.canonical_message_id()
+                                || m.timestamp != marker.timestamp_ms()
+                            {
+                                return Err(Error::ReceiptCommitmentMismatch);
+                            }
+                            self.verify_and_remember_receipt(thread_id, &marker.sequencer_receipt)
+                                .await
+                        }
+                        .await;
+                        match verified {
+                            Ok(()) => h.control_markers.push(LoadedControlMarker {
+                                thread_id: thread_id.to_owned(),
+                                message_id: m.message_id,
+                                timestamp: m.timestamp,
+                                marker: *marker,
+                                archived_by: Some(self.did.clone()),
+                                source: MessageSource::Owner,
+                            }),
+                            Err(error) => h.undecryptable.push(Undecryptable {
+                                message_id: m.message_id,
+                                timestamp: m.timestamp,
+                                sender: None,
+                                error,
+                            }),
+                        }
+                    }
                     Ok(_) => {}
                     Err(error) if selected => h.undecryptable.push(Undecryptable {
                         message_id: m.message_id,
@@ -1025,6 +1112,63 @@ impl Labyrinth {
         .await
     }
 
+    async fn verify_author_device_at_receipt(
+        &self,
+        thread_id: &str,
+        author: &str,
+        s: &SealedMessage,
+        receipt_seq: u64,
+        receipt_order: ServerOrder,
+        dir_cache: &mut ReadDirectoryCache,
+    ) -> Result<()> {
+        let receipt_at = VouchAt::Server(receipt_order);
+        let verify_with_cache = |cache: &ReadDirectoryCache| -> Option<Result<()>> {
+            let leaves = cache.leaves.get(author)?.as_ref()?;
+            let author_keys = cache.transport_keys.get(author)?;
+            Some(verify_sender_device(
+                s,
+                &keys_valid_for(author_keys, Some(leaves), receipt_at),
+            ))
+        };
+        let _ = dir_cache
+            .member_leaves(self.b.directory.as_ref(), thread_id, author)
+            .await?;
+        if dir_cache
+            .leaves
+            .get(author)
+            .and_then(|v| v.as_ref())
+            .is_none()
+        {
+            return Err(Error::DirectoryIncomplete {
+                pds_present: true,
+                ds_present: false,
+            });
+        }
+        let _ = dir_cache
+            .device_keys(self.b.directory.as_ref(), author)
+            .await?;
+        if let Some(res) = verify_with_cache(dir_cache) {
+            if res.is_err() && dir_cache.has_archived_for(author) {
+                let explicitly_removed = dir_cache.archived.iter().any(|b| {
+                    b.account_did == author
+                        && b.signing_public_key == s.sender_transport_pub
+                        && !b.active_at(receipt_seq)
+                });
+                if !explicitly_removed {
+                    dir_cache
+                        .try_refresh_live(self.b.directory.as_ref(), thread_id, author)
+                        .await;
+                }
+                if let Some(res2) = verify_with_cache(dir_cache) {
+                    res2?;
+                }
+            } else {
+                res?;
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn open_sealed_bounded(
         &mut self,
@@ -1050,53 +1194,15 @@ impl Labyrinth {
                 chat_seq: Some(archived.signed.payload.seq),
                 received_at_ms: issued_ms,
             };
-            let receipt_at = VouchAt::Server(receipt_order);
-            {
-                let verify_with_cache = |cache: &ReadDirectoryCache| -> Option<Result<()>> {
-                    let leaves = cache.leaves.get(author)?.as_ref()?;
-                    let author_keys = cache.transport_keys.get(author)?;
-                    Some(verify_sender_device(
-                        s,
-                        &keys_valid_for(author_keys, Some(leaves), receipt_at),
-                    ))
-                };
-                let _ = dir_cache
-                    .member_leaves(self.b.directory.as_ref(), thread_id, author)
-                    .await?;
-                if dir_cache
-                    .leaves
-                    .get(author)
-                    .and_then(|v| v.as_ref())
-                    .is_none()
-                {
-                    return Err(Error::DirectoryIncomplete {
-                        pds_present: true,
-                        ds_present: false,
-                    });
-                }
-                let _ = dir_cache
-                    .device_keys(self.b.directory.as_ref(), author)
-                    .await?;
-                if let Some(res) = verify_with_cache(dir_cache) {
-                    if res.is_err() && dir_cache.has_archived_for(author) {
-                        let explicitly_removed = dir_cache.archived.iter().any(|b| {
-                            b.account_did == author
-                                && b.signing_public_key == s.sender_transport_pub
-                                && !b.active_at(archived.signed.payload.seq)
-                        });
-                        if !explicitly_removed {
-                            dir_cache
-                                .try_refresh_live(self.b.directory.as_ref(), thread_id, author)
-                                .await;
-                        }
-                        if let Some(res2) = verify_with_cache(dir_cache) {
-                            res2?;
-                        }
-                    } else {
-                        res?;
-                    }
-                }
-            }
+            self.verify_author_device_at_receipt(
+                thread_id,
+                author,
+                s,
+                archived.signed.payload.seq,
+                receipt_order,
+                dir_cache,
+            )
+            .await?;
             let mek = self
                 .mek_for_bounded(
                     thread_id,
@@ -1136,7 +1242,56 @@ impl Labyrinth {
         }
 
         if receipts_required {
-            return Err(Error::ReceiptCommitmentMismatch);
+            // In I13-enforced conversations, the only valid receiptless outer
+            // `SealedMessage` is an encrypted `ControlSeqMarker`, which carries
+            // `seq: Some(seq)` on the outer envelope and its ES256
+            // `SignedSequencerReceipt` strictly inside MEK AEAD ciphertext.
+            let Some(outer_seq) = s.seq else {
+                return Err(Error::ReceiptCommitmentMismatch);
+            };
+            if outer_seq == 0 {
+                return Err(Error::ReceiptCommitmentMismatch);
+            }
+            let receipt_order = ServerOrder {
+                labyrinth_seq: outer_seq,
+                chat_seq: Some(outer_seq),
+                received_at_ms: s.timestamp,
+            };
+            self.verify_author_device_at_receipt(
+                thread_id,
+                author,
+                s,
+                outer_seq,
+                receipt_order,
+                dir_cache,
+            )
+            .await?;
+            let mek = self
+                .mek_for_bounded(
+                    thread_id,
+                    author,
+                    &s.mek_id,
+                    s.timestamp,
+                    Some(receipt_order),
+                    missing_meks,
+                    author_mek_misses,
+                    quarantined,
+                )
+                .await?;
+            let SenderContent::ControlMarker(marker) = open_sender_content(s, thread_id, &mek)?
+            else {
+                return Err(Error::ReceiptCommitmentMismatch);
+            };
+            marker.validate(thread_id)?;
+            if marker.seq != outer_seq
+                || marker.timestamp_ms() != s.timestamp
+                || s.message_id != marker.canonical_message_id()
+            {
+                return Err(Error::ReceiptCommitmentMismatch);
+            }
+            self.verify_and_remember_receipt(thread_id, &marker.sequencer_receipt)
+                .await?;
+            return Ok(OpenedSealed::ControlMarker(marker));
         }
 
         verify_sender_device(s, &self.transport_keys(author, Some(thread_id), at).await?)?;
@@ -1152,7 +1307,21 @@ impl Labyrinth {
                 quarantined,
             )
             .await?;
-        open_sender(s, thread_id, &mek).map(OpenedSealed::Plain)
+        match open_sender_content(s, thread_id, &mek)? {
+            SenderContent::Frame(frame) => Ok(OpenedSealed::Plain(frame)),
+            SenderContent::ControlMarker(marker) => {
+                marker.validate(thread_id)?;
+                if s.seq != Some(marker.seq)
+                    || marker.timestamp_ms() != s.timestamp
+                    || s.message_id != marker.canonical_message_id()
+                {
+                    return Err(Error::ReceiptCommitmentMismatch);
+                }
+                self.verify_and_remember_receipt(thread_id, &marker.sequencer_receipt)
+                    .await?;
+                Ok(OpenedSealed::ControlMarker(marker))
+            }
+        }
     }
 
     pub(super) async fn verify_original_sender_attestation(
@@ -1481,6 +1650,9 @@ pub(super) fn finish(h: &mut ThreadHistory, tombstones: &[Tombstone]) {
     dedupe(h);
     h.messages
         .sort_by(|a, b| (a.timestamp, &a.message_id).cmp(&(b.timestamp, &b.message_id)));
+    h.control_markers.sort_by(|a, b| {
+        (a.marker.seq, a.timestamp, &a.message_id).cmp(&(b.marker.seq, b.timestamp, &b.message_id))
+    });
     h.undecryptable
         .sort_by(|a, b| (a.timestamp, &a.message_id).cmp(&(b.timestamp, &b.message_id)));
     h.redacted
@@ -1594,4 +1766,59 @@ fn dedupe(h: &mut ThreadHistory) {
             .iter()
             .any(|m| m.message_id == u.message_id && (u.sender.is_none() || m.sender == u.sender))
     });
+    // Reconcile control-seq markers: a control marker may never override or reuse
+    // the receipt/seq of an accepted application message, and duplicate verified
+    // markers archived by multiple peers merge into one canonical entry per seq.
+    let accepted_msg_seqs: HashSet<u64> = h
+        .messages
+        .iter()
+        .filter_map(|m| m.archived_receipt.as_ref().map(|r| r.signed.payload.seq))
+        .collect();
+    let accepted_msg_entries: HashSet<(String, String)> =
+        h.messages.iter().filter_map(receipt_entry).collect();
+    let mut raw_markers = core::mem::take(&mut h.control_markers);
+    raw_markers.sort_by(|a, b| {
+        let rank = |src: MessageSource| match src {
+            MessageSource::Sender => 0u8,
+            MessageSource::Witness => 1u8,
+            MessageSource::Owner => 2u8,
+        };
+        (
+            a.marker.seq,
+            rank(a.source),
+            a.timestamp,
+            &a.message_id,
+            &a.archived_by,
+        )
+            .cmp(&(
+                b.marker.seq,
+                rank(b.source),
+                b.timestamp,
+                &b.message_id,
+                &b.archived_by,
+            ))
+    });
+    let mut kept_marker_seqs: HashSet<u64> = HashSet::new();
+    let mut kept_marker_entries: HashSet<(String, String)> = HashSet::new();
+    for cm in raw_markers {
+        let entry_key = (
+            cm.marker.sequencer_receipt.payload.sequencer_did.clone(),
+            cm.marker.sequencer_receipt.payload.entry_id.clone(),
+        );
+        if accepted_msg_seqs.contains(&cm.marker.seq) || accepted_msg_entries.contains(&entry_key) {
+            h.rejected.push(RejectedCopy {
+                message_id: cm.message_id,
+                timestamp: cm.timestamp,
+                sender: cm.archived_by,
+                reason: Rejection::ReceiptReused,
+            });
+            continue;
+        }
+        if kept_marker_seqs.contains(&cm.marker.seq) || kept_marker_entries.contains(&entry_key) {
+            continue;
+        }
+        kept_marker_seqs.insert(cm.marker.seq);
+        kept_marker_entries.insert(entry_key);
+        h.control_markers.push(cm);
+    }
 }

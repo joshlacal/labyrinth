@@ -7,7 +7,8 @@ use super::Labyrinth;
 use super::read::{ThreadHistory, finish};
 use crate::epoch::EpochKeys as _;
 use crate::message::{
-    ArchivedReceipt, seal_owner, seal_owner_attributed, seal_owner_committed, seal_owner_tombstone,
+    ArchivedReceipt, ControlSeqMarker, seal_owner, seal_owner_attributed, seal_owner_committed,
+    seal_owner_control_marker, seal_owner_control_marker_unchecked_for_test, seal_owner_tombstone,
 };
 use crate::records::{BATCH_BYTE_BUDGET, MAX_BATCH_ITEMS};
 use crate::store::{LeaveArchiveReport, TimeRange};
@@ -106,6 +107,37 @@ impl Labyrinth {
             frame,
             receipt,
         )?;
+        self.queue_owner(thread_id, m).await
+    }
+
+    /// Archive one encrypted `I13` control-entry sequence marker (`P2-6`) into
+    /// this account's personal mailbox (`ownerBatch`, v5 `KIND_CONTROL_MARKER = 0x04`).
+    ///
+    /// Validates the marker and verifies its ES256 sequencer receipt before sealing.
+    pub async fn archive_owner_control_marker(
+        &mut self,
+        thread_id: &str,
+        marker: &ControlSeqMarker,
+    ) -> Result<Option<super::FlushedBatch>> {
+        marker.validate(thread_id)?;
+        self.verify_and_remember_receipt(thread_id, &marker.sequencer_receipt)
+            .await?;
+        self.sync_epochs_for_archive().await?;
+        let e = self.epoch_secret(self.latest).await?;
+        let m = seal_owner_control_marker(e.root(), e.seq, thread_id, marker)?;
+        self.queue_owner(thread_id, m).await
+    }
+
+    /// Test-only helper for `P2-6` adversarial owner control-marker tests.
+    #[doc(hidden)]
+    pub async fn archive_owner_control_marker_unchecked_for_test(
+        &mut self,
+        thread_id: &str,
+        marker: &ControlSeqMarker,
+    ) -> Result<Option<super::FlushedBatch>> {
+        self.sync_epochs_for_archive().await?;
+        let e = self.epoch_secret(self.latest).await?;
+        let m = seal_owner_control_marker_unchecked_for_test(e.root(), e.seq, thread_id, marker)?;
         self.queue_owner(thread_id, m).await
     }
 
@@ -243,7 +275,10 @@ impl Labyrinth {
             .iter()
             .map(|m| m.message_id.clone())
             .collect();
+        let mut checkpointed_control_seqs: HashSet<u64> =
+            owner.control_markers.iter().map(|c| c.marker.seq).collect();
         h.messages.append(&mut owner.messages);
+        h.control_markers.append(&mut owner.control_markers);
         finish(&mut h, &tombstones);
 
         let epoch = self.epoch_secret(self.latest).await?;
@@ -294,6 +329,13 @@ impl Labyrinth {
             };
             self.queue_owner(thread_id, sealed).await?;
             n += 1;
+        }
+        for cm in h.control_markers {
+            if !checkpointed_control_seqs.insert(cm.marker.seq) {
+                continue;
+            }
+            let sealed = seal_owner_control_marker(epoch.root(), epoch.seq, thread_id, &cm.marker)?;
+            self.queue_owner(thread_id, sealed).await?;
         }
         self.flush_owner(thread_id).await?;
         Ok(n)
@@ -436,7 +478,10 @@ impl Labyrinth {
         };
         let mut archived: HashSet<CopyIdentity> =
             owner.messages.iter().map(copy_identity).collect();
+        let mut archived_control_seqs: HashSet<u64> =
+            owner.control_markers.iter().map(|c| c.marker.seq).collect();
         h.messages.append(&mut owner.messages);
+        h.control_markers.append(&mut owner.control_markers);
         finish(&mut h, &tombstones);
 
         let epoch = self.epoch_secret(self.latest).await?;
@@ -489,6 +534,13 @@ impl Labyrinth {
             self.queue_owner(thread_id, sealed).await?;
             archived.insert(key);
             n += 1;
+        }
+        for cm in h.control_markers {
+            if !archived_control_seqs.insert(cm.marker.seq) {
+                continue;
+            }
+            let sealed = seal_owner_control_marker(epoch.root(), epoch.seq, thread_id, &cm.marker)?;
+            self.queue_owner(thread_id, sealed).await?;
         }
         self.flush_owner(thread_id).await?;
         Ok(n)

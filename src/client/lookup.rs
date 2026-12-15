@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::Labyrinth;
-use super::read::{MessageSource, ThreadHistory, finish};
+use super::read::{MessageSource, ThreadHistory, detect_receipt_seq_gaps, finish};
 use crate::records::{Batch, OwnerBatch};
 use crate::store::{Stored, TimeRange};
 use crate::{Error, Result};
@@ -70,9 +70,19 @@ pub struct ThreadList {
     pub incomplete: Vec<String>,
 }
 
-fn project_history(h: &mut ThreadHistory, keep: impl Fn(&str) -> bool) {
+fn is_outer_control_marker(seq: Option<u64>, has_receipt: bool) -> bool {
+    seq.is_some() && !has_receipt
+}
+
+fn project_history(
+    h: &mut ThreadHistory,
+    keep: impl Fn(&str) -> bool,
+    keep_control: impl Fn(&str) -> bool,
+) {
     h.messages.retain(|m| keep(&m.message_id));
-    h.undecryptable.retain(|m| keep(&m.message_id));
+    h.control_markers.retain(|c| keep_control(&c.message_id));
+    h.undecryptable
+        .retain(|m| keep(&m.message_id) || keep_control(&m.message_id));
     h.redacted.retain(|m| keep(&m.message_id));
     h.deleted_for_me.retain(|id| keep(id));
     h.rejected.retain(|m| keep(&m.message_id));
@@ -140,13 +150,38 @@ impl Labyrinth {
         batches: Vec<Stored<Batch>>,
         owner: Vec<Stored<OwnerBatch>>,
         selected_ids: &BTreeSet<String>,
+        control_seq_window: Option<(u64, u64)>,
         mut h: ThreadHistory,
     ) -> Result<ThreadHistory> {
         let receipts_required = self
             .compute_receipts_required(thread_id, &batches, &owner)
             .await?;
-        let decrypt_ids =
+        let mut decrypt_ids =
             Self::expand_ids_for_receipt_collisions(thread_id, &batches, &owner, selected_ids);
+        let mut control_ids: HashSet<String> = HashSet::new();
+        if let Some((min_seq, max_seq)) = control_seq_window {
+            for b in batches.iter().filter(|b| b.value.thread_id == thread_id) {
+                for i in &b.value.items {
+                    if is_outer_control_marker(i.seq, i.sequencer_receipt.is_some())
+                        && i.seq.is_some_and(|seq| seq >= min_seq && seq <= max_seq)
+                    {
+                        decrypt_ids.insert(i.message_id.clone());
+                        control_ids.insert(i.message_id.clone());
+                    }
+                }
+            }
+            for b in owner.iter().filter(|b| b.value.thread_id == thread_id) {
+                for i in &b.value.items {
+                    if i.thread_id == thread_id
+                        && is_outer_control_marker(i.seq, i.sequencer_receipt.is_some())
+                        && i.seq.is_some_and(|seq| seq >= min_seq && seq <= max_seq)
+                    {
+                        decrypt_ids.insert(i.message_id.clone());
+                        control_ids.insert(i.message_id.clone());
+                    }
+                }
+            }
+        }
         let keep_id = |id: &str| decrypt_ids.contains(id);
         let keep = |id: &str, _: u64| decrypt_ids.contains(id);
         self.open_batches(
@@ -159,6 +194,11 @@ impl Labyrinth {
             receipts_required,
         )
         .await?;
+        let space_gaps = detect_receipt_seq_gaps(&h.messages, &h.control_markers);
+        let space_message_ids: HashSet<String> =
+            h.messages.iter().map(|m| m.message_id.clone()).collect();
+        let space_control_seqs: HashSet<u64> =
+            h.control_markers.iter().map(|c| c.marker.seq).collect();
         let tombstones = self
             .open_owner_batches(
                 thread_id,
@@ -170,11 +210,27 @@ impl Labyrinth {
             )
             .await?;
         if h.space_readable {
-            h.messages.retain(|m| m.source != MessageSource::Owner);
+            if space_gaps.is_empty() && h.quarantined.is_empty() {
+                h.messages.retain(|m| m.source != MessageSource::Owner);
+                h.control_markers
+                    .retain(|c| c.source != MessageSource::Owner);
+            } else {
+                h.messages.retain(|m| {
+                    m.source != MessageSource::Owner || !space_message_ids.contains(&m.message_id)
+                });
+                h.control_markers.retain(|c| {
+                    c.source != MessageSource::Owner || !space_control_seqs.contains(&c.marker.seq)
+                });
+            }
         }
         self.sync_store_writer_floors()?;
         finish(&mut h, &tombstones);
-        project_history(&mut h, |id| selected_ids.contains(id));
+        project_history(
+            &mut h,
+            |id| selected_ids.contains(id),
+            |id| control_ids.contains(id),
+        );
+        h.missing_receipt_seqs = detect_receipt_seq_gaps(&h.messages, &h.control_markers);
         Ok(h)
     }
 
@@ -204,7 +260,7 @@ impl Labyrinth {
             .await?;
         self.sync_store_writer_floors()?;
         let selected_ids = BTreeSet::from([message_id.to_owned()]);
-        self.open_selected_subset(thread_id, batches, owner, &selected_ids, h)
+        self.open_selected_subset(thread_id, batches, owner, &selected_ids, None, h)
             .await
     }
 
@@ -261,6 +317,9 @@ impl Labyrinth {
         }
         for b in batches.iter().filter(|b| b.value.thread_id == thread_id) {
             for i in &b.value.items {
+                if is_outer_control_marker(i.seq, i.sequencer_receipt.is_some()) {
+                    continue;
+                }
                 let witness = i
                     .sequencer_receipt
                     .as_ref()
@@ -270,13 +329,18 @@ impl Labyrinth {
         }
         if !h.space_readable {
             for i in owner.iter().flat_map(|b| &b.value.items) {
-                if i.thread_id == thread_id {
+                if i.thread_id == thread_id
+                    && !is_outer_control_marker(i.seq, i.sequencer_receipt.is_some())
+                {
                     note(&mut rank, &i.message_id, (2, i.timestamp));
                 }
             }
         } else {
             for i in owner.iter().flat_map(|b| &b.value.items) {
-                if i.thread_id == thread_id && rank.contains_key(&i.message_id) {
+                if i.thread_id == thread_id
+                    && !is_outer_control_marker(i.seq, i.sequencer_receipt.is_some())
+                    && rank.contains_key(&i.message_id)
+                {
                     note(&mut rank, &i.message_id, (2, i.timestamp));
                 }
             }
@@ -307,10 +371,48 @@ impl Labyrinth {
             .map(|(_, id)| id)
             .collect();
 
+        let mut min_seq: Option<u64> = None;
+        let mut max_seq: Option<u64> = None;
+        let mut observe_seq = |seq: Option<u64>| {
+            if let Some(s) = seq {
+                min_seq = Some(min_seq.map_or(s, |cur| cur.min(s)));
+                max_seq = Some(max_seq.map_or(s, |cur| cur.max(s)));
+            }
+        };
+        for b in batches.iter().filter(|b| b.value.thread_id == thread_id) {
+            for i in &b.value.items {
+                if selected_ids.contains(&i.message_id) {
+                    observe_seq(
+                        i.seq
+                            .or_else(|| i.sequencer_receipt.as_ref().map(|r| r.seq)),
+                    );
+                }
+            }
+        }
+        for b in owner.iter().filter(|b| b.value.thread_id == thread_id) {
+            for i in &b.value.items {
+                if i.thread_id == thread_id && selected_ids.contains(&i.message_id) {
+                    observe_seq(
+                        i.seq
+                            .or_else(|| i.sequencer_receipt.as_ref().map(|r| r.seq)),
+                    );
+                }
+            }
+        }
+        let control_seq_window = min_seq.zip(max_seq);
+
         let mut history = self
-            .open_selected_subset(thread_id, batches, owner, &selected_ids, h)
+            .open_selected_subset(
+                thread_id,
+                batches,
+                owner,
+                &selected_ids,
+                control_seq_window,
+                h,
+            )
             .await?;
         history.messages.reverse();
+        history.control_markers.reverse();
         history.undecryptable.reverse();
         history.redacted.reverse();
         history.rejected.reverse();
