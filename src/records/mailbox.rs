@@ -183,6 +183,12 @@ pub struct Epoch {
     pub revocations: Vec<Bytes>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revocations_sig: Option<Bytes>,
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub compaction_cut: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacted_key_table: Option<Bytes>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacted_key_table_cid: Option<String>,
     pub created_at: String,
 }
 
@@ -200,6 +206,9 @@ impl Epoch {
                 .map(|k| Bytes::from_slice(&k.0))
                 .collect(),
             revocations_sig: r.revocations_sig.map(|s| Bytes::from_slice(&s)),
+            compaction_cut: r.compaction_cut,
+            compacted_key_table: r.compacted_key_table.clone().map(Bytes),
+            compacted_key_table_cid: r.compacted_key_table_cid.clone(),
             created_at,
         }
     }
@@ -222,6 +231,16 @@ impl Epoch {
             .as_ref()
             .map(|b| b.array("epoch revocationsSig length"))
             .transpose()?;
+        if let Some(ref table) = self.compacted_key_table
+            && (table.0.is_empty() || table.0.len() > 1_048_576)
+        {
+            return Err(Error::Malformed("epoch compactedKeyTable length"));
+        }
+        if let Some(ref cid) = self.compacted_key_table_cid
+            && (cid.is_empty() || cid.len() > 128)
+        {
+            return Err(Error::Malformed("epoch compactedKeyTableCid length"));
+        }
         let r = EpochRecord {
             public: self.public.to_public()?,
             encrypted_prev_seq: self.encrypted_previous_epoch_number.clone().map(|b| b.0),
@@ -229,9 +248,20 @@ impl Epoch {
             opened_by: XVerifyingKey(self.opened_by.array("openedBy length")?),
             revocations,
             revocations_sig,
+            compaction_cut: self.compaction_cut,
+            compacted_key_table: self.compacted_key_table.clone().map(|b| b.0),
+            compacted_key_table_cid: self.compacted_key_table_cid.clone(),
         };
         let genesis = r.public.is_genesis();
-        if genesis == r.encrypted_prev_seq.is_some() || genesis == r.encrypted_prev_root.is_some() {
+        if r.compaction_cut {
+            if !r.is_hard_shred_boundary() {
+                return Err(Error::Malformed("invalid compaction cut epoch"));
+            }
+        } else if genesis == r.encrypted_prev_seq.is_some()
+            || genesis == r.encrypted_prev_root.is_some()
+            || r.compacted_key_table.is_some()
+            || r.compacted_key_table_cid.is_some()
+        {
             return Err(Error::Malformed("epoch back-link presence"));
         }
         Ok(r)

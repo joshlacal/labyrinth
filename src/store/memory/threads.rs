@@ -93,6 +93,10 @@ impl ThreadStore for MemoryThreads {
         &self.did
     }
 
+    fn thread_space_uri(&self, thread_id: &str) -> Option<String> {
+        self.backend.thread_space_uri(thread_id)
+    }
+
     async fn create_mek(&self, mek: &MekDistribution) -> Result<()> {
         let mut s = self.backend.lock();
         if s.threads

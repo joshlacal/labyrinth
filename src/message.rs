@@ -10,10 +10,11 @@
 //!
 //! All plaintexts are PADMÉ-padded ([CB-7]).
 
+use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
 
 use crate::aead::{self, Suite};
-use crate::encoding::{MINOS_SALT, fmt_u64_stack, hex_to_slice, kdf32, push_hex};
+use crate::encoding::{MINOS_SALT, fmt_u64_stack, hex_to_slice, kdf32, push_hex, sha256};
 use crate::mek::Mek;
 use crate::padding::{pad_slices, unpad_vec};
 use crate::sign::{TransportSigner, verify_transport};
@@ -22,17 +23,25 @@ use crate::{Error, Result};
 /// Cipher version written by [`seal_owner`] ([CB-37]).
 pub const OWNER_VERSION: u8 = 5;
 
+/// Sender cipher envelope version 6: `AES-256-DNDK-GCM` with canonical
+/// MLS-transcript-bound AAD (`Workstream D §1b`).
+pub const CIPHER_VERSION_SENDER_MLS_BOUND: u8 = 6;
+
+/// Domain separator appended between the base v2 sender AAD and canonical
+/// DAG-CBOR [`MlsTranscriptBinding`] bytes in v6 sender ciphertexts.
+pub const PARTRIDGE_MLS_AAD_DOMAIN_V1: &[u8] = b"\x00PARTRIDGE-MLS-AAD-V1\x00";
+
 /// v5 content kind: an archived message frame.
-const KIND_FRAME: u8 = 0x00;
+pub(crate) const KIND_FRAME: u8 = 0x00;
 /// v5 content kind: a delete-for-me tombstone ([CB-38]).
-const KIND_TOMBSTONE: u8 = 0x01;
+pub(crate) const KIND_TOMBSTONE: u8 = 0x01;
 /// v5 content kind: an `I13` receipt-committed frame (`[frame_nonce: 32B || frame]`).
-const KIND_COMMITTED_FRAME: u8 = 0x02;
+pub(crate) const KIND_COMMITTED_FRAME: u8 = 0x02;
 /// v5 content kind: an attributed frame (`[u16 sender_len || sender_did || frame]`)
 /// preserving authenticated sender attribution across `[CB-22]` leave and kick fallbacks.
-const KIND_ATTRIBUTED_FRAME: u8 = 0x03;
+pub(crate) const KIND_ATTRIBUTED_FRAME: u8 = 0x03;
 /// v5 content kind: an encrypted `I13` control-seq marker (`P2-6`).
-const KIND_CONTROL_MARKER: u8 = 0x04;
+pub(crate) const KIND_CONTROL_MARKER: u8 = 0x04;
 
 /// Domain-separated 16-byte magic prefix inside a sender `SealedMessage` AEAD
 /// plaintext identifying an encrypted [`ControlSeqMarker`] (v1). Starts with
@@ -450,7 +459,7 @@ pub fn owner_message_key(root: &[u8; 32], seq: u64, thread_id: &str) -> Zeroizin
 /// Owner-message AAD: version 5 binds message id and timestamp; committed
 /// owner records additionally bind the complete retained receipt. Successful
 /// owner decryption therefore authenticates its sequencer authority.
-fn owner_aad(
+pub(crate) fn owner_aad(
     version: u8,
     thread_id: &str,
     message_id: &str,
@@ -709,10 +718,17 @@ pub fn open_owner_content(epoch_root: &[u8; 32], msg: &OwnerMessage) -> Result<O
         msg.sequencer_receipt.as_ref(),
     )?;
     let decrypted = aead::decrypt(&key, &aad, &msg.encrypted)?;
-    let mut content = unpad_vec(decrypted)?;
+    let content = unpad_vec(decrypted)?;
     if msg.version < 5 {
         return Ok(OwnerContent::Frame(content));
     }
+    decode_owner_v5_content(content, msg.sequencer_receipt.is_some())
+}
+
+pub(crate) fn decode_owner_v5_content(
+    mut content: Vec<u8>,
+    has_receipt: bool,
+) -> Result<OwnerContent> {
     let Some(&kind) = content.first() else {
         return Err(Error::Malformed("owner v5 content is empty"));
     };
@@ -747,7 +763,7 @@ pub fn open_owner_content(epoch_root: &[u8; 32], msg: &OwnerMessage) -> Result<O
             })
         }
         KIND_COMMITTED_FRAME => {
-            if msg.sequencer_receipt.is_none() {
+            if !has_receipt {
                 return Err(Error::ReceiptCommitmentMismatch);
             }
             let (nonce, _) = body
@@ -769,7 +785,7 @@ pub fn open_owner_content(epoch_root: &[u8; 32], msg: &OwnerMessage) -> Result<O
             })
         }
         KIND_CONTROL_MARKER => {
-            if msg.sequencer_receipt.is_some() {
+            if has_receipt {
                 return Err(Error::ReceiptCommitmentMismatch);
             }
             let marker = ControlSeqMarker::decode_bytes(body)?;
@@ -805,6 +821,174 @@ pub fn open_owner(epoch_root: &[u8; 32], msg: &OwnerMessage) -> Result<Vec<u8>> 
     }
 }
 
+/// Canonical MLS-transcript binding carried in version-6 (`CIPHER_VERSION_SENDER_MLS_BOUND`)
+/// `AES-256-DNDK-GCM` sender ciphertexts (`Workstream D §1b`).
+///
+/// Authenticated both in the outer Ed25519 signature and in the v6 DNDK-GCM AAD:
+/// `base_sender_aad || b"\x00PARTRIDGE-MLS-AAD-V1\x00" || canonical_dag_cbor(&binding)`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MlsTranscriptBinding {
+    pub space_uri: String,
+    #[serde(with = "serde_bytes")]
+    pub mls_group_id: Vec<u8>,
+    pub mls_epoch: u64,
+    pub sender_did: String,
+    #[serde(with = "serde_bytes")]
+    pub sender_leaf_ed25519: [u8; 32],
+    #[serde(with = "serde_bytes")]
+    pub sequencer_receipt_hash: [u8; 32],
+}
+
+/// Compute `SHA-256(canonical_signing_bytes(receipt))` bound into
+/// [`MlsTranscriptBinding::sequencer_receipt_hash`].
+pub fn sequencer_receipt_hash(
+    receipt: &labyrinth_protocol::receipt::SignedSequencerReceipt,
+) -> [u8; 32] {
+    sha256(&receipt.payload.canonical_signing_bytes(&receipt.key_id))
+}
+
+impl MlsTranscriptBinding {
+    /// Construct a canonical [`MlsTranscriptBinding`] from `space_uri` and an
+    /// [`ArchivedReceipt`] (binding its exact group ID, epoch, sender DID,
+    /// sender Ed25519 leaf key, and `SHA-256(canonical_signing_bytes)`).
+    pub fn from_receipt(space_uri: impl Into<String>, receipt: &ArchivedReceipt) -> Result<Self> {
+        let (receipt_sender_did, receipt_device_id) = receipt
+            .signed
+            .payload
+            .split_sender_device()
+            .map_err(|_| Error::Malformed("invalid senderDevice in receipt"))?;
+        if receipt.original_sender_attestation.sender_did != receipt_sender_did
+            || receipt.original_sender_attestation.sender_device_id != receipt_device_id
+        {
+            return Err(Error::ReceiptCommitmentMismatch);
+        }
+        let binding = Self {
+            space_uri: space_uri.into(),
+            mls_group_id: receipt.signed.payload.group_id.clone(),
+            mls_epoch: receipt.signed.payload.epoch,
+            sender_did: receipt_sender_did.to_owned(),
+            sender_leaf_ed25519: receipt
+                .original_sender_attestation
+                .sender_transport_public_key,
+            sequencer_receipt_hash: sequencer_receipt_hash(&receipt.signed),
+        };
+        binding.validate()?;
+        Ok(binding)
+    }
+
+    /// Structural bounds check before sealing or accepting a decoded binding.
+    pub fn validate(&self) -> Result<()> {
+        if self.space_uri.is_empty() || self.space_uri.len() > 512 {
+            return Err(Error::Malformed("mls binding space_uri invalid"));
+        }
+        if self.mls_group_id.is_empty() || self.mls_group_id.len() > 128 {
+            return Err(Error::Malformed("mls binding mls_group_id invalid"));
+        }
+        if self.sender_did.is_empty()
+            || !self.sender_did.starts_with("did:")
+            || self.sender_did.contains('#')
+            || self.sender_did.len() > 512
+        {
+            return Err(Error::Malformed("mls binding sender_did invalid"));
+        }
+        Ok(())
+    }
+
+    /// Serialize to canonical deterministic DAG-CBOR bytes.
+    pub fn canonical_cbor(&self) -> Result<Vec<u8>> {
+        self.validate()?;
+        serde_ipld_dagcbor::to_vec(self)
+            .map_err(|_| Error::Malformed("mls binding DAG-CBOR encode"))
+    }
+
+    /// Decode and verify that `bytes` is exact canonical DAG-CBOR (rejecting
+    /// non-canonical encodings, unknown fields, and trailing bytes).
+    pub fn decode_canonical_cbor(bytes: &[u8]) -> Result<Self> {
+        let binding: Self = serde_ipld_dagcbor::from_slice(bytes)
+            .map_err(|_| Error::Malformed("mls binding DAG-CBOR decode"))?;
+        binding.validate()?;
+        let reencoded = binding.canonical_cbor()?;
+        if reencoded.as_slice() != bytes {
+            return Err(Error::Malformed("non-canonical mls binding DAG-CBOR"));
+        }
+        Ok(binding)
+    }
+
+    /// Verify all six fields against `receipt` (`I13` sequencer receipt +
+    /// original sender Ed25519 attestation) and optional known `expected_space_uri`.
+    pub fn verify_against_receipt(
+        &self,
+        receipt: &ArchivedReceipt,
+        expected_space_uri: Option<&str>,
+    ) -> Result<()> {
+        self.validate()?;
+        if let Some(expected_uri) = expected_space_uri
+            && self.space_uri != expected_uri
+        {
+            return Err(Error::ReceiptCommitmentMismatch);
+        }
+        let expected_hash = sequencer_receipt_hash(&receipt.signed);
+        if !bool::from(self.sequencer_receipt_hash.ct_eq(&expected_hash)) {
+            return Err(Error::ReceiptCommitmentMismatch);
+        }
+        if self.mls_group_id != receipt.signed.payload.group_id
+            || self.mls_epoch != receipt.signed.payload.epoch
+        {
+            return Err(Error::ReceiptCommitmentMismatch);
+        }
+        let (receipt_sender_did, _) = receipt
+            .signed
+            .payload
+            .split_sender_device()
+            .map_err(|_| Error::Malformed("invalid senderDevice in receipt"))?;
+        if self.sender_did != receipt_sender_did
+            || self.sender_did != receipt.original_sender_attestation.sender_did
+        {
+            return Err(Error::ReceiptCommitmentMismatch);
+        }
+        if !bool::from(
+            self.sender_leaf_ed25519.ct_eq(
+                &receipt
+                    .original_sender_attestation
+                    .sender_transport_public_key,
+            ),
+        ) {
+            return Err(Error::ReceiptCommitmentMismatch);
+        }
+        Ok(())
+    }
+}
+
+/// Build the canonical v6 MLS-transcript-bound sender AAD:
+/// `base_sender_aad || b"\x00PARTRIDGE-MLS-AAD-V1\x00" || canonical_dag_cbor(&binding)`.
+pub fn mls_bound_sender_aad(
+    mek_id: &[u8; 12],
+    message_id: &str,
+    sender_pk: &[u8; 32],
+    thread_id: &str,
+    ts: u64,
+    binding: &MlsTranscriptBinding,
+) -> Result<Vec<u8>> {
+    let binding_cbor = binding.canonical_cbor()?;
+    Ok(with_sender_aad(
+        mek_id,
+        message_id,
+        sender_pk,
+        thread_id,
+        ts,
+        |base| {
+            let mut out = Vec::with_capacity(
+                base.len() + PARTRIDGE_MLS_AAD_DOMAIN_V1.len() + binding_cbor.len(),
+            );
+            out.extend_from_slice(base);
+            out.extend_from_slice(PARTRIDGE_MLS_AAD_DOMAIN_V1);
+            out.extend_from_slice(&binding_cbor);
+            out
+        },
+    ))
+}
+
 /// One sender-encrypted message (`defs#sealedMessage`). The thread id comes
 /// from the enclosing `batch` record.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -814,7 +998,8 @@ pub struct SealedMessage {
     pub timestamp: u64,
     pub mek_id: [u8; 12],
     pub sender_transport_pub: [u8; 32],
-    /// `Ed25519 sig(64) || suite-tagged AEAD ciphertext`.
+    /// `Ed25519 sig(64) || suite-tagged AEAD ciphertext` (v4/v5) or
+    /// `Ed25519 sig(64) || 0x06 || u16_be(binding_len) || binding_cbor || suite-tagged AEAD ciphertext` (v6).
     pub signed_enc_message: Vec<u8>,
     pub sequencer_receipt: Option<ArchivedReceipt>,
 }
@@ -1013,6 +1198,71 @@ pub fn seal_sender_committed(
     Ok(sealed)
 }
 
+/// Encrypt and sign `[frame_nonce: 32B || payload_bytes]` under `mek` using
+/// version-6 MLS-transcript-bound `AES-256-DNDK-GCM` (`CIPHER_VERSION_SENDER_MLS_BOUND = 6`,
+/// Workstream D §1b).
+///
+/// The non-secret canonical DAG-CBOR [`MlsTranscriptBinding`] is embedded inside
+/// `signed_enc_message` right after the 64-byte Ed25519 signature (`0x06 || u16_be(len) || cbor || ct`),
+/// keeping the outer ATProto Space lexicon unchanged while authenticating all 6
+/// MLS/Space/receipt fields in both the Ed25519 signature and DNDK-GCM AAD.
+#[allow(clippy::too_many_arguments)]
+pub fn seal_sender_mls_bound(
+    mek: &Mek,
+    thread_id: &str,
+    message_id: &str,
+    timestamp: u64,
+    frame_nonce: &[u8; 32],
+    payload_bytes: &[u8],
+    receipt: &ArchivedReceipt,
+    binding: &MlsTranscriptBinding,
+    transport: &dyn TransportSigner,
+) -> Result<SealedMessage> {
+    binding.verify_against_receipt(receipt, None)?;
+    let binding_cbor = binding.canonical_cbor()?;
+    let binding_len = u16::try_from(binding_cbor.len())
+        .map_err(|_| Error::Malformed("mls binding exceeds u16 length"))?;
+    let sender_pk = transport.transport_public_key();
+    let key = sender_message_key(mek, thread_id, message_id, timestamp);
+    let aad = mls_bound_sender_aad(
+        mek.id(),
+        message_id,
+        &sender_pk,
+        thread_id,
+        timestamp,
+        binding,
+    )?;
+    let padded = Zeroizing::new(pad_slices(&[frame_nonce.as_slice(), payload_bytes]));
+    let mut signed_enc_message = Vec::with_capacity(
+        64 + 1
+            + 2
+            + binding_cbor.len()
+            + 1
+            + crate::aead::dndk_gcm::NONCE_LEN
+            + padded.len()
+            + crate::aead::dndk_gcm::TAG_LEN
+            + crate::aead::dndk_gcm::KC_LEN,
+    );
+    signed_enc_message.resize(64, 0);
+    signed_enc_message.push(CIPHER_VERSION_SENDER_MLS_BOUND);
+    signed_enc_message.extend_from_slice(&binding_len.to_be_bytes());
+    signed_enc_message.extend_from_slice(&binding_cbor);
+    aead::seal_into(&mut signed_enc_message, &key, &aad, &padded)?;
+    let sig_start = 64 - MESSAGE_SIG_PREFIX.len();
+    signed_enc_message[sig_start..64].copy_from_slice(MESSAGE_SIG_PREFIX);
+    let sig = transport.sign_transport(&signed_enc_message[sig_start..]);
+    signed_enc_message[..64].copy_from_slice(&sig);
+    Ok(SealedMessage {
+        message_id: message_id.to_owned(),
+        seq: Some(receipt.signed.payload.seq),
+        timestamp,
+        mek_id: *mek.id(),
+        sender_transport_pub: sender_pk,
+        signed_enc_message,
+        sequencer_receipt: Some(receipt.clone()),
+    })
+}
+
 /// What a receiptless outer [`SealedMessage`] holds once opened.
 #[derive(Clone, PartialEq, Eq)]
 pub enum SenderContent {
@@ -1105,39 +1355,99 @@ pub fn open_sender_content(
     Ok(SenderContent::Frame(raw))
 }
 
-/// Verify and decrypt a sender message (p.41). The caller must also check
-/// the sender key with [`verify_sender_device`].
-pub fn open_sender(sealed: &SealedMessage, thread_id: &str, mek: &Mek) -> Result<Vec<u8>> {
+/// Verify and decrypt a sender message (p.41), returning both the plaintext
+/// bytes and (for version-6 MLS-bound items) the verified [`MlsTranscriptBinding`].
+/// The caller must also check the sender key with [`verify_sender_device`].
+pub fn open_sender_with_binding(
+    sealed: &SealedMessage,
+    thread_id: &str,
+    mek: &Mek,
+    expected_space_uri: Option<&str>,
+) -> Result<(Vec<u8>, Option<MlsTranscriptBinding>)> {
     if sealed.mek_id != *mek.id() {
         return Err(Error::MekMismatch);
     }
-    let (sig, ct) = sealed
+    let (sig, body) = sealed
         .signed_enc_message
         .split_first_chunk::<64>()
         .ok_or(Error::Malformed("signed message shorter than signature"))?;
-    let sig_msg_len = MESSAGE_SIG_PREFIX.len() + ct.len();
+    let sig_msg_len = MESSAGE_SIG_PREFIX.len() + body.len();
     if sig_msg_len <= 2048 {
         let mut buf = [0u8; 2048];
         buf[..MESSAGE_SIG_PREFIX.len()].copy_from_slice(MESSAGE_SIG_PREFIX);
-        buf[MESSAGE_SIG_PREFIX.len()..sig_msg_len].copy_from_slice(ct);
+        buf[MESSAGE_SIG_PREFIX.len()..sig_msg_len].copy_from_slice(body);
         verify_transport(&sealed.sender_transport_pub, &buf[..sig_msg_len], sig)?;
     } else {
         verify_transport(
             &sealed.sender_transport_pub,
-            &[MESSAGE_SIG_PREFIX, ct].concat(),
+            &[MESSAGE_SIG_PREFIX, body].concat(),
             sig,
         )?;
     }
     let key = sender_message_key(mek, thread_id, &sealed.message_id, sealed.timestamp);
+    if body.first() == Some(&CIPHER_VERSION_SENDER_MLS_BOUND) {
+        if body.len() < 3 {
+            return Err(Error::Malformed("v6 sender envelope truncated"));
+        }
+        let binding_len = u16::from_be_bytes([body[1], body[2]]) as usize;
+        if binding_len == 0 || body.len() < 3 + binding_len {
+            return Err(Error::Malformed("v6 mls binding length invalid"));
+        }
+        let binding_cbor = &body[3..3 + binding_len];
+        let ct = &body[3 + binding_len..];
+        let binding = MlsTranscriptBinding::decode_canonical_cbor(binding_cbor)?;
+        let aad = mls_bound_sender_aad(
+            &sealed.mek_id,
+            &sealed.message_id,
+            &sealed.sender_transport_pub,
+            thread_id,
+            sealed.timestamp,
+            &binding,
+        )?;
+        let decrypted = aead::decrypt_suite(Suite::DndkGcm, &key, &aad, ct)?;
+        let receipt = sealed
+            .sequencer_receipt
+            .as_ref()
+            .ok_or(Error::ReceiptCommitmentMismatch)?;
+        binding.verify_against_receipt(receipt, expected_space_uri)?;
+        let pt = unpad_vec(decrypted)?;
+        return Ok((pt, Some(binding)));
+    }
     let decrypted = with_sender_aad(
         &sealed.mek_id,
         &sealed.message_id,
         &sealed.sender_transport_pub,
         thread_id,
         sealed.timestamp,
-        |aad| aead::decrypt_suite(Suite::DndkGcm, &key, aad, ct),
+        |aad| aead::decrypt_suite(Suite::DndkGcm, &key, aad, body),
     )?;
-    unpad_vec(decrypted)
+    Ok((unpad_vec(decrypted)?, None))
+}
+
+/// Verify and decrypt a sender message (p.41). Supports both v4/v5 and v6
+/// MLS-transcript-bound envelopes. The caller must also check the sender key
+/// with [`verify_sender_device`].
+pub fn open_sender(sealed: &SealedMessage, thread_id: &str, mek: &Mek) -> Result<Vec<u8>> {
+    open_sender_with_binding(sealed, thread_id, mek, None).map(|(pt, _)| pt)
+}
+
+/// Verify and decrypt a committed sender message, splitting
+/// `(frame_nonce, payload_bytes, mls_binding)` and checking `expected_space_uri`
+/// when supplied on version-6 items.
+pub fn open_sender_committed_with_binding(
+    sealed: &SealedMessage,
+    thread_id: &str,
+    mek: &Mek,
+    expected_space_uri: Option<&str>,
+) -> Result<([u8; 32], Vec<u8>, Option<MlsTranscriptBinding>)> {
+    let (mut raw, binding) = open_sender_with_binding(sealed, thread_id, mek, expected_space_uri)?;
+    let (nonce, _) = raw
+        .split_first_chunk::<32>()
+        .ok_or(Error::ReceiptCommitmentMismatch)?;
+    let frame_nonce = *nonce;
+    raw.copy_within(32.., 0);
+    raw.truncate(raw.len() - 32);
+    Ok((frame_nonce, raw, binding))
 }
 
 /// Verify and decrypt a committed sender message, splitting `(frame_nonce, payload_bytes)`.
@@ -1146,14 +1456,8 @@ pub fn open_sender_committed(
     thread_id: &str,
     mek: &Mek,
 ) -> Result<([u8; 32], Vec<u8>)> {
-    let mut raw = open_sender(sealed, thread_id, mek)?;
-    let (nonce, _) = raw
-        .split_first_chunk::<32>()
-        .ok_or(Error::ReceiptCommitmentMismatch)?;
-    let frame_nonce = *nonce;
-    raw.copy_within(32.., 0);
-    raw.truncate(raw.len() - 32);
-    Ok((frame_nonce, raw))
+    open_sender_committed_with_binding(sealed, thread_id, mek, None)
+        .map(|(nonce, raw, _)| (nonce, raw))
 }
 
 /// Checks the sender's transport key is one of `allowed` — the caller's list

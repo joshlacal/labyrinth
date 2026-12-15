@@ -51,7 +51,8 @@ fn map_protocol_error(err: labyrinth_protocol::ProtocolError) -> Error {
         }
         PE::MalformedEpochChain(msg)
         | PE::MalformedReceipt(msg)
-        | PE::MalformedRecoveryTransit(msg) => Error::Malformed(msg),
+        | PE::MalformedRecoveryTransit(msg)
+        | PE::MalformedLeafExtension(msg) => Error::Malformed(msg),
         PE::RngFailure => Error::Rng,
         PE::RecoveryTransitDecrypt => Error::Decrypt,
     }

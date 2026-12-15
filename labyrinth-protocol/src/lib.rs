@@ -7,6 +7,7 @@
 
 pub mod bindings;
 pub mod epoch_chain;
+pub mod leaf_extension;
 pub mod limits;
 pub mod receipt;
 pub mod recovery_transit;
@@ -14,6 +15,7 @@ pub mod transcripts;
 
 pub use bindings::*;
 pub use epoch_chain::*;
+pub use leaf_extension::*;
 pub use limits::*;
 pub use receipt::*;
 pub use recovery_transit::*;
@@ -46,6 +48,8 @@ pub enum ProtocolError {
     MalformedRecoveryTransit(&'static str),
     #[error("recovery share transit decryption failed")]
     RecoveryTransitDecrypt,
+    #[error("malformed 0xFF02 partridge epoch floor extension: {0}")]
+    MalformedLeafExtension(&'static str),
 }
 
 pub type Result<T> = core::result::Result<T, ProtocolError>;

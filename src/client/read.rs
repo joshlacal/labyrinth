@@ -8,8 +8,9 @@ use crate::deletion::StoredRedaction;
 use crate::epoch::EpochKeys as _;
 use crate::mek::{self, Mek, MekSender};
 use crate::message::{
-    ArchivedReceipt, ControlSeqMarker, OwnerContent, SealedMessage, SenderContent,
-    open_owner_content, open_sender_committed, open_sender_content, verify_sender_device,
+    ArchivedReceipt, ControlSeqMarker, MlsTranscriptBinding, OwnerContent, SealedMessage,
+    SenderContent, open_owner_content, open_sender_committed_with_binding, open_sender_content,
+    verify_sender_device,
 };
 use crate::records::{Batch, BatchEntry, MekDistribution, OwnerBatch};
 use crate::store::{
@@ -50,6 +51,9 @@ pub struct LoadedMessage {
     pub archived_receipt: Option<ArchivedReceipt>,
     /// Blinding nonce authenticated together with `archived_receipt`.
     pub frame_nonce: Option<[u8; 32]>,
+    /// Verified version-6 MLS transcript binding (`Workstream D §1b`), present
+    /// when the item was sealed under `CIPHER_VERSION_SENDER_MLS_BOUND = 6`.
+    pub mls_binding: Option<MlsTranscriptBinding>,
     pub source: MessageSource,
     /// True when another, different sender or owner copy with the same
     /// `message_id` was also loaded (from another author, or a differing
@@ -321,6 +325,7 @@ pub(super) enum OpenedSealed {
         frame_nonce: [u8; 32],
         frame: Vec<u8>,
         receipt: ArchivedReceipt,
+        mls_binding: Option<MlsTranscriptBinding>,
         /// The receipt's sender DID: the batch author, or the original
         /// sender of a witness copy.
         sender: String,
@@ -776,6 +781,7 @@ impl Labyrinth {
                                 frame,
                                 archived_receipt: None,
                                 frame_nonce: None,
+                                mls_binding: None,
                                 source: MessageSource::Sender,
                                 conflict: false,
                             });
@@ -784,6 +790,7 @@ impl Labyrinth {
                             frame,
                             receipt,
                             frame_nonce,
+                            mls_binding,
                             sender,
                         } => {
                             let source = if sender == b.author {
@@ -799,6 +806,7 @@ impl Labyrinth {
                                 frame,
                                 archived_receipt: Some(receipt),
                                 frame_nonce: Some(frame_nonce),
+                                mls_binding,
                                 source,
                                 conflict: false,
                             });
@@ -932,9 +940,17 @@ impl Labyrinth {
                     }
                     continue;
                 }
-                let opened = match self.epoch_secret(m.epoch_seq).await {
-                    Ok(e) => open_owner_content(e.root(), &m),
-                    Err(err) => Err(err),
+                let opened = if crate::vault_key_table::is_ggm_owner_message(&m) {
+                    self.ensure_vault_key_table().await?;
+                    match self.vault_key_table.as_ref() {
+                        Some(table) => crate::vault_key_table::open_owner_ggm_item(table, &m),
+                        None => Err(Error::NotRecipient),
+                    }
+                } else {
+                    match self.epoch_secret(m.epoch_seq).await {
+                        Ok(e) => open_owner_content(e.root(), &m),
+                        Err(err) => Err(err),
+                    }
                 };
                 match opened {
                     Ok(OwnerContent::Frame(frame)) if selected => {
@@ -954,6 +970,7 @@ impl Labyrinth {
                                 frame,
                                 archived_receipt: None,
                                 frame_nonce: None,
+                                mls_binding: None,
                                 source: MessageSource::Owner,
                                 conflict: false,
                             });
@@ -976,6 +993,7 @@ impl Labyrinth {
                                 frame,
                                 archived_receipt: None,
                                 frame_nonce: None,
+                                mls_binding: None,
                                 source: MessageSource::Owner,
                                 conflict: false,
                             });
@@ -1016,6 +1034,7 @@ impl Labyrinth {
                                 frame,
                                 archived_receipt: m.sequencer_receipt,
                                 frame_nonce: Some(frame_nonce),
+                                mls_binding: None,
                                 source: MessageSource::Owner,
                                 conflict: false,
                             }),
@@ -1215,7 +1234,13 @@ impl Labyrinth {
                     quarantined,
                 )
                 .await?;
-            let (frame_nonce, frame) = open_sender_committed(s, thread_id, &mek)?;
+            let expected_space_uri = self.b.threads.thread_space_uri(thread_id);
+            let (frame_nonce, frame, mls_binding) = open_sender_committed_with_binding(
+                s,
+                thread_id,
+                &mek,
+                expected_space_uri.as_deref(),
+            )?;
             labyrinth_protocol::verify_archived_item_commitment(
                 &archived.signed,
                 &frame_nonce,
@@ -1237,6 +1262,7 @@ impl Labyrinth {
                 frame_nonce,
                 frame,
                 receipt: archived.clone(),
+                mls_binding,
                 sender,
             });
         }
@@ -1444,6 +1470,14 @@ impl Labyrinth {
             .and_then(|v| v.iter().find(|m| m.id() == mek_id))
         {
             return Ok(m.clone());
+        }
+        self.ensure_vault_key_table().await?;
+        if let Some(secret) = self
+            .vault_key_table
+            .as_ref()
+            .and_then(|t| t.lookup_conversation_mek(mek_id))
+        {
+            return Ok(Mek::from_ingested(*mek_id, zeroize::Zeroizing::new(secret)));
         }
         if missing_meks.contains(mek_id) {
             return Err(Error::NotFound("mek"));
@@ -1672,6 +1706,7 @@ fn committed(m: &LoadedMessage) -> bool {
 fn same(k: &LoadedMessage, m: &LoadedMessage) -> bool {
     k.frame == m.frame
         && (k.sender.is_none() || m.sender.is_none() || k.sender == m.sender)
+        && (k.mls_binding.is_none() || m.mls_binding.is_none() || k.mls_binding == m.mls_binding)
         && (!committed(k)
             || !committed(m)
             || (k.archived_receipt == m.archived_receipt && k.frame_nonce == m.frame_nonce))
@@ -1746,6 +1781,9 @@ fn dedupe(h: &mut ThreadHistory) {
             if !committed(&h.messages[i]) {
                 h.messages[i].archived_receipt = m.archived_receipt;
                 h.messages[i].frame_nonce = m.frame_nonce;
+            }
+            if h.messages[i].mls_binding.is_none() {
+                h.messages[i].mls_binding = m.mls_binding;
             }
         } else {
             by_id

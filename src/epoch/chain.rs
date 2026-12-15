@@ -10,7 +10,23 @@ use crate::aead::{self, Suite};
 use crate::device::DevicePublic;
 use crate::hpke::hawk::{HawkEncSecret, hawk_decrypt_with_psk};
 use crate::mailbox::EpochPublic;
+use crate::vault_key_table::VaultKeyTable;
 use crate::{Error, Result};
+
+/// Outcome of stepping one epoch backward from `cur` along `record`.
+#[derive(Clone, Debug)]
+pub enum BackwardStep {
+    /// Normal backward-chained predecessor epoch recovered from `encrypted_prev_root`.
+    Previous(EpochSecret),
+    /// Reached a verified explicit user-triggered Hard Shred Compaction Cut boundary
+    /// (`compaction_cut == true && encrypted_prev_root.is_none() && seq > 0`).
+    /// Pre-cut epoch roots are permanently unrecoverable; use the epoch's
+    /// authenticated [`VaultKeyTable`] for surviving items.
+    HardShredBoundary {
+        cut_epoch: u64,
+        compacted_through_epoch: u64,
+    },
+}
 
 /// The backend's view of an epoch that a device wants to chain into.
 pub struct OpenedEpoch<'a> {
@@ -83,11 +99,111 @@ pub fn forward_chain(
     record.public.verify(did, Some(prev_public))?;
     record.verify_revocations(did)?;
     verify_member(&epoch, opened.my_member, my_is_virtual)?;
-    let (back_seq, back_root) = decrypt_back_link(&epoch, record)?;
-    if back_seq != prev.seq || back_root.as_slice() != prev.root() {
-        return Err(Error::Malformed("epoch back-link does not match"));
+    if record.compaction_cut {
+        if !record.is_hard_shred_boundary() {
+            return Err(Error::Malformed("invalid compaction cut epoch"));
+        }
+        if let Some(ref blob) = record.compacted_key_table {
+            let table = VaultKeyTable::open(blob, epoch.root(), did, seq, &record.public.head)?;
+            if table.compacted_through_epoch != Some(prev.seq) {
+                return Err(Error::Malformed("compaction cut epoch mismatch"));
+            }
+        }
+    } else {
+        let (back_seq, back_root) = decrypt_back_link(&epoch, record)?;
+        if back_seq != prev.seq || back_root.as_slice() != prev.root() {
+            return Err(Error::Malformed("epoch back-link does not match"));
+        }
     }
     Ok(epoch.assign_id(opened.epoch_id))
+}
+
+/// Step one epoch backward from `cur`, distinguishing a normal backward-chained
+/// predecessor from a verified Hard Shred Compaction Cut boundary.
+///
+/// Always fails closed if `seq > 0`, `encrypted_prev_root` is `None`, and
+/// `compaction_cut` is `false` (or if `compacted_key_table` fails AEAD
+/// verification).
+pub fn step_backward(
+    did: &str,
+    cur: &EpochSecret,
+    record: &EpochRecord,
+    prev_epoch_id: &str,
+) -> Result<BackwardStep> {
+    verify_public(cur, &record.public)?;
+    let expected = cur
+        .seq
+        .checked_sub(1)
+        .ok_or(Error::Malformed("epoch 0 has no predecessor"))?;
+    if record.compaction_cut {
+        if !record.is_hard_shred_boundary() {
+            return Err(Error::Malformed("invalid compaction cut epoch"));
+        }
+        if let Some(ref blob) = record.compacted_key_table {
+            let table = VaultKeyTable::open(blob, cur.root(), did, cur.seq, &record.public.head)?;
+            if table.compacted_through_epoch != Some(expected) {
+                return Err(Error::Malformed("compaction cut epoch mismatch"));
+            }
+        }
+        return Ok(BackwardStep::HardShredBoundary {
+            cut_epoch: cur.seq,
+            compacted_through_epoch: expected,
+        });
+    }
+    let (seq, root) = decrypt_back_link(cur, record)?;
+    if seq != expected {
+        return Err(Error::Malformed("previous sequence number mismatch"));
+    }
+    Ok(BackwardStep::Previous(EpochSecret::from_parts(
+        seq,
+        prev_epoch_id,
+        *root,
+    )))
+}
+
+/// Walk backward from `start` through `records` (`(epoch_id, EpochRecord)` in
+/// any order) until reaching epoch 0 / genesis OR a verified Hard Shred
+/// Compaction Cut boundary (`compaction_cut == true && encrypted_prev_root.is_none() && seq > 0`).
+///
+/// Returns `(recovered_epochs_descending_from_start, hard_shred_cut_epoch)`.
+/// Any `seq > 0` epoch with `encrypted_prev_root == None` and
+/// `compaction_cut == false` fails closed with [`Error::Malformed`].
+pub fn walk_back(
+    did: &str,
+    start: &EpochSecret,
+    records: &[(&str, &EpochRecord)],
+) -> Result<(Vec<EpochSecret>, Option<u64>)> {
+    let find_rec = |seq: u64| -> Result<(&str, &EpochRecord)> {
+        records
+            .iter()
+            .copied()
+            .find(|(_, r)| r.public.seq == seq)
+            .ok_or(Error::NotFound("epoch"))
+    };
+    let mut out = vec![start.clone()];
+    loop {
+        let cur = out.last().expect("non-empty").clone();
+        let (_, cur_rec) = find_rec(cur.seq)?;
+        verify_public(&cur, &cur_rec.public)?;
+        if cur_rec.public.is_genesis() {
+            return Ok((out, None));
+        }
+        let prev_seq = cur
+            .seq
+            .checked_sub(1)
+            .ok_or(Error::Malformed("epoch 0 has no predecessor"))?;
+        let (prev_id, prev_rec) = find_rec(prev_seq)?;
+        cur_rec.public.verify(did, Some(&prev_rec.public))?;
+        match step_backward(did, &cur, cur_rec, prev_id)? {
+            BackwardStep::Previous(prev) => {
+                verify_public(&prev, &prev_rec.public)?;
+                out.push(prev);
+            }
+            BackwardStep::HardShredBoundary { cut_epoch, .. } => {
+                return Ok((out, Some(cut_epoch)));
+            }
+        }
+    }
 }
 
 /// Recover the epoch before `cur` from `cur`'s record (p.36).
@@ -101,6 +217,12 @@ pub fn backward_chain(
         .seq
         .checked_sub(1)
         .ok_or(Error::Malformed("epoch 0 has no predecessor"))?;
+    if record.compaction_cut {
+        if !record.is_hard_shred_boundary() {
+            return Err(Error::Malformed("invalid compaction cut epoch"));
+        }
+        return Err(Error::NotRecipient);
+    }
     let (seq, root) = decrypt_back_link(cur, record)?;
     if seq != expected {
         return Err(Error::Malformed("previous sequence number mismatch"));

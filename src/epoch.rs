@@ -3,9 +3,11 @@
 pub mod chain;
 pub mod open;
 
-pub use chain::{OpenedEpoch, backward_chain, forward_chain};
+pub use chain::{
+    BackwardStep, OpenedEpoch, backward_chain, forward_chain, step_backward, walk_back,
+};
 pub use open::{
-    NewEpoch, open_genesis, open_genesis_at, open_next, open_next_enrolling,
+    NewEpoch, open_genesis, open_genesis_at, open_hard_shred_epoch, open_next, open_next_enrolling,
     open_next_with_additions,
 };
 
@@ -168,9 +170,11 @@ pub fn space_epoch_hex_rkey(seq: u64) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EpochRecord {
     pub public: EpochPublic,
-    /// `encrypt(dataKey, "epoch_data_metadata", decimal(prevSeq))`; `None` for epoch 0.
+    /// `encrypt(dataKey, "epoch_data_metadata", decimal(prevSeq))`; `None` for
+    /// epoch 0 or an explicit Hard Shred compaction cut epoch.
     pub encrypted_prev_seq: Option<Vec<u8>>,
-    /// `encrypt(dataKey, "epoch_data_metadata", prevRoot)`; `None` for epoch 0.
+    /// `encrypt(dataKey, "epoch_data_metadata", prevRoot)`; `None` for epoch 0
+    /// or an explicit Hard Shred compaction cut epoch.
     pub encrypted_prev_root: Option<Vec<u8>>,
     /// `deviceKeyPub` of the opening device.
     pub opened_by: XVerifyingKey,
@@ -178,6 +182,13 @@ pub struct EpochRecord {
     pub revocations: Vec<XVerifyingKey>,
     /// XEdDSA signature under `public.keys.sig` over `("epoch_revocations_v2:", did, seq, head, opened_by, revocations)`.
     pub revocations_sig: Option<[u8; 64]>,
+    /// True ONLY on an explicit user-triggered Hard Shred Compaction Cut epoch
+    /// (`Workstream D §2`).
+    pub compaction_cut: bool,
+    /// Inline `AES-256-DNDK-GCM`-sealed [`crate::vault_key_table::VaultKeyTable`].
+    pub compacted_key_table: Option<Vec<u8>>,
+    /// Optional CID for an out-of-line sealed `VaultKeyTable` blob.
+    pub compacted_key_table_cid: Option<String>,
 }
 
 const EPOCH_REVOCATIONS_PREFIX_V2: &[u8] = b"catbird.labyrinth.epoch_revocations_v2:";
@@ -217,6 +228,19 @@ fn epoch_revocations_message_v2(
 }
 
 impl EpochRecord {
+    /// Returns `true` iff this epoch record has the structural shape of an
+    /// explicit user-triggered Hard Shred Compaction Cut boundary (`seq > 0`,
+    /// chained `EpochPublic`, `compaction_cut == true`, `encrypted_prev_root == None`,
+    /// `encrypted_prev_seq == None`, and a compacted key table payload or CID).
+    pub fn is_hard_shred_boundary(&self) -> bool {
+        self.compaction_cut
+            && self.public.seq > 0
+            && !self.public.is_genesis()
+            && self.encrypted_prev_seq.is_none()
+            && self.encrypted_prev_root.is_none()
+            && (self.compacted_key_table.is_some() || self.compacted_key_table_cid.is_some())
+    }
+
     /// Attaches a canonical sorted revocation set (including empty) unconditionally
     /// signed under `epoch_sig_key` (`public.keys.sig`), binding `opened_by` and `revocations`
     /// to `public.head`.

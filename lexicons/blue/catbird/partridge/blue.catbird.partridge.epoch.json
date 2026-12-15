@@ -51,6 +51,20 @@
             "minLength": 64,
             "maxLength": 64
           },
+          "compactionCut": {
+            "type": "boolean",
+            "description": "True only on an explicit user-triggered Hard Shred compaction cut epoch whose backward root link is intentionally severed."
+          },
+          "compactedKeyTable": {
+            "type": "bytes",
+            "description": "Inline AES-256-DNDK-GCM sealed VaultKeyTable carrying surviving GGM buckets and ingested Conversation Space MEKs across a compaction cut.",
+            "maxLength": 1048576
+          },
+          "compactedKeyTableCid": {
+            "type": "string",
+            "description": "Optional CID referencing an out-of-line blob when the sealed VaultKeyTable exceeds inline record size limits.",
+            "maxLength": 128
+          },
           "createdAt": {
             "type": "string",
             "format": "datetime"

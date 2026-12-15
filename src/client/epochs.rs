@@ -8,8 +8,9 @@ use super::members::{Audit, ExcludedMember, ExclusionReason, verify_epoch_member
 use super::{Backends, Labyrinth};
 use crate::device::{ChatBinding, DevicePublic, DeviceRevocation, DeviceSecrets};
 use crate::epoch::{
-    EpochKeys as _, EpochMemberRecord, EpochRecord, EpochSecret, OpenedEpoch, backward_chain,
-    forward_chain, open_genesis_at, open_next_with_additions, verify_member, verify_public,
+    BackwardStep, EpochKeys as _, EpochMemberRecord, EpochRecord, EpochSecret, OpenedEpoch,
+    forward_chain, open_genesis_at, open_hard_shred_epoch, open_next_with_additions, step_backward,
+    verify_member, verify_public,
 };
 use crate::hpke::hawk::HawkEncSecret;
 use crate::mailbox::EpochPublic;
@@ -17,6 +18,7 @@ use crate::records::{Device, Epoch, EpochMember, MailboxKeysRecord, VirtualDevic
 use crate::recovery_code::RecoveryCode;
 use crate::sign::{TransportSigner, XVerifyingKey};
 use crate::store::{MailboxDirectory, MailboxStore};
+use crate::vault_key_table::VaultKeyTable;
 use crate::virtual_device::{self, Mechanism};
 use crate::{Error, Result};
 
@@ -168,8 +170,17 @@ pub(super) async fn verified_own_signatures(
             .checked_sub(1)
             .ok_or(Error::Malformed("epoch 0 has a predecessor"))?;
         let (prev_id, prev_record) = epoch_record(mb, prev_seq).await?;
-        let prev = backward_chain(secret, &record, &prev_id)?;
-        verify_public(&prev, &prev_record.public)?;
+        match step_backward(did, secret, &record, &prev_id)? {
+            BackwardStep::Previous(prev) => {
+                verify_public(&prev, &prev_record.public)?;
+            }
+            BackwardStep::HardShredBoundary { .. } => {
+                // `step_backward` verified the Hard Shred boundary shape and
+                // authenticated `compacted_key_table` bound to `(did, seq, head)`.
+                // `record.public.verify(did, Some(&prev_record.public))` below still
+                // verifies the full public hash chain (`prev_head` + `prev_sig`).
+            }
+        }
         Some(prev_record.public)
     };
     record.public.verify(did, prev.as_ref())?;
@@ -1048,6 +1059,23 @@ impl Labyrinth {
             .map(XVerifyingKey)
             .collect::<Vec<_>>();
 
+        let mut latest_cut: Option<(u64, Option<VaultKeyTable>)> = None;
+        for (epoch, rec) in reached.iter().zip(verified_records.iter()) {
+            if rec.is_hard_shred_boundary() {
+                let table = match &rec.compacted_key_table {
+                    Some(blob) => Some(VaultKeyTable::open(
+                        blob,
+                        epoch.root(),
+                        &self.did,
+                        epoch.seq,
+                        &rec.public.head,
+                    )?),
+                    None => None,
+                };
+                latest_cut = Some((epoch.seq, table));
+            }
+        }
+
         let to = latest.seq;
         let mut state_mutated = to != from;
         for k in discovered_revocations {
@@ -1071,6 +1099,27 @@ impl Labyrinth {
         }
         for e in reached {
             self.epochs.insert(e.seq, e);
+        }
+        if let Some((cut_seq, table)) = latest_cut {
+            // Sibling observed an explicit Hard Shred Compaction Cut at `cut_seq`:
+            // zeroize & evict all pre-cut epoch roots and pre-cut MEKs, and adopt
+            // the authenticated `VaultKeyTable`.
+            let had_pre_cut = self.epochs.keys().any(|&seq| seq < cut_seq) || !self.meks.is_empty();
+            self.epochs.retain(|&seq, _| seq >= cut_seq);
+            self.mailbox_keys_cache.retain(|&seq, _| seq >= cut_seq);
+            self.meks.clear();
+            if let Some(t) = table {
+                self.vault_key_table = Some(t);
+                self.vault_key_table_epoch = Some(cut_seq);
+                self.vault_key_table_checked_up_to = Some(to);
+            } else {
+                self.vault_key_table_checked_up_to = None;
+            }
+            if had_pre_cut {
+                state_mutated = true;
+            }
+        } else if to > from {
+            self.vault_key_table_checked_up_to = None;
         }
         self.latest = to;
         self.adopted(latest_public);
@@ -1399,11 +1448,20 @@ impl Labyrinth {
                 .checked_sub(1)
                 .ok_or(Error::Malformed("epoch 0 has no predecessor"))?;
             let (prev_id, prev_record) = self.epoch_record(prev_seq).await?;
-            let prev = backward_chain(&cur, &record, &prev_id)?;
-            verify_public(&prev, &prev_record.public)?;
-            self.epochs.insert(prev.seq, prev.clone());
-            inserted = true;
-            cur = prev;
+            match step_backward(&self.did, &cur, &record, &prev_id)? {
+                BackwardStep::Previous(prev) => {
+                    verify_public(&prev, &prev_record.public)?;
+                    self.epochs.insert(prev.seq, prev.clone());
+                    inserted = true;
+                    cur = prev;
+                }
+                BackwardStep::HardShredBoundary { .. } => {
+                    if inserted {
+                        self.checkpoint_state()?;
+                    }
+                    return Err(Error::NotRecipient);
+                }
+            }
         }
         if inserted {
             self.checkpoint_state()?;
@@ -1525,7 +1583,7 @@ impl Labyrinth {
         for _ in 0..ROTATE_ATTEMPTS {
             let exclude = self.all_revoked_keys();
             match self
-                .rotate_inner(&exclude, Some(*target), rekey_virtual_methods)
+                .rotate_inner(&exclude, Some(*target), rekey_virtual_methods, None)
                 .await
             {
                 Err(Error::Conflict) => {
@@ -1775,7 +1833,7 @@ impl Labyrinth {
         let exclude = self.all_revoked_keys();
         let primary = still_present.first().copied();
         let (report, unfinished) = self
-            .rotate_inner(&exclude, primary, rekey_virtual_methods)
+            .rotate_inner(&exclude, primary, rekey_virtual_methods, None)
             .await?;
         if let Some(err) = unfinished {
             let seq = report.new_epoch;
@@ -1801,7 +1859,7 @@ impl Labyrinth {
         self.sync_epochs().await?;
         for _ in 0..ROTATE_ATTEMPTS {
             let exclude = self.all_revoked_keys();
-            match self.rotate_inner(&exclude, None, false).await {
+            match self.rotate_inner(&exclude, None, false, None).await {
                 Err(Error::Conflict) => {
                     let opener_revoked = self.all_revoked_keys();
                     let published_seq = match self.b.directory.latest(&self.did).await {
@@ -1826,6 +1884,78 @@ impl Labyrinth {
                     self.last_unanchored_rotation = Some(report);
                     return Err(err);
                 }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(Error::Conflict)
+    }
+
+    /// **Explicit user-triggered Hard Shred Compaction Cut** (`Workstream D §2`).
+    ///
+    /// Never triggered automatically. Opens and publishes Epoch `k + 1` with
+    /// `compaction_cut = true`, `encrypted_prev_root = None`, and the
+    /// authenticated `AES-256-DNDK-GCM`-sealed `table` (carrying surviving GGM
+    /// subtrees and ingested Conversation Space MEKs), zeroizes and evicts all
+    /// cached pre-cut epoch roots (`0..=k`) and pre-cut MEKs from local state,
+    /// and re-targets active virtual recovery devices directly to Epoch `k + 1`
+    /// while revoking and deleting pre-cut recovery bundles.
+    pub async fn hard_shred_compaction_cut(
+        &mut self,
+        table: &VaultKeyTable,
+    ) -> Result<RotationReport> {
+        match self.hard_shred_compaction_cut_with_report(table).await? {
+            (report, None) => {
+                self.last_unanchored_rotation = None;
+                Ok(report)
+            }
+            (report, Some(err)) => {
+                let seq = report.new_epoch;
+                self.last_unanchored_rotation = Some(report);
+                Err(Error::EpochUnanchored {
+                    seq,
+                    reason: err.to_string(),
+                })
+            }
+        }
+    }
+
+    /// [`hard_shred_compaction_cut`](Self::hard_shred_compaction_cut), returning
+    /// `(report, Some(err))` instead of [`Error::EpochUnanchored`] when the
+    /// mailbox write committed and only directory publication remained pending.
+    pub async fn hard_shred_compaction_cut_with_report(
+        &mut self,
+        table: &VaultKeyTable,
+    ) -> Result<(RotationReport, Option<Error>)> {
+        if self.outbox.values().any(|items| !items.is_empty())
+            || self.owner_outbox.values().any(|items| !items.is_empty())
+        {
+            return Err(Error::PendingWrites);
+        }
+        self.flush_cache.clear();
+        self.sync_epochs().await?;
+        for _ in 0..ROTATE_ATTEMPTS {
+            let exclude = self.all_revoked_keys();
+            match self.rotate_inner(&exclude, None, true, Some(table)).await {
+                Err(Error::Conflict) => {
+                    let opener_revoked = self.all_revoked_keys();
+                    let published_seq = match self.b.directory.latest(&self.did).await {
+                        Ok(Some(pub_e)) if pub_e.verify(&self.did, None).is_ok() => pub_e.seq,
+                        _ => self.latest,
+                    };
+                    let max_allowed_seq = self.latest.max(published_seq);
+                    let mut allowed_pending = self.pending_revocations.clone();
+                    for val in allowed_pending.values_mut() {
+                        *val = (*val).max(max_allowed_seq);
+                    }
+                    self.sync_epochs_inner(&allowed_pending, &opener_revoked)
+                        .await?;
+                    let cur = self.latest;
+                    for val in self.pending_revocations.values_mut() {
+                        *val = cur;
+                    }
+                    self.checkpoint_state()?;
+                }
+                Ok(outcome) => return Ok(outcome),
                 Err(error) => return Err(error),
             }
         }
@@ -1865,6 +1995,7 @@ impl Labyrinth {
         exclude: &BTreeSet<[u8; 32]>,
         primary_revoked: Option<XVerifyingKey>,
         rekey_virtual_methods: bool,
+        hard_shred_table: Option<&VaultKeyTable>,
     ) -> Result<(RotationReport, Option<Error>)> {
         let prev = self.epoch_secret(self.latest).await?;
         let mine = self.transport.transport_public_key();
@@ -1996,16 +2127,29 @@ impl Labyrinth {
             .collect();
         let prev_members: Vec<EpochMemberRecord> =
             audit.valid.iter().map(|v| v.record.clone()).collect();
-        let (pending, mut new) = open_next_with_additions(
-            &self.did,
-            &prev,
-            &prev_record.public,
-            &prev_members,
-            &continuing,
-            &added_virtual_pubs,
-            &self.device,
-            self.transport.as_ref(),
-        )?;
+        let (pending, mut new) = match hard_shred_table {
+            Some(table) => open_hard_shred_epoch(
+                &self.did,
+                &prev,
+                &prev_record.public,
+                &prev_members,
+                &continuing,
+                &added_virtual_pubs,
+                table,
+                &self.device,
+                self.transport.as_ref(),
+            )?,
+            None => open_next_with_additions(
+                &self.did,
+                &prev,
+                &prev_record.public,
+                &prev_members,
+                &continuing,
+                &added_virtual_pubs,
+                &self.device,
+                self.transport.as_ref(),
+            )?,
+        };
         if !cumulative_revoked.is_empty() {
             new.record.sign_revocations(
                 &self.did,
@@ -2092,13 +2236,29 @@ impl Labyrinth {
             }
         };
         let e = pending.assign_id(id);
+        let new_seq = e.seq;
 
         for k in cumulative_revoked {
             self.pending_revocations.remove(&k);
             self.revoked.insert(k);
         }
-        self.latest = e.seq;
-        self.epochs.insert(e.seq, e);
+        self.latest = new_seq;
+        self.epochs.insert(new_seq, e);
+        if let Some(table) = hard_shred_table {
+            // Hard Shred Compaction Cut committed: zeroize & evict all pre-cut
+            // epoch roots (`0..=prev.seq`) and pre-cut cached MEKs from memory
+            // and persisted state, retaining only the authenticated `VaultKeyTable`.
+            self.epochs.retain(|&seq, _| seq >= new_seq);
+            self.mailbox_keys_cache.retain(|&seq, _| seq >= new_seq);
+            self.meks.clear();
+            let mut stamped = table.clone();
+            stamped.compacted_through_epoch = Some(prev.seq);
+            self.vault_key_table = Some(stamped);
+            self.vault_key_table_epoch = Some(new_seq);
+            self.vault_key_table_checked_up_to = Some(new_seq);
+        } else {
+            self.vault_key_table_checked_up_to = None;
+        }
         // Made here, so it needs no checking.
         self.adopted(new.record.public.clone());
         self.remember_verified(self.latest, new.members.iter().map(|m| m.device_key_pub.0));

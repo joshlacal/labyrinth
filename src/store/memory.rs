@@ -61,6 +61,8 @@ struct ThreadSpace {
     chat_seq: u64,
     /// Per-DID device leaves, once any leaf was recorded.
     leaves: Option<BTreeMap<String, Vec<MemberDeviceKey>>>,
+    /// Optional canonical ATProto Space URI configured for this thread (`Workstream D §1b`).
+    space_uri: Option<String>,
 }
 
 #[derive(Default)]
@@ -368,6 +370,22 @@ impl MemoryBackend {
         let mut s = self.lock();
         let t = s.threads.entry(thread_id.to_owned()).or_default();
         t.no_read.insert(did.to_owned());
+    }
+
+    /// Configures the canonical ATProto Space URI for `thread_id` (used to verify
+    /// v6 [`crate::message::MlsTranscriptBinding::space_uri`] in tests).
+    pub fn set_thread_space_uri(&self, thread_id: &str, space_uri: impl Into<String>) {
+        let mut s = self.lock();
+        let t = s.threads.entry(thread_id.to_owned()).or_default();
+        t.space_uri = Some(space_uri.into());
+    }
+
+    /// Returns the configured ATProto Space URI for `thread_id`, if any.
+    pub fn thread_space_uri(&self, thread_id: &str) -> Option<String> {
+        self.lock()
+            .threads
+            .get(thread_id)
+            .and_then(|t| t.space_uri.clone())
     }
 
     /// DIDs with at least one leaf recorded in `thread_id`.
