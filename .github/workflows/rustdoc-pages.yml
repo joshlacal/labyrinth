@@ -33,7 +33,7 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/catbird-atproto
-          ref: 4eda55e2df18f7f34a5513bfc2b5fcda632a8d64
+          ref: 87b4f8b05461f13836b06b796ffc4b42971e6a71
           path: catbird-atproto
           persist-credentials: false
       - name: Install Rust toolchain
