@@ -2,22 +2,22 @@
 
 **Deployment status (December 16, 2026).** The [service split](DECOUPLING_ARCHITECTURE.md) describes the target roles. Current clients use the `blue.catbird.partridge.*` namespace while the Rust crates retain the `labyrinth` name. The delivery server still includes [Partridge endpoints](https://github.com/joshlacal/mls-ds/tree/main/server/src/handlers/labyrinth), Space hosting and a `labyrinth-protocol` dependency. Native clients can fall back to the verified home delivery service. Check the service declarations and actual client routing before assuming these roles run independently.
 
-| Service | Fragment | Crate / Binary | Sole Role for Labyrinth |
+| Service | Fragment | Crate / Binary | Role in the target architecture |
 |---|---|---|---|
 | **`mls-ds`** | `#mls_ds` | `mls-ds/server` | RFC 9420 MLS delivery, push wakes, and `I13` ES256 receipt signing (`{sequencerDid}#mls-receipt-N`), plus MLS chat device / conversation-leaf views (`blue.catbird.chat.*`). |
 | **`atproto-spacesd`** | `#atproto_spaces` | `catbird-atproto/atproto-spacesd` | Content-blind Proposal 0016 Space sidecar for vanilla PDSes: hosts personal mailbox Spaces and owner-authority conversation shards (`at:space/{writerDid}/blue.catbird.partridge.conversation/{id}-{gen}`). |
 | **`labyrinth-witness`** | `#labyrinth_witness` | `labyrinth/labyrinth-witness` | Monotonic `EpochPublic` head and `RecoveryCustodianBinding` transparency witness (`CompositeDirectory` second source). |
 | **`labyrinth-recovery`** | `#labyrinth_recovery` | `labyrinth/labyrinth-recovery` | Rate-limited, hybrid-PQ-sealed (`X25519 + ML-KEM-768`) v3 recovery-share custodian with fsynced external tombstone log. |
 
-**Retired `mls-ds` Labyrinth surface.** All earlier Labyrinth storage, directory, Space-relay, and recovery-share endpoints on `mls-ds` (`handlers/labyrinth/`, `space_host/`, `space_relay.rs`, `space_read_relay.rs`) are retired and removed from `mls-ds`.
+**Compatibility routes.** The current delivery server still mounts the directory and share handlers under `handlers/labyrinth/` and the Space host under `space_host/`. Its `relaySpaceCredential` and `relaySpaceRead` endpoints also forward client requests to other Space authorities. Moving storage to a separate service does not automatically retire these relays.
 
 ## 1. Roles by Service
 
-### 1a. `mls-ds` (`#mls_ds`) — Sequencer & `I13` Receipts Only (`CB-44`)
+### 1a. `mls-ds` (`#mls_ds`) — Sequencer & `I13` Receipts (`CB-44`)
 
-`mls-ds` does not store Labyrinth records, witness epoch heads, host Spaces, or hold recovery shares. Each `I13` receipt carries `{sequencerDid}#mls-receipt-N` (`ES256`, canonical positive-decimal `N`) and binds conversation, group, epoch, sender device DID URL, entry ID, blinded archive commitment, `seq`, and `issuedAtMs`.
+For deployments with separate Space, witness and recovery services, the sequencer can issue receipts independently of those roles. Each `I13` receipt carries `{sequencerDid}#mls-receipt-N` (`ES256`, canonical positive-decimal `N`) and binds conversation, group, epoch, sender device DID URL, entry ID, blinded archive commitment, `seq`, and `issuedAtMs`.
 
-Clients archive epoch-scoped `SequencerReceiptKeyBinding` and `MemberDeviceKeyBinding` records in `LBYS` v5 state and encrypted mailbox metadata (`ThreadBindings`), closing prior sequencer bindings at `split_epoch - 1` on multi-DS migration (`record_sequencer_migration`). Cold restore verifies historical `I13` receipts and `[CB-27]` sender attestations offline against archived bindings without contacting `{sequencerDid}`.
+Clients archive epoch-scoped `SequencerReceiptKeyBinding` and `MemberDeviceKeyBinding` records in binding-aware `LBYS` v4 or v5 state and encrypted mailbox metadata (`ThreadBindings`), closing prior sequencer bindings at `split_epoch - 1` on multi-DS migration (`record_sequencer_migration`). Cold restore verifies historical `I13` receipts and `[CB-27]` sender attestations offline against archived bindings without contacting `{sequencerDid}`.
 
 ### 1b. `labyrinth-witness` (`#labyrinth_witness`) — Epoch & Custodian Transparency (`CB-47`)
 
@@ -41,7 +41,7 @@ Clients archive epoch-scoped `SequencerReceiptKeyBinding` and `MemberDeviceKeyBi
 - `POST /xrpc/blue.catbird.partridge.deleteRecoveryShare` fsyncs the external tombstone file **before** wiping SQLite ciphertext.
 - `GET /xrpc/blue.catbird.partridge.listRecoveryShares` lists active share metadata.
 
-`catbird-mls` authenticates custodian selection via signed `RecoveryCustodianBinding` (witnessed in `#labyrinth_witness`) and no longer pins `#mls_ds` as the recovery-share custodian.
+The client verifies signed `RecoveryCustodianBinding` records against the witness. During setup it can still select the verified home delivery service when no separate custodian is configured. Check which custodian holds the existing share before changing services.
 
 ## 2. XRPC surface by service
 

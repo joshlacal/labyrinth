@@ -66,7 +66,7 @@ The design keeps live delivery, push wakes and receipt signing on `mls-ds`. Thre
 ### `[CB-48]` Standalone v3 Recovery Custodian (`labyrinth-recovery` / `#labyrinth_recovery`) & Signed `RecoveryCustodianBinding`
 - Extracted from `mls-ds/server/src/handlers/labyrinth/recovery_shares.rs` into `labyrinth/labyrinth-recovery`.
 - Own service DID, V3 hybrid-PQ share transit sealing (`RECOVERY_SHARE_PQ_SUITE` = `X25519 || ML-KEM-768` 1,216-byte single-use `recipientPublicKey`, Rule `I16`), own SQLite store + fsynced HMAC-authenticated external tombstone file, aggressive per-DID and per-IP rate limiting.
-- **Home-DS decoupling:** `pin_proven_home_service(proven_home_ds_did)` is removed from `catbird-mls/src/labyrinth/recovery_shares.rs`. Switching `#mls_ds` has zero impact on recovery codes.
+- **Selecting a custodian.** A separate recovery service can keep the same identity when the home delivery service changes. The [native setup path](https://github.com/joshlacal/catbird-mls/blob/a73661ca873d4065c8788dbdbc59511a59032dc0/src/client/native_archive.rs#L1941) can still select the verified home service for a legacy account. Confirm the existing binding and test recovery before retiring that service.
 - **Signed `RecoveryCustodianBinding`:**
   ```rust
   pub struct RecoveryCustodianBinding {
