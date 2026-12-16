@@ -17,7 +17,7 @@
 
 `mls-ds` does not store Labyrinth records, witness epoch heads, host Spaces, or hold recovery shares. Each `I13` receipt carries `{sequencerDid}#mls-receipt-N` (`ES256`, canonical positive-decimal `N`) and binds conversation, group, epoch, sender device DID URL, entry ID, blinded archive commitment, `seq`, and `issuedAtMs`.
 
-Clients archive epoch-scoped `SequencerReceiptKeyBinding` and `MemberDeviceKeyBinding` records in `LBYS` v4 state and encrypted mailbox metadata (`ThreadBindings`), closing prior sequencer bindings at `split_epoch - 1` on multi-DS migration (`record_sequencer_migration`). Cold restore verifies historical `I13` receipts and `[CB-27]` sender attestations offline against archived bindings without contacting `{sequencerDid}`.
+Clients archive epoch-scoped `SequencerReceiptKeyBinding` and `MemberDeviceKeyBinding` records in `LBYS` v5 state and encrypted mailbox metadata (`ThreadBindings`), closing prior sequencer bindings at `split_epoch - 1` on multi-DS migration (`record_sequencer_migration`). Cold restore verifies historical `I13` receipts and `[CB-27]` sender attestations offline against archived bindings without contacting `{sequencerDid}`.
 
 ### 1b. `labyrinth-witness` (`#labyrinth_witness`) — Epoch & Custodian Transparency (`CB-47`)
 

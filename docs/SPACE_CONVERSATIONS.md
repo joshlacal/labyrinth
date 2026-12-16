@@ -17,7 +17,7 @@ Writes go as owner-authenticated `com.atproto.space.applyWrites` into `{writerDi
 | `blue.catbird.labyrinth.authorRedaction` | deterministic original-sender/message key |
 | `blue.catbird.labyrinth.attachmentManifest` | deterministic manifest key (SPEC §8) |
 
-Readers list the Space's writers via paginated `com.atproto.space.listWriters` (`#repoWrite` active entries, `#repoRemoved` tombstones) and each active repo's records (`com.atproto.space.listRecords`, sorted ascending by `rkey` client-side). Each device also pins the highest observed `repoRev` per `(spaceUri, authorDid)` in `LBYS` v4 state and fails closed with `Error::WriterRollback` if a Space host ever serves an older writer revision on `listWriters`, `listSpaces`, or `getRepo`. The production store attaches no server order, so the history merge sees batches in listing order: by writer DID, then by rkey.
+Readers list the Space's writers via paginated `com.atproto.space.listWriters` (`#repoWrite` active entries, `#repoRemoved` tombstones) and each active repo's records (`com.atproto.space.listRecords`, sorted ascending by `rkey` client-side). Each device also pins the highest observed `repoRev` per `(spaceUri, authorDid)` in `LBYS` v5 state and fails closed with `Error::WriterRollback` if a Space host ever serves an older writer revision on `listWriters`, `listSpaces`, or `getRepo`. The production store attaches no server order, so the history merge sees batches in listing order: by writer DID, then by rkey.
 
 ### Personal mailbox Space state records
 
