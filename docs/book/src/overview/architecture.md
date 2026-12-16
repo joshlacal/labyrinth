@@ -1,6 +1,6 @@
 # Architecture
 
-Partridge / Labyrinth (`labyrinth` workspace, wire namespace `blue.catbird.partridge.*`) separates encrypted history into isolated planes so that no single server holds everything and `mls-ds` holds zero history-backup state (`CB-44`–`CB-48`).
+Partridge / Labyrinth (`labyrinth` workspace, wire namespace `blue.catbird.partridge.*`) supports separate services for Space hosting, witnessing and recovery (`CB-44`–`CB-48`).
 
 ```text
              ┌───────────────────────── a Catbird device ──────────────────────────┐
@@ -30,7 +30,7 @@ Partridge / Labyrinth (`labyrinth` workspace, wire namespace `blue.catbird.partr
 
 ## Decoupled services (`CB-44` – `CB-48`)
 
-`mls-ds` (`#mls_ds`) is **only** the MLS delivery service and `I13` receipt sequencer (`blue.catbird.chat.*`), with zero Partridge/Labyrinth handlers, zero Space tables, and zero `labyrinth-protocol` dependency. Non-MLS responsibilities live in three standalone services:
+The live sequencer signs receipts. Current `mls-ds` builds also include transitional Partridge routes and a Space host. Check the client’s service discovery and fallback configuration to see which server handles each request. Operators can deploy three services separately.
 
 - **`atproto-spacesd` (`#atproto_spaces`)**: content-blind Proposal 0016 Space sidecar for vanilla PDSes (personal mailboxes and owner-authority conversation shards).
 - **`labyrinth-witness` (`#labyrinth_witness`)**: standalone monotonic epoch-head and `RecoveryCustodianBinding` transparency witness (`CompositeDirectory` second copy).

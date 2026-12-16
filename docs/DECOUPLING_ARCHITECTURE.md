@@ -1,17 +1,17 @@
 # Full Decoupling of `mls-ds` from Labyrinth (`CB-44` – `CB-48`)
 
 **Date:** 2026-12-13  
-**Status:** Active Architecture (`main`, wire namespace `blue.catbird.partridge.*`; supersedes `mls-ds` Space-authority, directory, and recovery-share hosting in `CB-19`, `CB-37`, `CB-38`, and `MLSDS_BACKEND.md`)
+**Status** — Target architecture for `blue.catbird.partridge.*`. The current delivery server still compiles the Space host and Partridge handlers and depends on `labyrinth-protocol`. Clients can still use the home delivery service for compatibility. See [backend deployment](MLSDS_BACKEND.md).
 
 ## Summary
 
 `mls-ds` previously accumulated four distinct trust and availability roles for Labyrinth: (1) `I13` receipt sequencer, (2) epoch-key directory, (3) conversation Space authority + `putRecord` fallback database, and (4) v3 recovery-code server-share custodian. Co-locating those roles turned a live MLS delivery outage or home-DS migration into a historical archive lockout and collapsed the split-trust model into a single high-value target.
 
-This architecture severs `mls-ds` completely from Labyrinth. `mls-ds` has zero Labyrinth handlers, zero Space-host tables, and zero `labyrinth-protocol` crate dependency — it performs only RFC 9420 MLS delivery, push wakes, and `I13` receipt signing. The three non-MLS responsibilities move to three isolated, independently deployable services with distinct DIDs, keys, and databases:
+The design keeps live delivery, push wakes and receipt signing on `mls-ds`. Three independently deployable services take on the other responsibilities, each with its own identity, keys and database.
 
 | Service | Service Fragment | Crate / Binary | Sole Responsibility |
 |---|---|---|---|
-| **`mls-ds`** | `#mls_ds` | `mls-ds/server` | RFC 9420 MLS delivery, KeyPackages/Welcomes, push wakes, `I13` ES256 receipt signing (`{sequencerDid}#mls-receipt-N`). Zero Labyrinth knowledge. |
+| **`mls-ds`** | `#mls_ds` | `mls-ds/server` | RFC 9420 MLS delivery, KeyPackages/Welcomes, push wakes, `I13` ES256 receipt signing (`{sequencerDid}#mls-receipt-N`). The current server also implements compatibility routes. |
 | **`atproto-spacesd`** | `#atproto_spaces` | `catbird-atproto/atproto-spacesd` | Content-blind Proposal 0016 Space sidecar for vanilla PDSes (e.g. `bsky.social`): hosts personal mailbox Spaces and owner-authority conversation shards with Ed25519 capability verification. |
 | **`labyrinth-witness`** | `#labyrinth_witness` | `labyrinth/labyrinth-witness` | Minimal monotonic epoch-head and `RecoveryCustodianBinding` transparency witness (`CompositeDirectory` second copy against rogue-PDS split-view/rollback). |
 | **`labyrinth-recovery`** | `#labyrinth_recovery` | `labyrinth/labyrinth-recovery` | Rate-limited, V3 hybrid-PQ-sealed (`X25519 + ML-KEM-768`) recovery-share custodian with fsynced external tombstone log. Zero overlap with MLS delivery or Space blobs. |

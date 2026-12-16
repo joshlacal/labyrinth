@@ -38,7 +38,7 @@
 
 **MEK.** Message encryption key: a random key, scoped to one conversation and roster (`blue.catbird.partridge.mek`), from which per-message keys are derived.
 
-**`mls-ds` (`#mls_ds`).** Catbird's MLS delivery service. Strictly orders live MLS entries and signs `I13` receipts, with zero Partridge/Labyrinth handlers or state (`CB-44`–`CB-48`).
+**`mls-ds` (`#mls_ds`).** Catbird's MLS delivery service. Strictly orders live MLS entries and signs `I13` receipts. Current builds also expose Partridge compatibility routes.
 
 **Owner batch / owner mode.** History an account encrypts into its own mailbox (`blue.catbird.partridge.ownerBatch`) for periodic checkpoints (`CB-45`) or after leaving/removal.
 

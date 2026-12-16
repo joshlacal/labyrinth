@@ -1,6 +1,6 @@
 # Decoupled Labyrinth Services (`mls-ds`, `atproto-spacesd`, `labyrinth-witness`, `labyrinth-recovery`)
 
-**Active architecture (`CB-44`–`CB-48` & Partridge cutover, 2026-12-16).** `mls-ds` is completely decoupled from Partridge / Labyrinth (`DECOUPLING_ARCHITECTURE.md`). All active history, witness, and recovery XRPC/record schemas live under **`blue.catbird.partridge.*`** (`lexicons/blue/catbird/partridge/`), while the Cargo workspace crates currently remain named `labyrinth*` pending the planned crate/repo rename to `partridge`. `mls-ds` hosts zero Labyrinth handlers, zero Space-host tables, and has zero `labyrinth-protocol` dependency. Each non-MLS role lives in an isolated, independently deployable service with its own DID, keys, and database:
+**Deployment status (December 16, 2026).** The [service split](DECOUPLING_ARCHITECTURE.md) describes the target roles. Current clients use the `blue.catbird.partridge.*` namespace while the Rust crates retain the `labyrinth` name. The delivery server still includes [Partridge endpoints](https://github.com/joshlacal/mls-ds/tree/main/server/src/handlers/labyrinth), Space hosting and a `labyrinth-protocol` dependency. Native clients can fall back to the verified home delivery service. Check the service declarations and actual client routing before assuming these roles run independently.
 
 | Service | Fragment | Crate / Binary | Sole Role for Labyrinth |
 |---|---|---|---|
@@ -50,7 +50,7 @@ Clients archive epoch-scoped `SequencerReceiptKeyBinding` and `MemberDeviceKeyBi
 | `labyrinth-witness` (`#labyrinth_witness`) | `/.well-known/did.json`, `blue.catbird.partridge.publishEpochHead`, `getEpochHead`, `purgeMailbox`, `publishCustodianBinding`, `getCustodianBinding` |
 | `labyrinth-recovery` (`#labyrinth_recovery`) | `/.well-known/did.json`, `blue.catbird.partridge.getRecoveryShareCapabilities`, `putRecoveryShare`, `getRecoveryShare`, `deleteRecoveryShare`, `listRecoveryShares` |
 | `atproto-spacesd` (`#atproto_spaces`) | `/.well-known/did.json`, `com.atproto.space.*` (`applyWrites`, `getRecord`, `listRecords`, `deleteRecord`, `getRepo`, `listWriters`, `listSpaces`, `authorizeSpaceSync`, `registerCapability`, `revokeCapability`, `uploadBlob`, `getBlob`) |
-| `mls-ds` (`#mls_ds`) | MLS chat / delivery endpoints (`blue.catbird.chat.*`), `I13` ES256 receipts, `accountDeletedEntry` sequencing. Zero `blue.catbird.partridge.*` handlers. |
+| `mls-ds` (`#mls_ds`) | MLS chat / delivery endpoints (`blue.catbird.chat.*`), `I13` ES256 receipts, `accountDeletedEntry` sequencing. Also serves transitional `blue.catbird.partridge.*` handlers. |
 
 **Errors.** Failures are XRPC error bodies `{"error", "message"}`. catbird-mls maps them in `src/labyrinth/transport.rs` `map_xrpc_error`:
 

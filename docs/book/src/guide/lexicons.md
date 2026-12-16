@@ -35,6 +35,6 @@ Following the Partridge clean-slate cutover (`partridge-cutover-20261214`, PR `#
 - **`labyrinth-witness` (`#labyrinth_witness`):** `blue.catbird.partridge.{publishEpochHead,getEpochHead,purgeMailbox,publishCustodianBinding,getCustodianBinding}`.
 - **`labyrinth-recovery` (`#labyrinth_recovery`):** `blue.catbird.partridge.{getRecoveryShareCapabilities,putRecoveryShare,getRecoveryShare,deleteRecoveryShare,listRecoveryShares}`.
 - **`atproto-spacesd` (`#atproto_spaces`) & Spaces PDSes:** `com.atproto.space.*` (`applyWrites`, `getRecord`, `listRecords`, `deleteRecord`, `getRepo`, `listWriters`, `listSpaces`, `authorizeSpaceSync`, `registerCapability`, `revokeCapability`, `uploadBlob`, `getBlob`).
-- **`mls-ds` (`#mls_ds`):** MLS delivery + `I13` receipts only (`blue.catbird.chat.*`); serves zero `blue.catbird.partridge.*` or `blue.catbird.labyrinth.*` handlers (`CB-44`–`CB-48`).
+- **`mls-ds`** serves `blue.catbird.chat.*` and signs receipts. It still mounts transitional `blue.catbird.partridge.*` endpoints for compatible clients.
 
 See [Decoupled service contracts](../reference/MLSDS_BACKEND.md) and [DECOUPLING_ARCHITECTURE.md](../../../DECOUPLING_ARCHITECTURE.md).

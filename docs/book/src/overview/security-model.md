@@ -17,7 +17,7 @@ This page says what Partridge / Labyrinth (`labyrinth` workspace, wire namespace
 | Adversary | Assumed able to | Answer |
 |---|---|---|
 | A **Space host** (a PDS or `atproto-spacesd` storing a mailbox or a writer's conversation shard) | read every record it stores, withhold or replay records, serve stale data, plant records | Everything secret is encrypted and authenticated. Readers verify signatures, MACs and CIDs before trusting bytes; each device pins the newest writer revision it has seen and fails with `WriterRollback` on an older one. Missing shards trigger `missing_receipt_seqs` + `ownerBatch` gap rescue (`CB-45`). |
-| **`mls-ds`** (`#mls_ds`) | see MLS delivery metadata, refuse service, sign `I13` receipts | Stores zero Partridge/Labyrinth content, directory heads, Spaces, or recovery shares (`CB-44`–`CB-48`). Archived `SequencerReceiptKeyBinding` and `MemberDeviceKeyBinding` entries let cold restore verify historical receipts offline even if `mls-ds` is dead or migrated (`CB-44`). |
+| **`mls-ds`** (`#mls_ds`) | see MLS delivery metadata, refuse service, sign `I13` receipts | Check whether the same operator also hosts Spaces, witnesses epoch heads or stores recovery shares. Archived `SequencerReceiptKeyBinding` and `MemberDeviceKeyBinding` entries let cold restore verify historical receipts offline even if `mls-ds` is dead or migrated (`CB-44`). |
 | **Directory sources** (a PDS or `#labyrinth_witness`) | publish a different or older epoch head or custodian binding | `CompositeDirectory` requires exact agreement between the public PDS (`blue.catbird.partridge.mailboxKeys`) and `labyrinth-witness` for peers, enrollment, and rotation (`DirectoryFork` / `DirectoryIncomplete`), and active MLS groups enforce the `0xFF02` MLS leaf capability epoch floor (`Workstream D`, `#32`) even if a PDS and witness collude. Cold restore tolerates an unreachable witness via `load_own_epoch_chain_offline_tolerant` (`CB-47`). |
 | A **removed device or member** | keep everything it had before removal | It keeps what it already decrypted. It cannot open epochs or MEKs created after its removal. |
 | A **future quantum computer** | break X25519 and Ristretto255 discrete logs on recorded traffic | Every secret-bearing step — Hawk HPKE, Hawk HPKE PSK, `CPace + ML-KEM-768` OTC, and V3 recovery-share transit — uses hybrid `X25519 / Ristretto255 + ML-KEM-768` (`I16`, SPEC §10). |
@@ -59,7 +59,7 @@ Encryption hides content, not everything. This is what each party can observe.
 
 **The public PDS repo.** Publishing `blue.catbird.partridge.mailboxKeys` reveals that the account uses Partridge backup and when it rotates epochs ([CB-19]).
 
-**`mls-ds` (`#mls_ds`).** Sees live MLS membership, encrypted MLS traffic, server timestamps, and the blinded `archiveCommitment` values it signs in `I13` receipts. Sees zero Partridge/Labyrinth records, zero epoch heads, zero Space blobs, and zero recovery shares.
+**`mls-ds` (`#mls_ds`).** Sees live MLS membership, encrypted MLS traffic, server timestamps, and the blinded `archiveCommitment` values it signs in `I13` receipts. When clients use the compatibility routes, the same service can see additional Space, witness and recovery metadata.
 
 **`labyrinth-witness` (`#labyrinth_witness`).** Sees each account's public `EpochPublic` head chain and witnessed `RecoveryCustodianBinding` records (no message content or private keys).
 
