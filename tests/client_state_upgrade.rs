@@ -25,6 +25,9 @@ fn pre_binding_v4_resumes_the_existing_device() {
     let current = alice.export_state().unwrap();
     let mut legacy = current.clone();
     legacy[4] = 4;
+    assert!(alice.export_state_v4_with_bindings().unwrap() == legacy);
+    let checkpoint = restore(&legacy, &net, &clock).unwrap();
+    assert!(checkpoint.export_state_v4_with_bindings().unwrap() == legacy);
     // Fresh client: all three maps are empty. The legacy writer emitted
     // only the final count. The remainder must round-trip byte-for-byte.
     assert!(legacy.ends_with(&[0; 12]));
@@ -47,6 +50,9 @@ fn pre_binding_v4_retains_nonempty_mek_cache_and_transport_checks() {
     let current = alice.export_state().unwrap();
     let mut legacy = current.clone();
     legacy[4] = 4;
+    assert!(alice.export_state_v4_with_bindings().unwrap() == legacy);
+    let checkpoint = restore(&legacy, &net, &clock).unwrap();
+    assert!(checkpoint.export_state_v4_with_bindings().unwrap() == legacy);
     // Locate the two empty bindings tables before the sole MEK thread.
     let mut pattern = vec![0; 8];
     pattern.extend_from_slice(&1u32.to_be_bytes());
@@ -92,6 +98,9 @@ fn binding_v4_keeps_offline_member_proof() {
     let current = alice.export_state().unwrap();
     let mut legacy = current.clone();
     legacy[4] = 4;
+    assert!(alice.export_state_v4_with_bindings().unwrap() == legacy);
+    let checkpoint = restore(&legacy, &net, &clock).unwrap();
+    assert!(checkpoint.export_state_v4_with_bindings().unwrap() == legacy);
     let restored = restore(&legacy, &net, &clock).unwrap();
     assert!(restored.export_state().unwrap() == current);
     legacy.push(0);

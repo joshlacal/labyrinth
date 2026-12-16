@@ -17,7 +17,7 @@
 //! length-prefixed, no trailing bytes:
 //!
 //! ```text
-//! "LBYS" 0x05            (both deployed v4 layouts are read-only)
+//! "LBYS" 0x05            (0x04 with bindings for a staged reader rollout)
 //! did                      str16
 //! transportPub             32
 //! deviceKey                32
@@ -208,19 +208,31 @@ impl Labyrinth {
     /// Serialize this client's state (see the module docs). The bytes are
     /// secret: keep them in the keychain or SQLCipher only.
     pub fn export_state(&self) -> Result<Zeroizing<Vec<u8>>> {
+        self.encode_state(STATE_VERSION)
+    }
+
+    /// For staged client upgrades, emit the exact binding-aware v4 layout.
+    /// This retains both binding tables so a rollback to a binding-aware
+    /// reader preserves offline proofs. As for `export_state`, keep the
+    /// result only in protected storage. Never emit an ambiguous v4 payload.
+    pub fn export_state_v4_with_bindings(&self) -> Result<Zeroizing<Vec<u8>>> {
+        self.encode_state(LEGACY_VERSION)
+    }
+
+    fn encode_state(&self, version: u8) -> Result<Zeroizing<Vec<u8>>> {
         let mut measure = W { len: 0, buf: None };
-        self.write_state(&mut measure)?;
+        self.write_state(&mut measure, version)?;
         let mut w = W {
             len: 0,
             buf: Some(Zeroizing::new(Vec::with_capacity(measure.len))),
         };
-        self.write_state(&mut w)?;
+        self.write_state(&mut w, version)?;
         Ok(w.buf.expect("writing pass"))
     }
 
-    fn write_state(&self, w: &mut W) -> Result<()> {
+    fn write_state(&self, w: &mut W, version: u8) -> Result<()> {
         w.bytes(MAGIC);
-        w.u8(STATE_VERSION);
+        w.u8(version);
         w.str(&self.did)?;
         w.bytes(&self.transport.transport_public_key());
 
@@ -303,6 +315,7 @@ impl Labyrinth {
             w.str(logical_id)?;
             w.u64(ver);
         }
+        let tail_start = w.len;
         w.u32(self.receipt_key_bindings.len())?;
         for (thread, bindings) in &self.receipt_key_bindings {
             w.str(thread)?;
@@ -368,6 +381,15 @@ impl Labyrinth {
                         w.u8((*created_here).into());
                     }
                 }
+            }
+        }
+        if version == LEGACY_VERSION
+            && let Some(bytes) = &w.buf
+        {
+            let tail = &bytes[tail_start..];
+            StateTail::parse(tail, true)?;
+            if StateTail::parse(tail, false).is_ok() {
+                return Err(Error::Malformed("ambiguous v4 state"));
             }
         }
         Ok(())
