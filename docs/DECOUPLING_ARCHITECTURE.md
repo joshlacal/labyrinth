@@ -1,7 +1,7 @@
 # Full Decoupling of `mls-ds` from Labyrinth (`CB-44` – `CB-48`)
 
 **Date:** 2026-12-13  
-**Status:** Active Architecture (supersedes `mls-ds` Space-authority, directory, and recovery-share hosting in `CB-19`, `CB-37`, `CB-38`, and `MLSDS_BACKEND.md`)
+**Status:** Active Architecture (`main`, wire namespace `blue.catbird.partridge.*`; supersedes `mls-ds` Space-authority, directory, and recovery-share hosting in `CB-19`, `CB-37`, `CB-38`, and `MLSDS_BACKEND.md`)
 
 ## Summary
 
@@ -14,7 +14,7 @@ This architecture severs `mls-ds` completely from Labyrinth. `mls-ds` has zero L
 | **`mls-ds`** | `#mls_ds` | `mls-ds/server` | RFC 9420 MLS delivery, KeyPackages/Welcomes, push wakes, `I13` ES256 receipt signing (`{sequencerDid}#mls-receipt-N`). Zero Labyrinth knowledge. |
 | **`atproto-spacesd`** | `#atproto_spaces` | `catbird-atproto/atproto-spacesd` | Content-blind Proposal 0016 Space sidecar for vanilla PDSes (e.g. `bsky.social`): hosts personal mailbox Spaces and owner-authority conversation shards with Ed25519 capability verification. |
 | **`labyrinth-witness`** | `#labyrinth_witness` | `labyrinth/labyrinth-witness` | Minimal monotonic epoch-head and `RecoveryCustodianBinding` transparency witness (`CompositeDirectory` second copy against rogue-PDS split-view/rollback). |
-| **`labyrinth-recovery`** | `#labyrinth_recovery` | `labyrinth/labyrinth-recovery` | Rate-limited, HPKE-sealed v3 recovery-share custodian with external tombstone log. Zero overlap with MLS delivery or Space blobs. |
+| **`labyrinth-recovery`** | `#labyrinth_recovery` | `labyrinth/labyrinth-recovery` | Rate-limited, V3 hybrid-PQ-sealed (`X25519 + ML-KEM-768`) recovery-share custodian with fsynced external tombstone log. Zero overlap with MLS delivery or Space blobs. |
 
 ---
 
@@ -32,7 +32,7 @@ This architecture severs `mls-ds` completely from Labyrinth. `mls-ds` has zero L
   2. `did:key:` carries no `#atproto_space_host` / `#atproto_pds` endpoint for `authorizeSpaceSync` or `listWriters`.
   3. `atproto-spaces/src/tokens.rs` enforces `ES256`/`ES256K` with `kid = "#atproto"` (no `EdDSA` in Space authority tokens).
   4. Option #1 aligns directly with Circles' `require_owner_is_space_authority` (`catbird-mls/src/circles/keys.rs:99`) and preserves each writer's sovereignty to tombstone or revoke its own shard on its own host.
-- **Space URI:** Each writer stores its outbound batches, MEK distributions, redactions, and attachment manifests in **`at:space/{writerDid}/blue.catbird.labyrinth.conversation/{conversationId}-{generation}`** on its own PDS or delegated `#atproto_spaces` sidecar (`atproto-spacesd`). `{sequencerDid}` never appears in any Space URI and never mints Space credentials.
+- **Space URI:** Each writer stores its outbound batches, MEK distributions, redactions, and attachment manifests in **`at:space/{writerDid}/blue.catbird.partridge.conversation/{conversationId}-{generation}`** on its own PDS or delegated `#atproto_spaces` sidecar (`atproto-spacesd`). `{sequencerDid}` never appears in any Space URI and never mints Space credentials.
 - **Zero-roster-leak capability grant:**
   - Writers never upload plaintext group member DID lists to PDS Space ACLs.
   - From the Labyrinth thread/generation secret `gen_secret`, members deterministically derive a domain-separated Ed25519 keypair strictly disjoint from MEK derivation:
@@ -47,7 +47,7 @@ This architecture severs `mls-ds` completely from Labyrinth. `mls-ds` has zero L
   - `{writerDid}` registers `pk_space_read` as an authorized read capability verifier on its Space host for `{conversationId}-{generation}`.
   - Any restoring member unwraps `gen_secret` from its own personal mailbox Space, derives `sk_space_read`, signs a short-lived (60s) audience-bound `catbird-space-read-cap+jwt` (`aud = writer_space_host_did`, `sub = space_uri`, `jti`), and exchanges it directly at `{writerDid}`'s Space host (`com.atproto.space.authorizeSpaceSync`) for a standard `atproto-space-credential+jwt`.
 - **Resilient multi-shard restore & `ownerBatch` checkpoints:**
-  - Reading a conversation across member shards never aborts the entire restore when one peer PDS is offline or unreachable. The client restores all reachable shards, detects exact missing `I13` sequence ranges, and merges verified `ownerBatch` copies from the account's personal mailbox Space (`at:space/{selfDid}/blue.catbird.labyrinth.mailbox/self`).
+  - Reading a conversation across member shards never aborts the entire restore when one peer PDS is offline or unreachable. The client restores all reachable shards, detects exact missing `I13` sequence ranges, and merges verified `ownerBatch` copies from the account's personal mailbox Space (`at:space/{selfDid}/blue.catbird.partridge.mailbox/self`).
   - Periodic / epoch-boundary `ownerBatch` rollup checkpoints allow active members to retain receipt-verified history even if an earlier writer's PDS permanently disappears.
 
 ### `[CB-46]` Standalone Content-Blind Space Sidecar (`atproto-spacesd` / `#atproto_spaces`)
@@ -65,7 +65,7 @@ This architecture severs `mls-ds` completely from Labyrinth. `mls-ds` has zero L
 
 ### `[CB-48]` Standalone v3 Recovery Custodian (`labyrinth-recovery` / `#labyrinth_recovery`) & Signed `RecoveryCustodianBinding`
 - Extracted from `mls-ds/server/src/handlers/labyrinth/recovery_shares.rs` into `labyrinth/labyrinth-recovery`.
-- Own service DID, own X25519 HPKE keypair (`DHKEM_X25519_HKDF_SHA256_HKDF_SHA256_AES_256_GCM`), own SQLite store + append-only external tombstone file, aggressive per-DID and per-IP rate limiting.
+- Own service DID, V3 hybrid-PQ share transit sealing (`RECOVERY_SHARE_PQ_SUITE` = `X25519 || ML-KEM-768` 1,216-byte single-use `recipientPublicKey`, Rule `I16`), own SQLite store + fsynced HMAC-authenticated external tombstone file, aggressive per-DID and per-IP rate limiting.
 - **Home-DS decoupling:** `pin_proven_home_service(proven_home_ds_did)` is removed from `catbird-mls/src/labyrinth/recovery_shares.rs`. Switching `#mls_ds` has zero impact on recovery codes.
 - **Signed `RecoveryCustodianBinding`:**
   ```rust

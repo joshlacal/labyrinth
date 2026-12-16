@@ -1,101 +1,83 @@
-# labyrinth
+# labyrinth (`blue.catbird.partridge.*`)
 
-A Rust implementation of Meta's **Labyrinth 1.1** encrypted message-history storage protocol, adapted for Catbird's MLS chat on atproto (the "Catbird profile").
+Post-quantum encrypted message-history backup, multi-device recovery, and Circles `CircleOwnerState` CRDT workspace for Catbird's MLS chat on the AT Protocol (adapted from Meta's **Labyrinth 1.1 / Minos** whitepaper as the Catbird profile).
+
+## Naming & Wire Namespace (`labyrinth` crate vs. `blue.catbird.partridge.*`)
+
+- **Crate & repository name:** Currently **`labyrinth`** (Cargo workspace members: `labyrinth`, `labyrinth-protocol`, `labyrinth-witness`, `labyrinth-recovery`), with a planned crate/repository rename to **`partridge`** for naming consistency with `catbird`, `petrel`, and `swan`.
+- **Active wire & lexicon namespace:** Already cut over on `main` (`partridge-cutover-20261214`, PR `#30`) to **`blue.catbird.partridge.*`** (`lexicons/blue/catbird/partridge/`), including post-OAuth stateless QR Partridge device handoff, `PARTRIDGE-PROMOTE-V1:` `promotionSig`, and WebAuthn `rpId` binding.
+- **Zero `unsafe` code:** Every crate and binary in this workspace enforces `#![forbid(unsafe_code)]`.
 
 ## Documentation
 
-The [Labyrinth guide](https://joshlacal.github.io/labyrinth/) covers backup, recovery and deployment. The [Rust API reference](https://joshlacal.github.io/labyrinth/api/labyrinth/) documents the client and storage interfaces. Both are built from `main`.
+- [Agent & engineering guidelines](AGENTS.md)
+- [5-plane `mls-ds` decoupling architecture (`CB-44`–`CB-48`)](docs/DECOUPLING_ARCHITECTURE.md) and [decoupled service contracts](docs/MLSDS_BACKEND.md)
+- [Owner-authority conversation shards in Spaces](docs/SPACE_CONVERSATIONS.md) and [protocol profile (`SPEC.md`)](docs/SPEC.md)
+- Published mdBook guide: <https://joshlacal.github.io/labyrinth/> and rustdoc API reference: <https://joshlacal.github.io/labyrinth/api/labyrinth/>
 
-MLS keeps chat messages end-to-end encrypted in transit, but it does not give a new or restored device the conversation's history. Labyrinth adds an encrypted per-account *mailbox* of key material (devices, epochs, recovery bundles) and an encrypted archive of messages that only the account's enrolled devices, or a recovery code, can open. Both live in atproto Spaces, which see only ciphertext: the mailbox in the account's personal Space, and history in each writer's owner-authority conversation shard (`at:space/{writerDid}/...`) hosted on their PDS or `#atproto_spaces` sidecar (`atproto-spacesd`). `mls-ds` is strictly the MLS delivery service and `I13` receipt signer; epoch-head & custodian-binding transparency lives in `labyrinth-witness` (`#labyrinth_witness`), and v3 recovery shares live in `labyrinth-recovery` (`#labyrinth_recovery`). See [Decoupling architecture](docs/DECOUPLING_ARCHITECTURE.md) and [Service contracts](docs/MLSDS_BACKEND.md).
+**Status: Catbird 1.0 Baseline (unaudited).** Powers encrypted message-history backup, multi-device recovery, and Circles state across `catbird-mls`, `CatbirdMLSCore v1.5.48`, and `catbird-mls-web`. The crates are not yet published to `crates.io` and have not yet undergone an independent third-party cryptographic audit.
 
-**Status: Catbird 1.0 Spaces Public Beta (unaudited).** Labyrinth powers encrypted message-history backup and multi-device recovery across Catbird 1.0 (`catbird-mls` and `CatbirdMLSCore v1.5.29`), storing `I13` receipt-bound ciphertext in AT Protocol Spaces with 40-character `GF(32)` recovery codes, Passkey PRF wrapping, and 6-digit `CPace + ML-KEM-768` device pairing. The crate is not published to crates.io and has not yet undergone an external third-party cryptographic audit; see `docs/SPACE_CONVERSATIONS.md` and `docs/DECISIONS.md`.
+## 5-Plane Architecture (`CB-44`–`CB-48`)
 
-## Catbird profile vs. Messenger
+MLS keeps live messages end-to-end encrypted in transit, but deletes historical epoch secrets for forward secrecy. This workspace adds an encrypted per-account **personal mailbox Space** (`at:space/{did}/blue.catbird.partridge.mailbox/self`) and **owner-authority conversation shards** (`at:space/{writerDid}/blue.catbird.partridge.conversation/{conversationId}-{generation}`) stored in AT Protocol Spaces.
 
-The whitepapers leave many choices open and are written around Facebook identities. `docs/SPEC.md` fixes every choice for Catbird and tags each one **[CB-n]**; `docs/DECISIONS.md` records why. The main differences from Messenger:
+**`mls-ds` has zero knowledge of history backups** — it hosts zero Partridge/Labyrinth handlers, zero Space tables, and zero `labyrinth-protocol` dependencies:
 
-- Accounts are atproto DIDs, threads are MLS conversation ids, and the "transport key" that signs messages is the sender's MLS chat device key (Ed25519).
-- Each epoch head is also signed by a chat device key ([CB-18]), so neither a storage backend nor the delivery service can substitute someone's mailbox keys.
-- Sender-encrypted messages are stored once per conversation, in the sender's own repo, instead of once per recipient ([CB-15]).
-- Every archived application frame is bound by the conversation sequencer's signed `I13` receipt, and receiving members store witness copies of it, so history survives a sender removed before it flushes (`docs/SPACE_CONVERSATIONS.md`).
-- MEK (message encryption key) distributions bind the thread id ([CB-24]).
-- Revoking a device always opens a new epoch ([CB-11]), excluding every device the client has revoked even if the store forgets `revokedAt`.
-- Senders pin each peer's epoch head and only move forward along its signed chain ([CB-29]).
-- Hawk HPKE byte layout, the recovery-code error-correcting code and the one-time-code payload are our own definitions.
+1. **Live MLS Sequencing (`mls-ds` / `#mls_ds`, `CB-44`):** Performs only RFC 9420 MLS delivery, push wakes, and `I13` ES256 receipt signing (`{sequencerDid}#mls-receipt-N`). Clients archive epoch-scoped `SequencerReceiptKeyBinding` and `MemberDeviceKeyBinding` records so cold restore verifies historical `I13` receipts and `[CB-27]` sender attestations completely offline, including across multi-DS sequencer migrations.
+2. **Owner-Authority Conversation Shards & Space Storage (`#atproto_spaces` / member PDSes, `CB-45`–`CB-46`):** Each writer stores its MEKs, message batches, encrypted control-seq markers (`#31`), redactions, and attachment manifests on its own PDS or standalone `atproto-spacesd` sidecar. Peers authenticate reads directly to `{writerDid}`'s Space host using deterministic Ed25519 `catbird-space-read-cap+jwt` capability proofs derived from the generation secret (`derive_space_read_capability`), never exposing plaintext member DID lists to Space ACLs. Unreachable peer shards during restore surface exact `missing_receipt_seqs` and merge verified `ownerBatch` checkpoints.
+3. **Epoch & Custodian Transparency Witness ([`labyrinth-witness`](labyrinth-witness/README.md) / `#labyrinth_witness`, `CB-47`):** Standalone Axum + SQLite witness service enforcing monotonic `EpochPublic` hash chains and `RecoveryCustodianBinding` transitions. `CompositeDirectory` cross-checks public PDS `blue.catbird.partridge.mailboxKeys` records against `#labyrinth_witness` (with offline-tolerant own-chain verification on cold restore), reinforced inside MLS groups by the **`0xFF02` leaf capability floor** (`Workstream D`, `#32`).
+4. **Hybrid-PQ v3 Share Custody ([`labyrinth-recovery`](labyrinth-recovery/README.md) / `#labyrinth_recovery`, `CB-48`):** Standalone rate-limited custodian storing KEK-encrypted 32-byte v3 recovery shares with an fsynced HMAC-authenticated external tombstone journal, bound via witnessed `RecoveryCustodianBinding` (never pinned to `#mls_ds`) and sealed in transit under single-use 1,216-byte hybrid-PQ `X25519 + ML-KEM-768` ephemeral keys (`Rule I16`).
+5. **Client & Sans-I/O Protocol Core (`labyrinth` & `labyrinth-protocol`):** Pure state machines and cryptographic primitives usable across native (`Send + Sync`) and `wasm32-unknown-unknown` (`?Send`).
 
-**We do not claim wire compatibility with Messenger.** Meta publishes no test vectors; ours are in `tests/vectors/`.
+## Cryptographic Primitives & Workstream D (`#32`)
 
-## Crate layout
+- **v6 MLS-bound `AES-256-DNDK-GCM` AAD (`#32`):** Key-committing `AES-256-DNDK-GCM` (`KC_Choice = 1`, 24-byte nonce, suite byte `0x02`) with PADMÉ padding and v6 AAD binding MLS group, epoch, and message coordinates directly into archived ciphertexts (retaining backward read support for earlier owner/sender formats).
+- **GGM `VaultKeyTable` & Explicit Hard Shred (`#32`, `src/vault_key_table.rs`):** Puncturable GGM pseudorandom tree derivation enabling explicit per-message cryptographic Hard Shred forward erasure alongside cooperative signed `blue.catbird.partridge.authorRedaction` unsends (`CB-38`).
+- **`0xFF02` MLS Leaf Epoch-Floor Codec (`#32`, `labyrinth-protocol/src/leaf_extension.rs`):** Serializes and validates Partridge epoch-floor, genesis-ID, and `pk_hash` commitments carried in MLS `LeafNode` extension `0xFF02` to defeat directory rollback even under PDS + witness collusion.
+- **Hybrid Post-Quantum Key Establishment (`I16`):** **Hawk HPKE** (`X25519 + ML-KEM-768`, standard mode for MEK distribution and PSK mode with `distPsk` for `EpochMember.encryptedEntropy`), **CPace + ephemeral ML-KEM-768** 6-digit device pairing (`src/otc.rs`), and **V3 hybrid-PQ recovery-share transit** (`X25519 + ML-KEM-768`).
+- **Device Attestation & Signatures:** `Ed25519` MLS chat-device transport attestation (`[CB-3]`, `[CB-18]`, `PARTRIDGE-PROMOTE-V1:` `promotionSig`) and `XEdDSA` (`0x30` physical / `0x32` virtual / `0x31` auth) mailbox epoch signatures.
+- **Elliptic-Quadric 3-Erasure Recovery Codes (`[CB-12]`, `src/recovery_code.rs`):** 40-character codes over a homoglyph-mapped 32-symbol alphabet using a 4×38 parity-check matrix constructed from points on the elliptic quadric $x_1 = a^2 + ab + b^2$ in $\mathrm{PG}(3, 32)$ ($\gamma = 6 + \omega \in \mathrm{GF}(1024)$), guaranteeing linear independence of every 3-column subset to correct up to 3 typos/erasures.
+- **`CircleOwnerState` Version-Primary Total-Order CRDT (`#28`, `src/client/owner_state.rs`):** Commutative, associative, idempotent semilattice merge ordering active `__acl__:<did>` tombstones lexicographically by `(birth_ver, tombstone_rank, val)` (so stale `v1` `:rotated` tombstones never promote newer unrotated `v2` removals) and ordering non-ACL `pending_ops` per key without whole-record `updated_at` laundering, proved directly under Kani CBMC and `PROPTEST_CASES=2000`.
+
+## Workspace Layout
 
 | Path | What it does |
 |---|---|
-| `src/aead/`, `src/hpke/`, `src/sign.rs`, `src/padding.rs`, `src/encoding.rs` | Primitives: AES-256-DNDK-GCM and AES-GCM-Extended, Labyrinth and Hawk (X25519 + ML-KEM-768) HPKE, XEdDSA and Ed25519, PADMÉ padding, KDF helpers. The paper's ORF is retired (SPEC §3.6). |
-| `src/device.rs`, `src/epoch/`, `src/mailbox.rs` | Devices, epoch opening and chaining, mailbox key pairs and epoch heads |
-| `src/recovery_code.rs`, `src/virtual_device/`, `src/otc.rs` | Recovery codes with typo correction, recovery bundles, passkey wrap, CPace one-time codes |
-| `src/mek/`, `src/message.rs` | MEK distribution and opening; owner-mode and sender-mode message encryption |
-| `src/records/` | atproto record types for every lexicon, with lossless conversions to the protocol structs |
-| `src/store/` | Async storage traits (`MailboxStore`, `ThreadStore`, `MailboxDirectory`, `KeyPublisher`), the chat-key vouching rule, an in-memory backend, the public `mailboxKeys` directory and publisher (`store::pds`), and the Space stores (`store::space`): the personal mailbox, the conversation thread store, and the `MemorySpaceHost` reference host |
-| `src/client/` | `Labyrinth`, the high-level client a chat app calls. It covers initialize, sync, revoke (with membership audit), recover, enroll, archive (including receipt-committed and witness copies), offline `SequencerReceiptKeyBinding` / `MemberDeviceKeyBinding` survival (`CB-44`), resilient multi-shard + `ownerBatch` gap rescue & checkpointing (`CB-45`), and export/restore of state. Also `CompositeDirectory`, which cross-checks the PDS and `labyrinth-witness` epoch heads with offline-tolerant own-chain verification (`CB-47`) |
-| `labyrinth-protocol/` | Zero-secrets shared verifier primitives (`I13` receipts, `EpochPublic` chain + `membersHash`, `SequencerReceiptKeyBinding`, `MemberDeviceKeyBinding`, `RecoveryCustodianBinding`, `derive_space_read_capability`) |
-| `labyrinth-witness/` | Standalone monotonic epoch-head and `RecoveryCustodianBinding` transparency witness service (`#labyrinth_witness`) |
-| `labyrinth-recovery/` | Standalone rate-limited, HPKE-sealed v3 recovery-share custodian with fsynced external tombstone journal (`#labyrinth_recovery`) |
-| `src/deletion.rs`, `src/attachment.rs`, `src/fingerprint.rs` | Signed redactions, attachment-manifest ciphertext checks, safety numbers |
-| `lexicons/blue/catbird/partridge/` | Active `blue.catbird.partridge.*` record and XRPC lexicons (Partridge clean-slate cutover). Active service roles are in `docs/DECOUPLING_ARCHITECTURE.md` and `docs/MLSDS_BACKEND.md` |
-| `docs/SPEC.md`, `docs/DECISIONS.md`, `docs/SPACE_CONVERSATIONS.md`, `docs/MLSDS_BACKEND.md`, `docs/DECOUPLING_ARCHITECTURE.md` | The protocol profile, decision log (`CB-1`–`CB-48`), owner-authority conversation shard contract, decoupled service contracts, and decoupling architecture |
+| `src/aead/`, `src/hpke/`, `src/sign.rs`, `src/padding.rs`, `src/vault_key_table.rs` | `AES-256-DNDK-GCM` (v6 MLS-bound AAD), `AES-GCM-Extended`, `Hawk HPKE` (`X25519 + ML-KEM-768`), `XEdDSA` & `Ed25519`, `PADMÉ` padding, GGM `VaultKeyTable` Hard Shred. (The paper's ORF is retired, `SPEC §3.6`.) |
+| `src/device.rs`, `src/epoch/`, `src/mailbox.rs` | Devices, epoch opening/chaining, `membersHash`, mailbox keypairs, and epoch heads |
+| `src/recovery_code.rs`, `src/virtual_device/`, `src/otc.rs` | `GF(32)` elliptic-quadric recovery codes (v2 & v3), virtual-device bundles, WebAuthn Passkey PRF (`rpId`-bound), `CPace + ML-KEM-768` 6-digit OTC |
+| `src/mek/`, `src/message.rs` | MEK distribution and opening; owner-mode and sender-mode v6 MLS-bound message encryption and control-seq markers |
+| `src/records/` | AT Protocol record types for `blue.catbird.partridge.*` lexicons |
+| `src/store/` | Async traits (`MailboxStore`, `ThreadStore`, `MailboxDirectory`, `KeyPublisher`), `MemoryBackend`, `PdsDirectory`/`PdsPublisher`, and `SpaceMailboxStore` / `SpaceThreadStore` / `MemorySpaceHost` |
+| `src/client/` | `Labyrinth` client, `CompositeDirectory` (PDS × `#labyrinth_witness` + offline own-chain fallback), multi-shard + `ownerBatch` gap rescue, and `CircleOwnerState` / `ReadState` CRDTs |
+| `labyrinth-protocol/` | Zero-secrets verifier & transit crate (`I13` receipts, `EpochPublicHeader` + `promotionSig`, `0xFF02` leaf extension codec, `SequencerReceiptKeyBinding`, `MemberDeviceKeyBinding`, `RecoveryCustodianBinding`, `derive_space_read_capability`, V3 hybrid-PQ share transit) |
+| `labyrinth-witness/` | Standalone HTTP + SQLite epoch-head and `RecoveryCustodianBinding` transparency witness (`#labyrinth_witness`) |
+| `labyrinth-recovery/` | Standalone HTTP + SQLite + fsynced external-tombstone v3 recovery-share custodian (`#labyrinth_recovery`) |
+| `lexicons/blue/catbird/partridge/` | Active `blue.catbird.partridge.*` record and XRPC lexicons |
 
-The protocol layers do no I/O. The client talks to storage only through the `store` traits. They are async (`Send + Sync` on native targets, `?Send` on `wasm32`), and the crate brings no runtime of its own.
+**We do not claim wire compatibility with Meta's Messenger.** Meta publishes no test vectors; Catbird's vectors live in `tests/vectors/` and `tests/fixtures/`.
 
-A minimal flow on the in-memory backend:
+## Running the Tests
 
-```rust
-use labyrinth::client::{Backends, Labyrinth, SystemClock};
-use labyrinth::store::{memory::MemoryBackend, TimeRange};
-
-let net = MemoryBackend::new();
-let backends = |did: &str| Backends {
-    mailbox: Box::new(net.mailbox(did)),
-    threads: Box::new(net.threads(did)),
-    directory: Box::new(net.directory()),
-    publishers: vec![],
-    clock: Box::new(SystemClock),
-};
-// Inside an async fn. `transport` is the device's MLS chat key, registered with the directory.
-let mut alice = Labyrinth::initialize("did:plc:alice", Box::new(transport), backends("did:plc:alice")).await?;
-let roster = alice.resolve_roster(&["did:plc:alice", "did:plc:bob"]).await?;
-alice.archive_outgoing("conv-1", &roster, "msg-1", now_ms, frame).await?;
-alice.flush().await?;
-let history = alice.load_thread("conv-1", TimeRange::ALL).await?;
-```
-
-`tests/e2e_memory.rs` is the full worked example.
-
-## Running the tests
+Clone `Petrel` and `catbird-atproto` beside `labyrinth/` (Rust `1.88+`, `edition = "2024"`):
 
 ```bash
-cargo test --release                  # release mode keeps the ML-KEM and recovery-code tests fast
-cargo test --release --all-features   # also enable the sim and plant_p16 fault-injection paths
+cargo test --release                  # release mode keeps ML-KEM and GF(32) recovery-code tests fast
+cargo test --release --all-features   # includes sim and plant_p16 fault-injection paths
 cargo clippy --all-targets --all-features -- -D warnings
 cargo fmt --check
 ```
 
-The tests include the AES-256-DNDK-GCM and CPace draft vectors, our own recovery-code vectors, a lexicon validator that checks every emitted record against `lexicons/`, and an end-to-end lifecycle on the memory backend: multi-device accounts, revocation, recovery from a typo'd code, members leaving and joining, and malicious-backend checks. `tests/review_regressions.rs` pins the fixes from the 2026-10-04 security review. `tests/directory_and_orf.rs` and `tests/gate6_composite_directory.rs` cover the PDS × mls-ds directory cross-check (the first file's name predates the ORF's retirement). `tests/witness_archive.rs`, `tests/gate1_receipt_commitment.rs` and `tests/history_ops.rs` cover witness copies, `I13` commitments and the owner fallback. `tests/e2e_space.rs` runs the lifecycle with every mailbox in a personal Space, validating each `com.atproto.space.*` call against the vendored upstream lexicons (`tests/vectors/atproto-space/`). `tests/live_space_pds.rs` is ignored by default.
+Key suites include `tests/workstream_d_vault_hardening.rs` (`0xFF02`, v6 MLS-bound AAD, GGM `VaultKeyTable` Hard Shred), `tests/control_seq_markers.rs` (gap-free `I13` control-seq markers), `tests/partridge_hardening.rs`, `tests/decoupling_core.rs`, `tests/proptest_owner_state_machine.rs` & `tests/mixed_version_owner_state_proptest.rs` (`CircleOwnerState` CRDTs), `tests/quint_itf_replay.rs`, `tests/secret_hygiene_and_dudect.rs`, `tests/recovery_code_v3.rs`, and `tests/lexicon_records.rs`. Tier-2 CI (`.github/workflows/verification-deep.yml`) runs Kani CBMC proofs, Miri strict provenance, `cargo-mutants` (0 survivors), `PROPTEST_CASES=2000`, and macOS release `dudect` Welch t-tests.
 
-## Security caveats and limitations
+## Security Caveats & Residual Limitations
 
-- **Public beta.** The Catbird profile decisions ([CB-n]) describe the current Spaces beta. An independent cryptographic audit remains outstanding.
-- **Limitations kept from the paper** (SPEC §10): a backend that controls both the mailbox and the directory can hide newer epochs, and membership can be enumerated.
-- **Epoch truncation** is detected only when the `MailboxDirectory` is independent of the mailbox store ([CB-28]). `CompositeDirectory` cross-checks the PDS and `#labyrinth_witness`, so truncation needs the mailbox host and the witness to collude.
-- **Public enrollment signal.** Publishing `mailboxKeys` in the public repo reveals that an account uses Labyrinth and when it rotates epochs ([CB-19]).
-- **Owner-mode records.** Legacy versions 0–4 authenticate the thread and epoch but not `messageId` or `timestamp`, as in the paper, and carry no sender DID. Version 5 ([CB-37]) binds `messageId` and `timestamp`. Its `0x03` kind carries the sender DID, and its `0x02` kind binds the full `I13` receipt into the AEAD.
-- **History reads trust removed devices, up to their removal.** Messages and MEKs signed by a chat device that has since been removed still verify if they were admitted before its removal ([CB-27]). The boundary is the sequencer's signed `I13` receipt (`seq`, `issuedAtMs`) checked against mls-ds's per-leaf `joinedSeq`/`removedSeq`. A conversation without a resolvable receipt key falls back to sender timestamps, which do not establish that boundary. Addressing a new MEK requires a current device.
-- **First contact.** Senders pin each peer's newest epoch and refuse rollbacks afterwards ([CB-29]). `CompositeDirectory::new` requires the peer's PDS and `#labyrinth_witness` to agree on the first epoch. A head in only one source fails with `DirectoryIncomplete`; trust-on-first-use requires the explicit `new_allowing_single_source`. Cold restore tolerates an unreachable witness via `CompositeDirectory::load_own_epoch_chain_offline_tolerant` (`CB-47`). Carrying latest heads in MLS-authenticated group state is the long-term fix.
-- **Client state is secret.** `Labyrinth::export_state()` returns the device's private keys, epoch roots, MEKs, revoked set and pins ([CB-30]). Store it only in the platform keychain or SQLCipher; flush pending batches first, since they are not included.
-- **Revocation can't be wedged by a planted row.** A rotation drops and reports invalid or unbound members instead of aborting ([CB-25], [CB-36]), and a squatted next epoch is reported as `EpochSquatted` ([CB-40]). Clearing a squat still needs the backend.
-- **Deletion is cooperative.** An unsend writes a separate immutable, author-signed `blue.catbird.partridge.authorRedaction` record and never rewrites the source batch ([CB-38]). Readers hide every sender, witness and owner copy of the message; the witness copies themselves stay stored in other members' repos. Account deletion is the sequencer's signed `accountDeletedEntry`. Readers can tell an author's unsend from an account deletion. Deleted data survives in Space-host backups for their retention window.
-- **Space mailbox caveats.** In a Space, `lastUsedAt` on a recovery bundle is stamped by the owner's own device clock (no server), device revocation is a read-then-`#update` (Space writes have no `swapRecord`), and per-thread owner reads scan the owner-batch collection. The store needs no `createSpace`: the owner's PDS accepts writes to an ungoverned Space. `tests/live_space_pds.rs` runs the lifecycle against the upstream dev PDS (opt-in; see `scripts/space-pds/start.mjs`).
-- **Not yet provided:**
-  - live qualification of the conversation-Space store across real OAuth, authority and foreign repository hosts; its current tests use a reference Space host and sequencer;
-  - a UniFFI surface.
+- **Unaudited public baseline:** An external third-party cryptographic audit remains outstanding.
+- **Epoch truncation (`[CB-28]`, `[CB-47]`):** Detected whenever `#labyrinth_witness` is independent of the mailbox Space host (`CompositeDirectory`), and bounded within active MLS conversations by the `0xFF02` MLS leaf epoch floor (`Workstream D`).
+- **Public enrollment signal (`[CB-19]`):** Publishing `blue.catbird.partridge.mailboxKeys` in the public PDS repo reveals that an account uses Partridge backup and when epochs rotate.
+- **Removed chat devices (`[CB-27]`, `[CB-44]`):** Messages and MEKs signed by a chat device that was later removed verify when an `I13` sequencer receipt orders them before the device's removal window (`MemberDeviceKeyBinding` / `SequencerReceiptKeyBinding`). Addressing a new MEK always requires a currently active device.
+- **Deletion vs. Hard Shred (`[CB-38]`, `#32`):** Author unsend (`blue.catbird.partridge.authorRedaction`) is cooperative across peer witness shards, whereas explicit Hard Shred puncturing in `VaultKeyTable` destroys local/vault key material for targeted messages; copies already decrypted by peers or retained in host-level storage snapshots outside key puncture scope remain bounded by host retention.
+- **Client state is secret (`[CB-30]`):** `Labyrinth::export_state()` contains private device keys, epoch roots, `VaultKeyTable` secrets, and MEKs; store it only in SQLCipher or platform keychains.
 
 ## References
 
@@ -104,8 +86,7 @@ The tests include the AES-256-DNDK-GCM and CPace draft vectors, our own recovery
 - AES-256-DNDK-GCM: <https://datatracker.ietf.org/doc/draft-gueron-cfrg-dndkgcm/>
 - CPace: <https://datatracker.ietf.org/doc/draft-irtf-cfrg-cpace/>
 - XEdDSA: <https://signal.org/docs/specifications/xeddsa/>
-- Oblivious revocable functions: <https://eprint.iacr.org/2022/1044>
 
 ## License
 
-MIT OR Apache-2.0, at your option (see `Cargo.toml`). `LICENSE` carries the MIT text and `LICENSE-APACHE` the Apache-2.0 text.
+MIT OR Apache-2.0, at your option (`LICENSE` / `LICENSE-MIT` and `LICENSE-APACHE`).

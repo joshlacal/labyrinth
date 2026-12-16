@@ -1,13 +1,13 @@
 # Decoupled Labyrinth Services (`mls-ds`, `atproto-spacesd`, `labyrinth-witness`, `labyrinth-recovery`)
 
-**Active architecture (`CB-44`–`CB-48`, 2026-12-13).** `mls-ds` is completely decoupled from Labyrinth (`DECOUPLING_ARCHITECTURE.md`). `mls-ds` hosts zero Labyrinth handlers, zero Space-host tables, and has zero `labyrinth-protocol` dependency. Each non-MLS role lives in an isolated, independently deployable service with its own DID, keys, and database:
+**Active architecture (`CB-44`–`CB-48` & Partridge cutover, 2026-12-16).** `mls-ds` is completely decoupled from Partridge / Labyrinth (`DECOUPLING_ARCHITECTURE.md`). All active history, witness, and recovery XRPC/record schemas live under **`blue.catbird.partridge.*`** (`lexicons/blue/catbird/partridge/`), while the Cargo workspace crates currently remain named `labyrinth*` pending the planned crate/repo rename to `partridge`. `mls-ds` hosts zero Labyrinth handlers, zero Space-host tables, and has zero `labyrinth-protocol` dependency. Each non-MLS role lives in an isolated, independently deployable service with its own DID, keys, and database:
 
 | Service | Fragment | Crate / Binary | Sole Role for Labyrinth |
 |---|---|---|---|
 | **`mls-ds`** | `#mls_ds` | `mls-ds/server` | RFC 9420 MLS delivery, push wakes, and `I13` ES256 receipt signing (`{sequencerDid}#mls-receipt-N`), plus MLS chat device / conversation-leaf views (`blue.catbird.chat.*`). |
-| **`atproto-spacesd`** | `#atproto_spaces` | `catbird-atproto/atproto-spacesd` | Content-blind Proposal 0016 Space sidecar for vanilla PDSes: hosts personal mailbox Spaces and owner-authority conversation shards (`at:space/{writerDid}/blue.catbird.labyrinth.conversation/{id}-{gen}`). |
+| **`atproto-spacesd`** | `#atproto_spaces` | `catbird-atproto/atproto-spacesd` | Content-blind Proposal 0016 Space sidecar for vanilla PDSes: hosts personal mailbox Spaces and owner-authority conversation shards (`at:space/{writerDid}/blue.catbird.partridge.conversation/{id}-{gen}`). |
 | **`labyrinth-witness`** | `#labyrinth_witness` | `labyrinth/labyrinth-witness` | Monotonic `EpochPublic` head and `RecoveryCustodianBinding` transparency witness (`CompositeDirectory` second source). |
-| **`labyrinth-recovery`** | `#labyrinth_recovery` | `labyrinth/labyrinth-recovery` | Rate-limited, HPKE-sealed v3 recovery-share custodian with fsynced external tombstone log. |
+| **`labyrinth-recovery`** | `#labyrinth_recovery` | `labyrinth/labyrinth-recovery` | Rate-limited, hybrid-PQ-sealed (`X25519 + ML-KEM-768`) v3 recovery-share custodian with fsynced external tombstone log. |
 
 **Retired `mls-ds` Labyrinth surface.** All earlier Labyrinth storage, directory, Space-relay, and recovery-share endpoints on `mls-ds` (`handlers/labyrinth/`, `space_host/`, `space_relay.rs`, `space_read_relay.rs`) are retired and removed from `mls-ds`.
 
@@ -23,11 +23,11 @@ Clients archive epoch-scoped `SequencerReceiptKeyBinding` and `MemberDeviceKeyBi
 
 `labyrinth-witness` keeps an append-only SQLite chain of `EpochPublic` heads and `RecoveryCustodianBinding` records per DID:
 
-- `POST /xrpc/blue.catbird.labyrinth.publishEpochHead` verifies `EpochPublicHeader` hash chains, `membersHash`, XEdDSA `selfSig`/`prevSig`, Ed25519 `[CB-18]` attestation, and monotonic rollback floors via `labyrinth-protocol`, storing and returning an Ed25519 witness co-signature. Forks (`EpochHeadConflict`), gaps, and rollbacks (`EpochRollback`) fail with `409 Conflict`.
-- `GET /xrpc/blue.catbird.labyrinth.getEpochHead` returns the target `epoch`, contiguous verified `chain`, `floorSeq`, and witness co-signature.
-- `POST /xrpc/blue.catbird.labyrinth.purgeMailbox` raises `epoch_head_floors` and deletes prior heads, returning `restartEpochNumber`.
-- `POST /xrpc/blue.catbird.labyrinth.publishCustodianBinding` verifies the account device's Ed25519 signature against the witnessed epoch's attestation key and enforces strictly monotonic `share_generation` + `prev_custodian_did` chaining (`RecoveryCustodianBinding::validate_transition`).
-- `GET /xrpc/blue.catbird.labyrinth.getCustodianBinding` returns the latest witnessed `RecoveryCustodianBinding` and witness signature.
+- `POST /xrpc/blue.catbird.partridge.publishEpochHead` verifies `EpochPublicHeader` hash chains, `membersHash`, XEdDSA `selfSig`/`prevSig`, Ed25519 `[CB-18]` attestation, and monotonic rollback floors via `labyrinth-protocol`, storing and returning an Ed25519 witness co-signature. Forks (`EpochHeadConflict`), gaps, and rollbacks (`EpochRollback`) fail with `409 Conflict`.
+- `GET /xrpc/blue.catbird.partridge.getEpochHead` returns the target `epoch`, contiguous verified `chain`, `floorSeq`, and witness co-signature.
+- `POST /xrpc/blue.catbird.partridge.purgeMailbox` raises `epoch_head_floors` and deletes prior heads, returning `restartEpochNumber`.
+- `POST /xrpc/blue.catbird.partridge.publishCustodianBinding` verifies the account device's Ed25519 signature against the witnessed epoch's attestation key and enforces strictly monotonic `share_generation` + `prev_custodian_did` chaining (`RecoveryCustodianBinding::validate_transition`).
+- `GET /xrpc/blue.catbird.partridge.getCustodianBinding` returns the latest witnessed `RecoveryCustodianBinding` and witness signature.
 
 `CompositeDirectory::new(pds, witness)` continues failing closed (`DirectoryIncomplete` / `DirectoryFork`) on peer lookups, enrollment, and epoch rotation. For cold-restore decryption when `#labyrinth_witness` is unreachable, `CompositeDirectory::load_own_epoch_chain_offline_tolerant` verifies the self-signed monotonic PDS chain against the recovery-authenticated epoch root while still failing closed whenever the witness is reachable.
 
@@ -35,11 +35,11 @@ Clients archive epoch-scoped `SequencerReceiptKeyBinding` and `MemberDeviceKeyBi
 
 `labyrinth-recovery` stores only 32-byte v3 recovery shares encrypted at rest under a mounted KEK (`AES-256-GCM`) with an fsynced external HMAC-protected tombstone journal replayed on startup:
 
-- `GET /xrpc/blue.catbird.labyrinth.getRecoveryShareCapabilities` reports `DHKEM_X25519_HKDF_SHA256_HKDF_SHA256_AES_256_GCM` and current `keyId`.
-- `POST /xrpc/blue.catbird.labyrinth.putRecoveryShare` rejects tombstoned `(did, vdeviceId)` pairs (`409 RecoveryShareConflict`) and encrypts new shares at rest.
-- `POST /xrpc/blue.catbird.labyrinth.getRecoveryShare` enforces per-DID and per-IP `MAX_BAD_ATTEMPTS` lockout (`429 RateLimited`), verifies `fetchVerifier` in constant time, and seals the share to caller's ephemeral X25519 `recipientPublicKey` (`catbird.labyrinth.recovery_share.seal.v1`).
-- `POST /xrpc/blue.catbird.labyrinth.deleteRecoveryShare` fsyncs the external tombstone file **before** wiping SQLite ciphertext.
-- `GET /xrpc/blue.catbird.labyrinth.listRecoveryShares` lists active share metadata.
+- `GET /xrpc/blue.catbird.partridge.getRecoveryShareCapabilities` reports V3 hybrid-PQ transit suite `RECOVERY_SHARE_PQ_SUITE` (`X25519 + ML-KEM-768`), transit protocol version, and current key IDs.
+- `POST /xrpc/blue.catbird.partridge.putRecoveryShare` rejects tombstoned `(did, vdeviceId)` pairs (`409 RecoveryShareConflict`) and encrypts new shares at rest.
+- `POST /xrpc/blue.catbird.partridge.getRecoveryShare` enforces per-DID and per-IP `MAX_BAD_ATTEMPTS` lockout (`429 RateLimited`), verifies `fetchVerifier` in constant time, and seals the share to the caller's single-use 1,216-byte hybrid-PQ (`X25519 || ML-KEM-768`) `recipientPublicKey` (`Rule I16`).
+- `POST /xrpc/blue.catbird.partridge.deleteRecoveryShare` fsyncs the external tombstone file **before** wiping SQLite ciphertext.
+- `GET /xrpc/blue.catbird.partridge.listRecoveryShares` lists active share metadata.
 
 `catbird-mls` authenticates custodian selection via signed `RecoveryCustodianBinding` (witnessed in `#labyrinth_witness`) and no longer pins `#mls_ds` as the recovery-share custodian.
 
@@ -47,10 +47,10 @@ Clients archive epoch-scoped `SequencerReceiptKeyBinding` and `MemberDeviceKeyBi
 
 | Service | Active Endpoints |
 |---|---|
-| `labyrinth-witness` (`#labyrinth_witness`) | `/.well-known/did.json`, `blue.catbird.labyrinth.publishEpochHead`, `getEpochHead`, `purgeMailbox`, `publishCustodianBinding`, `getCustodianBinding` |
-| `labyrinth-recovery` (`#labyrinth_recovery`) | `/.well-known/did.json`, `blue.catbird.labyrinth.getRecoveryShareCapabilities`, `putRecoveryShare`, `getRecoveryShare`, `deleteRecoveryShare`, `listRecoveryShares` |
+| `labyrinth-witness` (`#labyrinth_witness`) | `/.well-known/did.json`, `blue.catbird.partridge.publishEpochHead`, `getEpochHead`, `purgeMailbox`, `publishCustodianBinding`, `getCustodianBinding` |
+| `labyrinth-recovery` (`#labyrinth_recovery`) | `/.well-known/did.json`, `blue.catbird.partridge.getRecoveryShareCapabilities`, `putRecoveryShare`, `getRecoveryShare`, `deleteRecoveryShare`, `listRecoveryShares` |
 | `atproto-spacesd` (`#atproto_spaces`) | `/.well-known/did.json`, `com.atproto.space.*` (`applyWrites`, `getRecord`, `listRecords`, `deleteRecord`, `getRepo`, `listWriters`, `listSpaces`, `authorizeSpaceSync`, `registerCapability`, `revokeCapability`, `uploadBlob`, `getBlob`) |
-| `mls-ds` (`#mls_ds`) | MLS chat / delivery endpoints (`blue.catbird.chat.*`), `I13` ES256 receipts, `accountDeletedEntry` sequencing. Zero `blue.catbird.labyrinth.*` handlers. |
+| `mls-ds` (`#mls_ds`) | MLS chat / delivery endpoints (`blue.catbird.chat.*`), `I13` ES256 receipts, `accountDeletedEntry` sequencing. Zero `blue.catbird.partridge.*` handlers. |
 
 **Errors.** Failures are XRPC error bodies `{"error", "message"}`. catbird-mls maps them in `src/labyrinth/transport.rs` `map_xrpc_error`:
 
@@ -65,7 +65,7 @@ Clients archive epoch-scoped `SequencerReceiptKeyBinding` and `MemberDeviceKeyBi
 
 Storage failures cross the wire as `InternalServerError`.
 
-## 3. Calls outside `blue.catbird.labyrinth.*`
+## 3. Calls outside `blue.catbird.partridge.*`
 
 - `blue.catbird.chat.getConversationState` gives the pinned `sequencerDid`, production conversation Space/generation and sequenced account deletions. It may fill an empty Space pin but never replace one. It does not replace durable receipt-key history or per-device peer epoch pins.
 - Receipt/redaction verification resolves the exact `{sequencerDid}#mls-receipt-N` named by the signed object. Canonical positive-decimal `N`, `receipts_required`, authority and P-256 SEC1 bytes are durable conversation state; prior methods survive rotation/current-document removal and IDs are never reused.
