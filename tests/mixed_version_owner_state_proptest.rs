@@ -67,7 +67,7 @@ fn extract_epoch0_root(exported: &[u8]) -> [u8; 32] {
         *i += n;
         s
     };
-    assert_eq!(take(&mut i, 5), b"LBYS\x04");
+    assert_eq!(take(&mut i, 5), b"LBYS\x05");
     let did_len = u16::from_be_bytes(take(&mut i, 2).try_into().unwrap()) as usize;
     let _ = take(&mut i, did_len); // did
     let _ = take(&mut i, 32 + 32 + 96); // transportPub + deviceKey + storage

@@ -13,11 +13,11 @@
 //! the MEK cache. It does **not** hold unflushed batches: call
 //! [`Labyrinth::flush`] first.
 //!
-//! Encoding (version 4), all integers big-endian, strings and lists
+//! Encoding (version 5), all integers big-endian, strings and lists
 //! length-prefixed, no trailing bytes:
 //!
 //! ```text
-//! "LBYS" 0x04            (clean-slate state; earlier versions rejected)
+//! "LBYS" 0x05            (0x04 with bindings for a staged reader rollout)
 //! did                      str16
 //! transportPub             32
 //! deviceKey                32
@@ -37,6 +37,7 @@
 //! receipts u32 × (threadId str16, authority str16,
 //!                 u32 × (verificationMethod str16, SEC1 key blob16))
 //! writerFloors u32 × (space str16, author str16, rev str16)
+//! ownerStateFloors u32 × (collection str16, logicalId str16, version u64)
 //! receiptKeyBindings u32 × (threadId str16, u32 × (...))
 //! memberDeviceBindings u32 × (threadId str16, u32 × (...))
 //! meks     u32 × (threadId str16, u32 × (secret 32, rosterHash 32, provenance))
@@ -62,7 +63,8 @@ use crate::{Error, Result};
 
 const MAGIC: &[u8; 4] = b"LBYS";
 /// Version byte of the clean-slate state encoding.
-pub const STATE_VERSION: u8 = 0x04;
+pub const STATE_VERSION: u8 = 0x05;
+const LEGACY_VERSION: u8 = 0x04;
 
 /// Serializable bundle of per-thread offline receipt and device key bindings
 /// persisted in encrypted mailbox metadata (`CB-44`).
@@ -205,20 +207,41 @@ impl<'a> R<'a> {
 impl Labyrinth {
     /// Serialize this client's state (see the module docs). The bytes are
     /// secret: keep them in the keychain or SQLCipher only.
+    /// A vault shared with a binding-aware v4 reader can opt in to that
+    /// layout via [`StateSink`](super::StateSink). Otherwise this writes v5.
     pub fn export_state(&self) -> Result<Zeroizing<Vec<u8>>> {
+        if self
+            .state_sink
+            .as_ref()
+            .is_some_and(|sink| sink.requires_v4_with_bindings())
+        {
+            return self.export_state_v4_with_bindings();
+        }
+        self.encode_state(STATE_VERSION)
+    }
+
+    /// For staged client upgrades, emit the exact binding-aware v4 layout.
+    /// This retains both binding tables so a rollback to a binding-aware
+    /// reader preserves offline proofs. As for `export_state`, keep the
+    /// result only in protected storage. Never emit an ambiguous v4 payload.
+    pub fn export_state_v4_with_bindings(&self) -> Result<Zeroizing<Vec<u8>>> {
+        self.encode_state(LEGACY_VERSION)
+    }
+
+    fn encode_state(&self, version: u8) -> Result<Zeroizing<Vec<u8>>> {
         let mut measure = W { len: 0, buf: None };
-        self.write_state(&mut measure)?;
+        self.write_state(&mut measure, version)?;
         let mut w = W {
             len: 0,
             buf: Some(Zeroizing::new(Vec::with_capacity(measure.len))),
         };
-        self.write_state(&mut w)?;
+        self.write_state(&mut w, version)?;
         Ok(w.buf.expect("writing pass"))
     }
 
-    fn write_state(&self, w: &mut W) -> Result<()> {
+    fn write_state(&self, w: &mut W, version: u8) -> Result<()> {
         w.bytes(MAGIC);
-        w.u8(STATE_VERSION);
+        w.u8(version);
         w.str(&self.did)?;
         w.bytes(&self.transport.transport_public_key());
 
@@ -301,6 +324,7 @@ impl Labyrinth {
             w.str(logical_id)?;
             w.u64(ver);
         }
+        let tail_start = w.len;
         w.u32(self.receipt_key_bindings.len())?;
         for (thread, bindings) in &self.receipt_key_bindings {
             w.str(thread)?;
@@ -368,6 +392,15 @@ impl Labyrinth {
                 }
             }
         }
+        if version == LEGACY_VERSION
+            && let Some(bytes) = &w.buf
+        {
+            let tail = &bytes[tail_start..];
+            StateTail::parse(tail, true)?;
+            if StateTail::parse(tail, false).is_ok() {
+                return Err(Error::Malformed("ambiguous v4 state"));
+            }
+        }
         Ok(())
     }
 
@@ -388,7 +421,7 @@ impl Labyrinth {
             return Err(Error::Malformed("not a labyrinth client state"));
         }
         let version = r.u8()?;
-        if version != STATE_VERSION {
+        if !matches!(version, LEGACY_VERSION | STATE_VERSION) {
             return Err(Error::Unsupported(version));
         }
         if r.str()? != did {
@@ -525,92 +558,11 @@ impl Labyrinth {
                 ));
             }
         }
-        let mut receipt_key_bindings = BTreeMap::new();
-        for _ in 0..r.count(2 + 4)? {
-            let thread = r.str()?;
-            let mut list = Vec::new();
-            for _ in 0..r.count(2 + 2 + 2 + 2 + 8 + 1 + 2 + 8)? {
-                let sequencer_did = r.str()?;
-                let key_id = r.str()?;
-                let alg = r.str()?;
-                let public_key_sec1 = r.blob()?;
-                let min_epoch = r.u64()?;
-                let max_epoch = if r.bool()? { Some(r.u64()?) } else { None };
-                let group_context_anchor = r.blob()?;
-                let observed_at_ms = r.u64()?;
-                let b = labyrinth_protocol::SequencerReceiptKeyBinding {
-                    sequencer_did,
-                    key_id,
-                    alg,
-                    public_key_sec1,
-                    min_epoch,
-                    max_epoch,
-                    group_context_anchor,
-                    observed_at_ms,
-                };
-                b.validate()
-                    .map_err(|_| Error::Malformed("state receipt key binding"))?;
-                list.push(b);
-            }
-            if thread.is_empty() || receipt_key_bindings.insert(thread, list).is_some() {
-                return Err(Error::Malformed(
-                    "duplicate state receipt key binding thread",
-                ));
-            }
-        }
-        let mut member_device_bindings = BTreeMap::new();
-        for _ in 0..r.count(2 + 4)? {
-            let thread = r.str()?;
-            let mut list = Vec::new();
-            for _ in 0..r.count(2 + 2 + 32 + 8 + 1)? {
-                let account_did = r.str()?;
-                let device_id = r.str()?;
-                let signing_public_key = r.arr::<32>()?;
-                let joined_seq = r.u64()?;
-                let removed_seq = if r.bool()? { Some(r.u64()?) } else { None };
-                let b = labyrinth_protocol::MemberDeviceKeyBinding {
-                    account_did,
-                    device_id,
-                    signing_public_key,
-                    joined_seq,
-                    removed_seq,
-                };
-                b.validate()
-                    .map_err(|_| Error::Malformed("state member device binding"))?;
-                list.push(b);
-            }
-            if thread.is_empty() || member_device_bindings.insert(thread, list).is_some() {
-                return Err(Error::Malformed(
-                    "duplicate state member device binding thread",
-                ));
-            }
-        }
-        let mut meks = BTreeMap::new();
-        for _ in 0..r.count(2 + 4)? {
-            let thread = r.str()?;
-            let mut list = Vec::new();
-            for _ in 0..r.count(65)? {
-                let secret = r.secret()?;
-                let roster_hash = r.arr()?;
-                let provenance = match r.u8()? {
-                    0 => MekProvenance::Unsent,
-                    1 => MekProvenance::Labyrinth {
-                        sender_did: r.str()?,
-                        sender_epoch_head: r.arr()?,
-                    },
-                    2 => MekProvenance::Transport {
-                        transport_pub: r.arr()?,
-                        created_here: r.bool()?,
-                    },
-                    _ => return Err(Error::Malformed("state MEK provenance")),
-                };
-                list.push(Mek::from_secret(secret, roster_hash, provenance));
-            }
-            meks.insert(thread, list);
-        }
-        if !r.0.is_empty() {
-            return Err(Error::Malformed("trailing bytes after state"));
-        }
+        let StateTail {
+            receipt_key_bindings,
+            member_device_bindings,
+            meks,
+        } = StateTail::read(r.0, version)?;
 
         let mut me = Self::assemble(did, device, transport, b, epochs)?;
         if me.latest != latest {
@@ -708,5 +660,130 @@ impl Labyrinth {
         me.member_device_bindings = member_device_bindings;
         me.meks = meks;
         Ok(me)
+    }
+}
+
+/// Only the suffix changed in CB-44. Neither the prefix nor any identity,
+/// epoch, revocation, trust or rollback check is retried during migration.
+#[derive(Default)]
+struct StateTail {
+    receipt_key_bindings: BTreeMap<String, Vec<labyrinth_protocol::SequencerReceiptKeyBinding>>,
+    member_device_bindings: BTreeMap<String, Vec<labyrinth_protocol::MemberDeviceKeyBinding>>,
+    meks: BTreeMap<String, Vec<Mek>>,
+}
+
+impl StateTail {
+    fn read(bytes: &[u8], version: u8) -> Result<Self> {
+        let with_bindings = Self::parse(bytes, true);
+        if version != LEGACY_VERSION {
+            return with_bindings;
+        }
+
+        // CB-44 shipped two additional tables without changing the version
+        // byte. Accept only a complete, unambiguous decode of the authenticated
+        // vault value. Never discard a broken suffix or pad missing counts.
+        match (with_bindings, Self::parse(bytes, false)) {
+            (Ok(tail), Err(_)) | (Err(_), Ok(tail)) => Ok(tail),
+            (Ok(_), Ok(_)) => Err(Error::Malformed("ambiguous v4 state")),
+            (Err(error), Err(_)) => Err(error),
+        }
+    }
+
+    fn parse(bytes: &[u8], with_bindings: bool) -> Result<Self> {
+        let mut r = R(bytes);
+        let mut tail = Self::default();
+        if with_bindings {
+            tail.read_bindings(&mut r)?;
+        }
+        for _ in 0..r.count(2 + 4)? {
+            let thread = r.str()?;
+            let mut list = Vec::new();
+            for _ in 0..r.count(65)? {
+                let secret = r.secret()?;
+                let roster_hash = r.arr()?;
+                let provenance = match r.u8()? {
+                    0 => MekProvenance::Unsent,
+                    1 => MekProvenance::Labyrinth {
+                        sender_did: r.str()?,
+                        sender_epoch_head: r.arr()?,
+                    },
+                    2 => MekProvenance::Transport {
+                        transport_pub: r.arr()?,
+                        created_here: r.bool()?,
+                    },
+                    _ => return Err(Error::Malformed("state MEK provenance")),
+                };
+                list.push(Mek::from_secret(secret, roster_hash, provenance));
+            }
+            if thread.is_empty() || tail.meks.insert(thread, list).is_some() {
+                return Err(Error::Malformed("empty or duplicate state MEK thread"));
+            }
+        }
+        if !r.0.is_empty() {
+            return Err(Error::Malformed("trailing bytes after state"));
+        }
+        Ok(tail)
+    }
+
+    fn read_bindings(&mut self, r: &mut R<'_>) -> Result<()> {
+        for _ in 0..r.count(2 + 4)? {
+            let thread = r.str()?;
+            let mut list = Vec::new();
+            for _ in 0..r.count(2 + 2 + 2 + 2 + 8 + 1 + 2 + 8)? {
+                let sequencer_did = r.str()?;
+                let key_id = r.str()?;
+                let alg = r.str()?;
+                let public_key_sec1 = r.blob()?;
+                let min_epoch = r.u64()?;
+                let max_epoch = if r.bool()? { Some(r.u64()?) } else { None };
+                let group_context_anchor = r.blob()?;
+                let observed_at_ms = r.u64()?;
+                let b = labyrinth_protocol::SequencerReceiptKeyBinding {
+                    sequencer_did,
+                    key_id,
+                    alg,
+                    public_key_sec1,
+                    min_epoch,
+                    max_epoch,
+                    group_context_anchor,
+                    observed_at_ms,
+                };
+                b.validate()
+                    .map_err(|_| Error::Malformed("state receipt key binding"))?;
+                list.push(b);
+            }
+            if thread.is_empty() || self.receipt_key_bindings.insert(thread, list).is_some() {
+                return Err(Error::Malformed(
+                    "duplicate state receipt key binding thread",
+                ));
+            }
+        }
+        for _ in 0..r.count(2 + 4)? {
+            let thread = r.str()?;
+            let mut list = Vec::new();
+            for _ in 0..r.count(2 + 2 + 32 + 8 + 1)? {
+                let account_did = r.str()?;
+                let device_id = r.str()?;
+                let signing_public_key = r.arr::<32>()?;
+                let joined_seq = r.u64()?;
+                let removed_seq = if r.bool()? { Some(r.u64()?) } else { None };
+                let b = labyrinth_protocol::MemberDeviceKeyBinding {
+                    account_did,
+                    device_id,
+                    signing_public_key,
+                    joined_seq,
+                    removed_seq,
+                };
+                b.validate()
+                    .map_err(|_| Error::Malformed("state member device binding"))?;
+                list.push(b);
+            }
+            if thread.is_empty() || self.member_device_bindings.insert(thread, list).is_some() {
+                return Err(Error::Malformed(
+                    "duplicate state member device binding thread",
+                ));
+            }
+        }
+        Ok(())
     }
 }
