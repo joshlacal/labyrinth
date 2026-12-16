@@ -16,9 +16,9 @@ env:
   CARGO_TERM_COLOR: always
   CMAKE_POLICY_VERSION_MINIMUM: '3.5'
   PETREL_REV: 75784f9d7a3b1219fb97143b9fca90e3ca1985f4
-  CATBIRD_ATPROTO_REV: 4eda55e2df18f7f34a5513bfc2b5fcda632a8d64
-  PETREL_CATBIRD_REV: 94d8f75fcaf0f37b073752a670e58a9f3bc1af75
-  CATBIRD_MLS_REV: 2850779e2335e88d0c56fb0f2cc727da82e7eed9
+  CATBIRD_ATPROTO_REV: 87b4f8b05461f13836b06b796ffc4b42971e6a71
+  PETREL_CATBIRD_REV: 619743d72809d85a1a95cb99f984430582d9da20
+  CATBIRD_MLS_REV: a179c796c757301f171f4a557f22b2c8865ff4c4
 
 jobs:
   kani:
@@ -68,21 +68,40 @@ jobs:
           set -euo pipefail
           cargo install --locked kani-verifier --version 0.68.0
           cargo kani setup
-      - name: Run Labyrinth Kani CBMC proofs
+      - name: Run Labyrinth Kani CBMC proofs sequentially
         working-directory: catbird-mls
         run: |
           set -euo pipefail
-          cargo kani --manifest-path Cargo.toml \
-            -Z unstable-options -Z stubbing \
-            --harness-timeout 600s \
-            --lib \
-            --harness kani_gf32_ \
-            --harness kani_pad \
-            --harness kani_unpad \
-            --harness kani_i13_ \
-            --harness kani_circle_owner_state_ \
-            --harness kani_epoch_and_send_counter_overflow_bounds \
-            --cbmc-args --object-bits 16
+          harnesses="$(python3 - <<'PY'
+          import re
+          with open("src/kani_proofs.rs", "r", encoding="utf-8") as fh:
+              src = fh.read()
+          prefixes = (
+              "kani_gf32_",
+              "kani_pad",
+              "kani_unpad",
+              "kani_i13_",
+              "kani_circle_owner_state_",
+              "kani_epoch_and_send_counter_overflow_bounds",
+          )
+          names = []
+          for m in re.finditer(r"(?:pub\s+)?fn\s+(kani_[A-Za-z0-9_]+)\s*\(", src):
+              name = m.group(1)
+              if name.startswith(prefixes) and name not in names:
+                  names.append(name)
+          assert names, "no matching labyrinth Kani harnesses found"
+          print(" ".join(names))
+          PY
+          )"
+          for h in ${harnesses}; do
+            echo "=== Running Kani harness: ${h} ==="
+            cargo kani --manifest-path Cargo.toml \
+              -Z unstable-options -Z stubbing \
+              --harness-timeout 600s \
+              --lib \
+              --harness "${h}" \
+              --cbmc-args --object-bits 16
+          done
 
   miri:
     name: Miri strict provenance & aliasing
@@ -167,8 +186,9 @@ jobs:
         with:
           workspaces: labyrinth
           shared-key: mutants
-      - name: Install cargo-mutants
-        run: cargo install --locked cargo-mutants --version 27.1.0
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2
+        with:
+          tool: cargo-mutants@27.1.0
       - name: Run cargo-mutants sweep and enforce 0 missed/timeout
         working-directory: labyrinth
         run: |
