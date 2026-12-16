@@ -112,7 +112,7 @@ See [Deletion](../overview/deletion.md) for the limits.
 
 | Error | Meaning | What to do |
 |---|---|---|
-| `DirectoryIncomplete`, `DirectoryFork` | The PDS and mls-ds disagree on a peer's epoch head | Don't archive to that peer; retry later. A persistent fork is worth surfacing. |
+| `DirectoryIncomplete`, `DirectoryFork` | The public PDS (`blue.catbird.partridge.mailboxKeys`) and `#labyrinth_witness` disagree on a peer's epoch head | Don't archive to that peer; retry later. A persistent fork is worth surfacing. |
 | `EpochRollback` | A directory served an older head than this device pinned | Treat as an attack or a stale cache; don't accept it. |
 | `EpochSquatted { seq, reason }` | A record blocks the next epoch number | Call `clear_squatted_epoch` from an active device if the reason allows. |
 | `MemberTampered`, `Unattested` | A rotation audit failed | Stop and surface the error. |
