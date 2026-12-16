@@ -207,7 +207,16 @@ impl<'a> R<'a> {
 impl Labyrinth {
     /// Serialize this client's state (see the module docs). The bytes are
     /// secret: keep them in the keychain or SQLCipher only.
+    /// A vault shared with a binding-aware v4 reader can opt in to that
+    /// layout via [`StateSink`](super::StateSink). Otherwise this writes v5.
     pub fn export_state(&self) -> Result<Zeroizing<Vec<u8>>> {
+        if self
+            .state_sink
+            .as_ref()
+            .is_some_and(|sink| sink.requires_v4_with_bindings())
+        {
+            return self.export_state_v4_with_bindings();
+        }
         self.encode_state(STATE_VERSION)
     }
 

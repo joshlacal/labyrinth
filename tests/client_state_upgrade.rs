@@ -4,9 +4,30 @@
 mod net;
 
 use futures::executor::block_on;
-use labyrinth::client::Labyrinth;
+use labyrinth::client::{Labyrinth, StateSink};
 use labyrinth::store::memory::MemoryBackend;
 use net::*;
+use std::sync::{Arc, Mutex};
+use zeroize::Zeroizing;
+
+struct Checkpoints {
+    compat: bool,
+    states: Arc<Mutex<Vec<Zeroizing<Vec<u8>>>>>,
+}
+
+impl StateSink for Checkpoints {
+    fn requires_v4_with_bindings(&self) -> bool {
+        self.compat
+    }
+
+    fn save_state(&self, bytes: &[u8]) -> labyrinth::Result<()> {
+        self.states
+            .lock()
+            .unwrap()
+            .push(Zeroizing::new(bytes.to_vec()));
+        Ok(())
+    }
+}
 
 fn restore(bytes: &[u8], net: &MemoryBackend, clock: &TestClock) -> labyrinth::Result<Labyrinth> {
     block_on(Labyrinth::from_state(
@@ -15,6 +36,44 @@ fn restore(bytes: &[u8], net: &MemoryBackend, clock: &TestClock) -> labyrinth::R
         Box::new(signer(1)),
         backends(net, clock, A),
     ))
+}
+
+#[test]
+fn every_checkpoint_uses_the_attached_vault_format() {
+    for compat in [false, true] {
+        let net = MemoryBackend::new();
+        let clock = TestClock::default();
+        let states = Arc::new(Mutex::new(Vec::new()));
+        let mut alice = init(&net, &clock, A, 1).with_state_sink(Box::new(Checkpoints {
+            compat,
+            states: Arc::clone(&states),
+        }));
+        for joined_seq in [1, 2] {
+            alice
+                .register_member_device_binding(
+                    T,
+                    labyrinth_protocol::MemberDeviceKeyBinding {
+                        account_did: A.to_owned(),
+                        device_id: "local".to_owned(),
+                        signing_public_key: tpub(1),
+                        joined_seq,
+                        removed_seq: Some(joined_seq + 1),
+                    },
+                )
+                .unwrap();
+            let saved = states.lock().unwrap();
+            assert_eq!(saved.len(), joined_seq as usize);
+            let bytes = saved.last().unwrap();
+            assert_eq!(bytes[4], if compat { 4 } else { 5 });
+            assert!(*bytes == alice.export_state().unwrap());
+            let resumed = restore(bytes, &net, &clock).unwrap();
+            assert_eq!(
+                resumed.export_thread_bindings(T),
+                alice.export_thread_bindings(T)
+            );
+            assert_eq!(resumed.export_state().unwrap()[4], 5);
+        }
+    }
 }
 
 #[test]

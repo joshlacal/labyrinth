@@ -387,3 +387,7 @@ Reversible until: release cutover. Override by: reverting `CB-44`–`CB-48` acro
 ## 2026-12-15 · CB-30 · Version the CB-44 client-state extension
 
 The backup client added two binding tables to a layout already shipped as LBYS v4. Healthy devices written before that change could fail to open with “state truncated.” The provisional reader validates the complete v4 suffix under both grammars and requires exactly one match. Newly persisted state uses v5 with mandatory tables. No mailbox migration, session replacement, or queue reset is required. A truncation indistinguishable from a complete older v4 record must be caught by the authenticated vault, as both historical encodings used the same version. All apps or extensions sharing a vault must use the updated reader before a v5 write. Reversible before release by changing the writer and migration tests together. Any future rollback must retain v5 read support.
+
+## 2026-12-16 · CB-30 · Keep immediate checkpoints compatible with the selected reader
+
+A device can stop between a key change and the final session save. The staged iOS writer must therefore persist both writes in the same format. A vault can now request binding-aware v4 for every export through its state sink. Each v4 write retains the proof tables and rejects ambiguous encodings. Other vaults continue to write v5. This choice is provisional until all readers sharing the vault understand v5. At that point the native client can drop its v4 opt-in.

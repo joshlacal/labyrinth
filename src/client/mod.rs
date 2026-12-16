@@ -88,6 +88,12 @@ pub trait Clock: MaybeSend + MaybeSync {
 /// state mutates, closing the crash window between security state/key mutation
 /// and caller-side `export_state()` persistence (`[CB-30]`).
 pub trait StateSink: MaybeSend + MaybeSync {
+    /// Opt this vault into the binding-aware v4 layout during a staged rollout.
+    /// The choice applies to both immediate checkpoints and explicit exports.
+    fn requires_v4_with_bindings(&self) -> bool {
+        false
+    }
+
     fn save_state(&self, exported_state: &[u8]) -> Result<()>;
 }
 
