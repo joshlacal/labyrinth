@@ -48,7 +48,7 @@ python3 tests/check_recovery_code_v3_vectors.py
 
 ### Tier-2 Verification (`.github/workflows/verification-deep.yml`)
 
-- **Stateful & mixed-version proptests:** `PROPTEST_CASES=2000 cargo test --locked --test proptest_owner_state_machine --test mixed_version_owner_state_proptest --test mutants_owner_state_killers`
+- **Stateful & mixed-version proptests:** `PROPTEST_CASES=2000 CARGO_PROFILE_DEV_OPT_LEVEL=3 cargo test --locked --test proptest_owner_state_machine --test mixed_version_owner_state_proptest --test mutants_owner_state_killers`
 - **Quint ITF replay:** `cargo test --release --test quint_itf_replay` (`tests/fixtures/labyrinth_backup.itf.json`, `labyrinth_circles.itf.json`)
 - **Miri (`nightly-2026-08-21`):** strict-provenance checks across `client::owner_state`, `padding`, `aead::dndk_gcm`, `otc`, `recovery_code`, and `labyrinth-protocol` `archive_commitment`.
 - **`cargo-mutants` (`27.1.0`):** `cargo mutants --in-place` (enforces 0 missed and 0 timeout mutants).
