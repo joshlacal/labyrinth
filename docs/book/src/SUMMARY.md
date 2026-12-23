@@ -22,7 +22,7 @@
 
 - [Protocol profile (SPEC)](reference/SPEC.md)
 - [Conversation history in Spaces](reference/SPACE_CONVERSATIONS.md)
-- [mls-ds contract](reference/MLSDS_BACKEND.md)
+- [Decoupled service contracts](reference/MLSDS_BACKEND.md)
 - [Decision log](reference/DECISIONS.md)
 - [API reference (rustdoc)](reference/api.md)
 - [Glossary](reference/glossary.md)

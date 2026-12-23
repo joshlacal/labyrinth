@@ -17,8 +17,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  PETREL_REV: 75784f9d7a3b1219fb97143b9fca90e3ca1985f4
-  CATBIRD_ATPROTO_REV: 87b4f8b05461f13836b06b796ffc4b42971e6a71
+  PETREL_REV: bda23aaafbfed16454bc1f70c389302b42d8d1ae
+  CATBIRD_ATPROTO_REV: a6ab4f711d22f492602930ec107bb8936f7fd9ab
 
 jobs:
   rust:
@@ -37,11 +37,11 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets --all-features -- -D warnings
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test --release
-      - run: cargo test --release --all-features
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace --release
+      - run: cargo test --workspace --release --all-features
 
   mutants-pr-diff:
     name: cargo-mutants PR diff gate

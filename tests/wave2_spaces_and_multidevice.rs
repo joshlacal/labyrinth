@@ -653,7 +653,7 @@ fn persisted_writer_revision_floor_rejects_rollback_across_restart() {
     block_on(bob.archive_outgoing(THREAD, &roster_b, "b2", 3_010, b"second")).unwrap();
     block_on(bob.flush()).unwrap();
 
-    // Alice loads the thread, observing and checkpointing Bob's repoRev floor into LBYS v4.
+    // Alice loads the thread, observing and checkpointing Bob's repoRev floor into LBYS.
     let hist = block_on(alice.load_thread(THREAD, TimeRange::ALL)).unwrap();
     assert_eq!(hist.messages.len(), 2);
     let conv_uri = h.conv_space.to_string();
