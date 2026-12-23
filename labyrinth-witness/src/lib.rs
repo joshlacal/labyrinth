@@ -20,8 +20,8 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_S
 use chrono::{SecondsFormat, Utc};
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use labyrinth_protocol::{
-    EpochPublicHeader, ProtocolError, RecoveryCustodianBinding, transcripts::push_len_prefixed,
-    verify_epoch_public_chain,
+    EpochPublicHeader, ProtocolError, RecoveryCustodianBinding, limits::MAX_EPOCH_NUMBER,
+    transcripts::push_len_prefixed, verify_epoch_public_chain,
 };
 use labyrinth_service_auth::{CallerAuth, CallerAuthError, ServiceAuthKeyResolver};
 use rand::RngCore as _;
@@ -32,7 +32,6 @@ use tokio::sync::oneshot;
 
 pub const WITNESS_EPOCH_DOMAIN_V1: &[u8] = b"CATBIRD-LABYRINTH-WITNESS-EPOCH-V1\0";
 pub const WITNESS_CUSTODIAN_DOMAIN_V1: &[u8] = b"CATBIRD-LABYRINTH-WITNESS-CUSTODIAN-V1\0";
-const MAX_EPOCH_NUMBER: u64 = 1 << 40;
 const MAX_CHAIN_HEADERS: usize = 1024;
 
 /// This service's id in its DID document. A token names the bare DID or `did#id`.
@@ -187,6 +186,11 @@ fn fixed<const N: usize>(bytes: &[u8], field: &str) -> Result<[u8; N]> {
     bytes
         .try_into()
         .map_err(|_| WitnessError::invalid(format!("{field} must be {N} bytes")))
+}
+
+/// Converts to SQLite's signed integer. A plain cast would turn 2^63 and above negative.
+fn sql_integer(value: u64, field: &str) -> Result<i64> {
+    i64::try_from(value).map_err(|_| WitnessError::invalid(format!("{field} exceeds 2^63 - 1")))
 }
 
 impl EpochPublicWire {
@@ -642,6 +646,11 @@ struct PublishEpochHeadIn {
     promotion_sig: Option<AtBytes>,
 }
 
+/// The witness trusts a verified account token alone and keeps no device list, so someone holding
+/// the account's sign-in session can purge the account's key history, register first keys and
+/// publish a custodian binding. The 72-hour rule in `blue.catbird.partridge.purgeMailbox.json` is
+/// enforced by the delivery service and not by the witness. `promotionSig` is accepted but not
+/// verified by the witness.
 async fn publish_epoch_head(
     State(state): State<Arc<WitnessState>>,
     headers: HeaderMap,
@@ -669,7 +678,7 @@ async fn publish_epoch_head(
         .query_row(
             "SELECT epoch_public_json, witness_sig, received_at FROM epoch_heads
              WHERE did = ?1 AND epoch_number = ?2",
-            params![&did, header.seq as i64],
+            params![&did, sql_integer(header.seq, "epochNumber")?],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
@@ -772,7 +781,7 @@ async fn publish_epoch_head(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             &did,
-            header.seq as i64,
+            sql_integer(header.seq, "epochNumber")?,
             header.head.as_slice(),
             header.prev_head.as_ref().map(|h| h.as_slice()),
             &epoch_json,
@@ -868,7 +877,7 @@ async fn get_epoch_head(
             .query_row(
                 "SELECT epoch_number, epoch_public_json, witness_sig, received_at
                  FROM epoch_heads WHERE did = ?1 AND epoch_number = ?2",
-                params![did, n as i64],
+                params![did, sql_integer(n, "epochNumber")?],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?,
@@ -934,6 +943,11 @@ struct PurgeMailboxIn {
     did: Option<String>,
 }
 
+/// The witness trusts a verified account token alone and keeps no device list, so someone holding
+/// the account's sign-in session can purge the account's key history, register first keys and
+/// publish a custodian binding. The 72-hour rule in `blue.catbird.partridge.purgeMailbox.json` is
+/// enforced by the delivery service and not by the witness. `promotionSig` is accepted but not
+/// verified by the witness.
 async fn purge_mailbox(
     State(state): State<Arc<WitnessState>>,
     headers: HeaderMap,
@@ -1010,6 +1024,8 @@ async fn publish_custodian_binding(
     };
     require_own_account(&did, Some(&binding.account_did))?;
     binding.validate_structure().map_err(map_protocol_err)?;
+    let share_generation = sql_integer(binding.share_generation, "share_generation")?;
+    let epoch_number = sql_integer(binding.epoch_number, "epoch_number")?;
     let received_at = now_rfc3339();
     let binding_json = serde_json::to_string(&binding).map_err(|_| WitnessError::internal())?;
 
@@ -1020,7 +1036,7 @@ async fn publish_custodian_binding(
         .query_row(
             "SELECT attestation_pubkey FROM epoch_heads
              WHERE did = ?1 AND epoch_number = ?2",
-            params![&binding.account_did, binding.epoch_number as i64],
+            params![&binding.account_did, epoch_number],
             |row| row.get(0),
         )
         .optional()?;
@@ -1068,6 +1084,20 @@ async fn publish_custodian_binding(
         None
     };
 
+    // Only the newest epoch's key may name a custodian, so replacing a key withdraws its say.
+    // This follows the retry branch above, so repeating a recorded binding still succeeds.
+    let latest_epoch: i64 = tx.query_row(
+        "SELECT MAX(epoch_number) FROM epoch_heads WHERE did = ?1",
+        params![&binding.account_did],
+        |row| row.get(0),
+    )?;
+    if epoch_number < latest_epoch {
+        return Err(WitnessError::conflict(
+            "StaleEpoch",
+            format!("epoch {epoch_number} was superseded by epoch {latest_epoch}"),
+        ));
+    }
+
     RecoveryCustodianBinding::validate_transition(prev.as_ref(), &binding)
         .map_err(map_protocol_err)?;
 
@@ -1079,10 +1109,10 @@ async fn publish_custodian_binding(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             &binding.account_did,
-            binding.share_generation as i64,
+            share_generation,
             &binding.custodian_did,
             binding.prev_custodian_did.as_deref(),
-            binding.epoch_number as i64,
+            epoch_number,
             &binding.signer_device_id,
             binding.signature.as_slice(),
             &binding_json,
@@ -1143,6 +1173,7 @@ mod caller_auth_tests;
 
 #[cfg(test)]
 mod tests {
+    use super::caller_auth_tests::{Fixture, VICTIM_DID};
     use super::*;
     use curve25519_dalek::{
         edwards::EdwardsPoint,
@@ -1524,5 +1555,112 @@ mod tests {
         assert_eq!(restart_res.status(), StatusCode::OK);
 
         server.shutdown().await;
+    }
+
+    fn victim_binding(generation: u64, epoch_number: u64) -> RecoveryCustodianBinding {
+        RecoveryCustodianBinding {
+            account_did: VICTIM_DID.to_owned(),
+            custodian_did: format!("did:web:rec{generation}.catbird.blue"),
+            share_generation: generation,
+            prev_custodian_did: None,
+            epoch_number,
+            signer_device_id: "dev-1".to_owned(),
+            signature: Vec::new(),
+        }
+    }
+
+    /// Publishes with the victim's own token.
+    async fn publish(fixture: &Fixture, nsid: &str, body: Value) -> (u16, Value) {
+        let headers = fixture.token(&fixture.victim, nsid);
+        fixture.send(nsid, body, &headers).await
+    }
+
+    #[tokio::test]
+    async fn custodian_binding_generation_above_i64_rejected() {
+        let device = SigningKey::from_bytes(&[0x44; 32]);
+        let fixture = Fixture::with_victim_epoch(&device).await;
+        let mut first = victim_binding(1, 0);
+        first.sign(&device).unwrap();
+        let (status, body) = publish(
+            &fixture,
+            PUBLISH_CUSTODIAN_BINDING,
+            json!({ "binding": first }),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let before = fixture.snapshot();
+
+        // Signed by hand, because `sign` is allowed to refuse a binding this large.
+        let mut huge = victim_binding(1 << 63, 0);
+        huge.prev_custodian_did = Some(first.custodian_did.clone());
+        huge.signature = device
+            .sign(&huge.canonical_signable_bytes())
+            .to_bytes()
+            .to_vec();
+        let (status, body) = publish(
+            &fixture,
+            PUBLISH_CUSTODIAN_BINDING,
+            json!({ "binding": huge }),
+        )
+        .await;
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(body["error"], "InvalidEpochChain");
+        assert_eq!(fixture.snapshot(), before);
+    }
+
+    #[tokio::test]
+    async fn custodian_binding_from_superseded_epoch_rejected() {
+        let old_device = SigningKey::from_bytes(&[0x44; 32]);
+        let new_device = SigningKey::from_bytes(&[0x55; 32]);
+        let fixture = Fixture::with_victim_epoch(&old_device).await;
+        let mut first = victim_binding(1, 0);
+        first.sign(&old_device).unwrap();
+        let first = json!({ "binding": first });
+        let (status, accepted) = publish(&fixture, PUBLISH_CUSTODIAN_BINDING, first.clone()).await;
+        assert_eq!(status, 200, "{accepted}");
+
+        let (_, head, signing_key) = make_epoch_wire(VICTIM_DID, 0, &old_device, None, None, 10);
+        let (epoch, _, _) = make_epoch_wire(
+            VICTIM_DID,
+            1,
+            &new_device,
+            Some(head),
+            Some(&signing_key),
+            20,
+        );
+        let (status, body) = publish(&fixture, PUBLISH_EPOCH_HEAD, json!({ "epoch": epoch })).await;
+        assert_eq!(status, 200, "{body}");
+        let before = fixture.snapshot();
+
+        let mut second = victim_binding(2, 0);
+        second.prev_custodian_did = Some("did:web:rec1.catbird.blue".to_owned());
+        second.sign(&old_device).unwrap();
+        let (status, body) = publish(
+            &fixture,
+            PUBLISH_CUSTODIAN_BINDING,
+            json!({ "binding": second }),
+        )
+        .await;
+        assert_eq!(
+            (status, &body["error"]),
+            (409, &json!("StaleEpoch")),
+            "{body}"
+        );
+        assert_eq!(fixture.snapshot(), before);
+
+        // A retry of the binding that is already recorded changes nothing and still succeeds.
+        let retry = publish(&fixture, PUBLISH_CUSTODIAN_BINDING, first).await;
+        assert_eq!(retry, (200, accepted));
+
+        // The current epoch's key is accepted.
+        second.epoch_number = 1;
+        second.sign(&new_device).unwrap();
+        let (status, body) = publish(
+            &fixture,
+            PUBLISH_CUSTODIAN_BINDING,
+            json!({ "binding": second }),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
     }
 }

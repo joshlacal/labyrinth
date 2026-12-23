@@ -68,8 +68,8 @@ These routes stay public: `/.well-known/did.json` on both services, `getRecovery
 
 Limits:
 
-- **A PDS session is enough to act for its account.** Anyone who holds the account's PDS session, or its signing key, can obtain these tokens. On the recovery service they can store, list and delete shares; releasing a share also needs the fetch token. On the witness they can purge the account's epoch history, register its first keys and publish a custodian binding, and `promotionSig` is accepted but not verified. Do not treat the witness as a source of account keys.
-- **No device-signed claim is checked.** The services have no table of an account's devices. Adding one is a separate decision.
+- **A PDS session is enough to act for its account.** Anyone who holds the account's PDS session, or its signing key, can obtain these tokens. On the recovery service they can store, list and delete shares; releasing a share also needs the fetch token. On the witness they can purge the account's epoch history, register its first keys and publish a custodian binding, and `promotionSig` is accepted but not verified. Do not treat the witness as a source of account keys. See [the witness trust limit](labyrinth-witness/README.md#trust-limit).
+- **No device-signed claim is checked.** The services have no table of an account's devices. Device claims are planned after launch.
 - **Run each service as a single instance.** Used tokens are remembered in process memory. A second instance would accept a token the first has already seen, and a token used just before a restart can be replayed until it expires (at most 120 seconds plus 5 seconds of clock skew).
 - **A replaced signing key can work for up to 5 more minutes**, because fetched keys are cached for that long. An expired entry is never used, so an account whose DID document cannot be fetched is refused.
 

@@ -706,9 +706,28 @@ impl RecoveryState {
                 created_at TEXT NOT NULL,
                 last_fetched_at TEXT,
                 fetch_count INTEGER NOT NULL DEFAULT 0,
+                verify_count INTEGER NOT NULL DEFAULT 0,
+                last_verified_at TEXT,
                 PRIMARY KEY (did, vdevice_id)
             );",
         )?;
+
+        // `CREATE TABLE IF NOT EXISTS` leaves an older table as it was, so add what it lacks.
+        for (column, definition) in [
+            ("verify_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("last_verified_at", "TEXT"),
+        ] {
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM pragma_table_info('recovery_shares') WHERE name = ?1)",
+                params![column],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE recovery_shares ADD COLUMN {column} {definition}"
+                ))?;
+            }
+        }
 
         // Replay every external tombstone onto SQLite BEFORE serving any route.
         for (did, vid) in journal.entries.keys() {
@@ -1056,24 +1075,47 @@ async fn put_recovery_share(
         return Err(RecoveryError::invalid("mechanism must be code or passkey"));
     }
 
-    {
-        let tombstones = state
-            .tombstones
-            .lock()
-            .map_err(|_| RecoveryError::internal())?;
-        if tombstones.contains(&did, &vid) {
-            return Err(RecoveryError::conflict(
-                "RecoveryShareConflict",
-                "recovery share was deleted",
-            ));
-        }
-    }
+    refuse_tombstoned(&state, &did, &vid)?;
 
-    let (kek_id, nonce, ciphertext) = state.crypto.encrypt_share(&did, &vid, &share)?;
+    let created_at = store_share(&state, &did, &vid, &share, &verifier, &input.mechanism)?;
+    Ok(Json(json!({
+        "vdeviceId": AtBytes(vid.to_vec()),
+        "createdAt": created_at,
+    })))
+}
+
+fn refuse_tombstoned(state: &RecoveryState, did: &str, vid: &[u8; 16]) -> Result<()> {
+    let tombstones = state
+        .tombstones
+        .lock()
+        .map_err(|_| RecoveryError::internal())?;
+    if tombstones.contains(did, vid) {
+        return Err(RecoveryError::conflict(
+            "RecoveryShareConflict",
+            "recovery share was deleted",
+        ));
+    }
+    Ok(())
+}
+
+/// Encrypts and inserts one share, returning its creation time. Storing the same share again
+/// returns the original time.
+fn store_share(
+    state: &RecoveryState,
+    did: &str,
+    vid: &[u8; 16],
+    share: &[u8; 32],
+    verifier: &[u8; 32],
+    mechanism: &str,
+) -> Result<String> {
+    let (kek_id, nonce, ciphertext) = state.crypto.encrypt_share(did, vid, share)?;
     let now = now_rfc3339();
 
     let mut conn = state.db.lock().map_err(|_| RecoveryError::internal())?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // A delete may have finished since the caller's early check. Deletes write their tombstone
+    // while holding the database lock, so none can appear between this check and the insert.
+    refuse_tombstoned(state, did, vid)?;
     struct ExistingShareRow {
         verifier: Vec<u8>,
         ciphertext: Vec<u8>,
@@ -1086,7 +1128,7 @@ async fn put_recovery_share(
         .query_row(
             "SELECT fetch_verifier, encrypted_share, kek_key_id, nonce, mechanism, created_at
              FROM recovery_shares WHERE did = ?1 AND vdevice_id = ?2",
-            params![&did, vid.as_slice()],
+            params![did, vid.as_slice()],
             |row| {
                 Ok(ExistingShareRow {
                     verifier: row.get(0)?,
@@ -1103,15 +1145,12 @@ async fn put_recovery_share(
         let ex_share =
             state
                 .crypto
-                .decrypt_share(&did, &vid, &ex.kek_key_id, &ex.nonce, &ex.ciphertext)?;
-        let same_verifier = bool::from(ex.verifier.as_slice().ct_eq(&verifier));
+                .decrypt_share(did, vid, &ex.kek_key_id, &ex.nonce, &ex.ciphertext)?;
+        let same_verifier = bool::from(ex.verifier.as_slice().ct_eq(verifier));
         let same_share = bool::from(ex_share.as_slice().ct_eq(&share[..]));
-        if same_verifier && same_share && ex.mechanism == input.mechanism {
+        if same_verifier && same_share && ex.mechanism == mechanism {
             tx.commit()?;
-            return Ok(Json(json!({
-                "vdeviceId": AtBytes(vid.to_vec()),
-                "createdAt": ex.created_at,
-            })));
+            return Ok(ex.created_at);
         }
         return Err(RecoveryError::conflict(
             "RecoveryShareConflict",
@@ -1121,7 +1160,7 @@ async fn put_recovery_share(
 
     let count: i64 = tx.query_row(
         "SELECT COUNT(*) FROM recovery_shares WHERE did = ?1",
-        params![&did],
+        params![did],
         |row| row.get(0),
     )?;
     if count as usize >= MAX_SHARES_PER_DID {
@@ -1137,9 +1176,9 @@ async fn put_recovery_share(
             (did, vdevice_id, mechanism, fetch_verifier, kek_key_id, nonce, encrypted_share, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
-            &did,
+            did,
             vid.as_slice(),
-            &input.mechanism,
+            mechanism,
             verifier.as_slice(),
             &kek_id,
             nonce.as_slice(),
@@ -1149,10 +1188,7 @@ async fn put_recovery_share(
     )?;
     tx.commit()?;
 
-    Ok(Json(json!({
-        "vdeviceId": AtBytes(vid.to_vec()),
-        "createdAt": now,
-    })))
+    Ok(now)
 }
 
 #[derive(Deserialize)]
@@ -1262,13 +1298,15 @@ async fn get_recovery_share(
     let (enc, sealed) = seal_to_ephemeral_key(&did, &vid, recipient_key, &share)?;
 
     let now = now_rfc3339();
-    if input.purpose.as_deref() != Some("verify") {
-        tx.execute(
-            "UPDATE recovery_shares SET fetch_count = fetch_count + 1, last_fetched_at = ?3
-             WHERE did = ?1 AND vdevice_id = ?2",
-            params![&did, vid.as_slice(), &now],
-        )?;
-    }
+    // Both purposes release the share, so both must show in the owner's list.
+    let count_fetch = if input.purpose.as_deref() == Some("verify") {
+        "UPDATE recovery_shares SET verify_count = verify_count + 1, last_verified_at = ?3
+         WHERE did = ?1 AND vdevice_id = ?2"
+    } else {
+        "UPDATE recovery_shares SET fetch_count = fetch_count + 1, last_fetched_at = ?3
+         WHERE did = ?1 AND vdevice_id = ?2"
+    };
+    tx.execute(count_fetch, params![&did, vid.as_slice(), &now])?;
     tx.commit()?;
 
     // Re-check tombstone under lock before returning decrypted/sealed share.
@@ -1437,13 +1475,15 @@ async fn list_recovery_shares(
         .map(|c| hex::decode(c.trim()).map_err(|_| RecoveryError::invalid("invalid cursor")))
         .transpose()?;
 
+    // Database before tombstones, as in every other route: the opposite order can deadlock.
+    let conn = state.db.lock().map_err(|_| RecoveryError::internal())?;
     let tombstones = state
         .tombstones
         .lock()
         .map_err(|_| RecoveryError::internal())?;
-    let conn = state.db.lock().map_err(|_| RecoveryError::internal())?;
     let mut stmt = conn.prepare(
-        "SELECT vdevice_id, mechanism, created_at, fetch_count, last_fetched_at
+        "SELECT vdevice_id, mechanism, created_at, fetch_count, last_fetched_at,
+                verify_count, last_verified_at
          FROM recovery_shares
          WHERE did = ?1 AND (?2 IS NULL OR vdevice_id > ?2)
          ORDER BY vdevice_id ASC
@@ -1455,6 +1495,8 @@ async fn list_recovery_shares(
         created_at: String,
         fetch_count: i64,
         last_fetched_at: Option<String>,
+        verify_count: i64,
+        last_verified_at: Option<String>,
     }
     let rows: Vec<ListShareRow> = stmt
         .query_map(
@@ -1466,6 +1508,8 @@ async fn list_recovery_shares(
                     created_at: row.get(2)?,
                     fetch_count: row.get(3)?,
                     last_fetched_at: row.get(4)?,
+                    verify_count: row.get(5)?,
+                    last_verified_at: row.get(6)?,
                 })
             },
         )?
@@ -1494,9 +1538,13 @@ async fn list_recovery_shares(
             "mechanism": row.mechanism,
             "createdAt": row.created_at,
             "fetchCount": row.fetch_count,
+            "verifyCount": row.verify_count,
         });
         if let Some(last) = row.last_fetched_at {
             item["lastFetchedAt"] = json!(last);
+        }
+        if let Some(last) = row.last_verified_at {
+            item["lastVerifiedAt"] = json!(last);
         }
         shares.push(item);
     }
@@ -1513,6 +1561,7 @@ mod caller_auth_tests;
 
 #[cfg(test)]
 mod tests {
+    use super::caller_auth_tests::{Fixture, STORED_VID, VICTIM_DID};
     use super::*;
     use labyrinth_protocol::RecoveryTransitKeypair;
     use labyrinth_service_auth::test_support::TestCaller;
@@ -1767,5 +1816,109 @@ mod tests {
         assert!(locked.headers().contains_key(RETRY_AFTER));
 
         restarted.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn put_after_tombstone_inside_lock_is_refused() {
+        let fixture = Fixture::new().await;
+        let vid = [0x34; 16];
+        fixture
+            .state
+            .tombstones
+            .lock()
+            .unwrap()
+            .record_and_fsync(VICTIM_DID, &vid, "2026-12-22T00:00:00.000Z")
+            .unwrap();
+        let before = fixture.snapshot();
+
+        // Calling the insert step directly stands for a store that passed the early tombstone
+        // check just before a delete of the same share wrote its tombstone.
+        let stored = store_share(
+            &fixture.state,
+            VICTIM_DID,
+            &vid,
+            &[0x99; 32],
+            &[0x11; 32],
+            "code",
+        );
+
+        assert!(
+            matches!(
+                stored,
+                Err(RecoveryError::Api {
+                    status: StatusCode::CONFLICT,
+                    code: "RecoveryShareConflict",
+                    ..
+                })
+            ),
+            "{stored:?}"
+        );
+        assert_eq!(fixture.snapshot(), before);
+    }
+
+    /// Every other route locks the database before the tombstones. A route that holds the
+    /// tombstones while it waits for the database can deadlock with them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn list_does_not_hold_tombstones_while_waiting_for_the_database() {
+        let fixture = Arc::new(Fixture::new().await);
+        let headers = fixture.token(&fixture.victim, LIST_RECOVERY_SHARES);
+        let database = fixture.state.db.lock().unwrap();
+        let listing = std::thread::spawn({
+            let fixture = Arc::clone(&fixture);
+            move || {
+                tokio::runtime::Runtime::new().unwrap().block_on(async {
+                    fixture
+                        .send(LIST_RECOVERY_SHARES, None, STORED_VID, &headers)
+                        .await
+                })
+            }
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        let tombstones_free = fixture.state.tombstones.try_lock().is_ok();
+        drop(database);
+        assert_eq!(listing.join().unwrap().0, 200);
+        assert!(tombstones_free);
+    }
+
+    #[tokio::test]
+    async fn verify_fetch_is_counted_separately() {
+        let fixture = Fixture::new().await;
+        let share = fixture.listed_share().await;
+        assert_eq!(share["verifyCount"], 0, "{share}");
+        assert!(share.get("lastVerifiedAt").is_none(), "{share}");
+
+        fixture.fetch_for("verify").await;
+        fixture.fetch_for("verify").await;
+        let share = fixture.listed_share().await;
+        assert_eq!(share["verifyCount"], 2, "{share}");
+        assert!(share["lastVerifiedAt"].is_string(), "{share}");
+        assert_eq!(share["fetchCount"], 0, "{share}");
+        assert!(share.get("lastFetchedAt").is_none(), "{share}");
+
+        fixture.fetch_for("restore").await;
+        let share = fixture.listed_share().await;
+        assert_eq!(share["verifyCount"], 2, "{share}");
+        assert_eq!(share["fetchCount"], 1, "{share}");
+    }
+
+    #[tokio::test]
+    async fn a_database_from_before_verify_counting_is_upgraded_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("recovery.db");
+        let old = Fixture::with_database(Some(&db_path), dir).await;
+        old.state
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "ALTER TABLE recovery_shares DROP COLUMN verify_count;
+                 ALTER TABLE recovery_shares DROP COLUMN last_verified_at;",
+            )
+            .unwrap();
+
+        // Open twice: the upgrade must keep the share, and must not run again.
+        let reopened = old.reopen(&db_path).reopen(&db_path);
+        reopened.fetch_for("verify").await;
+        assert_eq!(reopened.listed_share().await["verifyCount"], 1);
     }
 }

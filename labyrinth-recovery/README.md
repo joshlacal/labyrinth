@@ -31,7 +31,11 @@ See [Caller authentication](../README.md#caller-authentication) for what this do
 | `/xrpc/blue.catbird.partridge.putRecoveryShare` | `POST` | Account token | Stores a KEK-encrypted 32-byte share and `fetchVerifier`, rejecting tombstoned `(did, vdeviceId)` pairs with `409 RecoveryShareConflict` |
 | `/xrpc/blue.catbird.partridge.getRecoveryShare` | `POST` | Account token | Enforces rate limits, checks `fetchVerifier` in constant time, and returns the share sealed under hybrid-PQ `X25519 + ML-KEM-768` |
 | `/xrpc/blue.catbird.partridge.deleteRecoveryShare` | `POST` | Account token | Fsyncs the external HMAC tombstone journal first, then deletes the SQLite ciphertext row |
-| `/xrpc/blue.catbird.partridge.listRecoveryShares` | `GET` | Account token | Lists active share metadata (`vdeviceId`, `mechanism`, timestamps, `fetchCount`) for the authenticated DID |
+| `/xrpc/blue.catbird.partridge.listRecoveryShares` | `GET` | Account token | Lists active share metadata (`vdeviceId`, `mechanism`, timestamps, `fetchCount`, `verifyCount`) for the authenticated DID |
+
+`getRecoveryShare` releases the share whatever `purpose` the caller states, so `listRecoveryShares` shows both kinds of fetch. `fetchCount` and `lastFetchedAt` cover restores. `verifyCount` and `lastVerifiedAt` cover fetches with `purpose: "verify"`. Each `last…At` field is absent until the first such fetch. An existing database gains the two verify columns at start-up, with past verify fetches uncounted.
+
+`putRecoveryShare` checks for a deletion again inside its database transaction, so a store that overlaps a delete of the same share cannot bring it back.
 
 ## Embedding & Testing
 

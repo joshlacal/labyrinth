@@ -8,15 +8,15 @@ use labyrinth_service_auth::test_support::{TestCaller, forged_requests};
 use tower::ServiceExt as _;
 
 const SERVICE_DID: &str = "did:web:witness.catbird.blue";
-const VICTIM_DID: &str = "did:plc:victimvictimvictimvictim";
+pub(super) const VICTIM_DID: &str = "did:plc:victimvictimvictimvictim";
 const ATTACKER_DID: &str = "did:plc:attackerattackerattacker";
 const PUBLISH_HEAD: &str = "blue.catbird.partridge.publishEpochHead";
 const PURGE: &str = "blue.catbird.partridge.purgeMailbox";
 const PUBLISH_BINDING: &str = "blue.catbird.partridge.publishCustodianBinding";
 
-struct Fixture {
+pub(super) struct Fixture {
     state: Arc<WitnessState>,
-    victim: TestCaller,
+    pub(super) victim: TestCaller,
     attacker: TestCaller,
 }
 
@@ -34,7 +34,7 @@ impl Fixture {
     }
 
     /// A witness that already holds the victim's genesis epoch, attested by `device`.
-    async fn with_victim_epoch(device: &SigningKey) -> Self {
+    pub(super) async fn with_victim_epoch(device: &SigningKey) -> Self {
         let fixture = Self::new();
         let headers = fixture.token(&fixture.victim, PUBLISH_HEAD);
         let (status, body) = fixture
@@ -44,11 +44,11 @@ impl Fixture {
         fixture
     }
 
-    fn token(&self, caller: &TestCaller, nsid: &str) -> Vec<(&'static str, String)> {
+    pub(super) fn token(&self, caller: &TestCaller, nsid: &str) -> Vec<(&'static str, String)> {
         vec![("authorization", caller.bearer(SERVICE_DID, nsid))]
     }
 
-    async fn send(
+    pub(super) async fn send(
         &self,
         nsid: &str,
         body: Value,
@@ -71,7 +71,7 @@ impl Fixture {
     }
 
     /// Row counts for epoch heads, purge floors and custodian bindings.
-    fn snapshot(&self) -> [i64; 3] {
+    pub(super) fn snapshot(&self) -> [i64; 3] {
         let conn = self.state.db.lock().unwrap();
         ["epoch_heads", "epoch_head_floors", "custodian_bindings"].map(|table| {
             conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {

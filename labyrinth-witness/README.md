@@ -10,6 +10,19 @@ Standalone monotonic epoch-head and `RecoveryCustodianBinding` transparency witn
 - Rejects forks (`409 EpochHeadConflict`), sequence gaps (`409 InvalidEpochChain`), and rollbacks (`409 EpochRollback`), co-signing accepted transitions under `CATBIRD-LABYRINTH-WITNESS-EPOCH-V1\0` with `{serviceDid}#labyrinth-witness-1` (Ed25519).
 - Validates and co-signs `RecoveryCustodianBinding` transitions (`CATBIRD-LABYRINTH-WITNESS-CUSTODIAN-V1\0`) so a rogue PDS cannot silently swap an account's `#labyrinth_recovery` share custodian (`CB-48`).
 
+- Refuses a custodian binding whose `share_generation` is above 2^63 - 1 or whose `epoch_number` is above 2^40 (`409 InvalidEpochChain`).
+- Refuses a custodian binding signed for an epoch older than the account's latest witnessed epoch (`409 StaleEpoch`). The client must load the current epoch and sign again. Repeating the binding that is already recorded still succeeds.
+
+## Trust Limit
+
+The witness trusts a verified account token alone and keeps no device list. What follows from that:
+
+- Someone holding the account's sign-in session can purge the account's key history, register first keys and publish a custodian binding.
+- The 72-hour rule in `blue.catbird.partridge.purgeMailbox.json` is enforced by the delivery service and not by the witness.
+- `promotionSig` is accepted but not verified by the witness.
+
+Device claims, which would let the witness check that a request comes from one of the account's devices, are planned after launch. Until they exist, no client may treat the witness as a source of account keys.
+
 ## Caller Authentication
 
 Account-scoped routes require `Authorization: Bearer <token>`, where the token is an AT Protocol service-auth JWT from the calling account's PDS. The caller is the token's verified issuer. A `did` in the body or query is optional and must equal that issuer (`403 Forbidden` otherwise). The `x-catbird-did` and `x-caller-did` headers are ignored.
@@ -20,7 +33,7 @@ Account-scoped routes require `Authorization: Bearer <token>`, where the token i
 
 See [Caller authentication](../README.md#caller-authentication) for what this does not protect against, and for the rule that the service runs as a single instance.
 
-The epoch-head and custodian-binding signature checks still apply in addition to the token. `promotionSig` is accepted but not verified.
+The epoch-head and custodian-binding signature checks still apply in addition to the token.
 
 ## HTTP & XRPC Surface (`blue.catbird.partridge.*`)
 
@@ -30,7 +43,7 @@ The epoch-head and custodian-binding signature checks still apply in addition to
 | `/xrpc/blue.catbird.partridge.publishEpochHead` | `POST` | Account token | Verifies and appends the next `EpochPublic` head (or genesis `floor + 1` after purge), returning `witnessSignature` |
 | `/xrpc/blue.catbird.partridge.getEpochHead` | `GET` | Public | Returns the requested or latest `epoch`, contiguous verified `chain`, `floorSeq`, and `witnessSignature` |
 | `/xrpc/blue.catbird.partridge.purgeMailbox` | `POST` | Account token | Raises `epoch_head_floors` for an account DID and deletes prior heads, returning `restartEpochNumber` |
-| `/xrpc/blue.catbird.partridge.publishCustodianBinding` | `POST` | Account token | Verifies monotonic `share_generation` + `prev_custodian_did` and account-device Ed25519 signature, returning `witnessSignature` |
+| `/xrpc/blue.catbird.partridge.publishCustodianBinding` | `POST` | Account token | Verifies the latest epoch, monotonic `share_generation` + `prev_custodian_did` and account-device Ed25519 signature, returning `witnessSignature` |
 | `/xrpc/blue.catbird.partridge.getCustodianBinding` | `GET` | Public | Returns the latest witnessed `RecoveryCustodianBinding` and `witnessSignature` |
 
 ## Embedding & Testing
