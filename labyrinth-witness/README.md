@@ -11,7 +11,7 @@ Standalone monotonic epoch-head and `RecoveryCustodianBinding` transparency witn
 - Validates and co-signs `RecoveryCustodianBinding` transitions (`CATBIRD-LABYRINTH-WITNESS-CUSTODIAN-V1\0`) so a rogue PDS cannot silently swap an account's `#labyrinth_recovery` share custodian (`CB-48`).
 
 - Refuses a custodian binding whose `share_generation` is above 2^63 - 1 or whose `epoch_number` is above 2^40 (`409 InvalidEpochChain`).
-- Refuses a custodian binding signed for an epoch older than the account's latest witnessed epoch (`409 StaleEpoch`). The client must load the current epoch and sign again. Repeating the binding that is already recorded still succeeds.
+- Accepts a custodian binding signed by the device key that attested the epoch it names, even when a newer epoch exists. Another device creates that newer epoch when the account is restored, and the older device may still be enrolled. A binding cannot name an older epoch than the previous binding did (`409 EpochRollback`). Repeating the binding that is already recorded still succeeds.
 
 ## Trust Limit
 
@@ -20,6 +20,7 @@ The witness trusts a verified account token alone and keeps no device list. What
 - Someone holding the account's sign-in session can purge the account's key history, register first keys and publish a custodian binding.
 - The 72-hour rule in `blue.catbird.partridge.purgeMailbox.json` is enforced by the delivery service and not by the witness.
 - `promotionSig` is accepted but not verified by the witness.
+- The witness cannot tell a removed device from an enrolled one. With the account token, a removed device that attested an earlier epoch can still sign a custodian binding for it, until a binding for a newer epoch is recorded.
 
 Device claims, which would let the witness check that a request comes from one of the account's devices, are planned after launch. Until they exist, no client may treat the witness as a source of account keys.
 

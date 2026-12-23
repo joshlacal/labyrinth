@@ -1084,20 +1084,6 @@ async fn publish_custodian_binding(
         None
     };
 
-    // Only the newest epoch's key may name a custodian, so replacing a key withdraws its say.
-    // This follows the retry branch above, so repeating a recorded binding still succeeds.
-    let latest_epoch: i64 = tx.query_row(
-        "SELECT MAX(epoch_number) FROM epoch_heads WHERE did = ?1",
-        params![&binding.account_did],
-        |row| row.get(0),
-    )?;
-    if epoch_number < latest_epoch {
-        return Err(WitnessError::conflict(
-            "StaleEpoch",
-            format!("epoch {epoch_number} was superseded by epoch {latest_epoch}"),
-        ));
-    }
-
     RecoveryCustodianBinding::validate_transition(prev.as_ref(), &binding)
         .map_err(map_protocol_err)?;
 
@@ -1609,7 +1595,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn custodian_binding_from_superseded_epoch_rejected() {
+    async fn custodian_binding_from_enrolled_older_device_accepted() {
         let old_device = SigningKey::from_bytes(&[0x44; 32]);
         let new_device = SigningKey::from_bytes(&[0x55; 32]);
         let fixture = Fixture::with_victim_epoch(&old_device).await;
@@ -1630,9 +1616,14 @@ mod tests {
         );
         let (status, body) = publish(&fixture, PUBLISH_EPOCH_HEAD, json!({ "epoch": epoch })).await;
         assert_eq!(status, 200, "{body}");
+        // A retry of the binding that is already recorded changes nothing and still succeeds.
         let before = fixture.snapshot();
+        let retry = publish(&fixture, PUBLISH_CUSTODIAN_BINDING, first).await;
+        assert_eq!(retry, (200, accepted));
+        assert_eq!(fixture.snapshot(), before);
 
-        let mut second = victim_binding(2, 0);
+        // The older device cannot sign for an epoch that another device attested.
+        let mut second = victim_binding(2, 1);
         second.prev_custodian_did = Some("did:web:rec1.catbird.blue".to_owned());
         second.sign(&old_device).unwrap();
         let (status, body) = publish(
@@ -1641,24 +1632,28 @@ mod tests {
             json!({ "binding": second }),
         )
         .await;
-        assert_eq!(
-            (status, &body["error"]),
-            (409, &json!("StaleEpoch")),
-            "{body}"
-        );
+        assert_eq!(status, 400, "{body}");
         assert_eq!(fixture.snapshot(), before);
 
-        // A retry of the binding that is already recorded changes nothing and still succeeds.
-        let retry = publish(&fixture, PUBLISH_CUSTODIAN_BINDING, first).await;
-        assert_eq!(retry, (200, accepted));
-
-        // The current epoch's key is accepted.
-        second.epoch_number = 1;
-        second.sign(&new_device).unwrap();
+        // It can sign for the epoch it attested, although a newer one exists.
+        second.epoch_number = 0;
+        second.sign(&old_device).unwrap();
         let (status, body) = publish(
             &fixture,
             PUBLISH_CUSTODIAN_BINDING,
             json!({ "binding": second }),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+
+        // The device that attested the newest epoch can rotate next.
+        let mut third = victim_binding(3, 1);
+        third.prev_custodian_did = Some(second.custodian_did.clone());
+        third.sign(&new_device).unwrap();
+        let (status, body) = publish(
+            &fixture,
+            PUBLISH_CUSTODIAN_BINDING,
+            json!({ "binding": third }),
         )
         .await;
         assert_eq!(status, 200, "{body}");
