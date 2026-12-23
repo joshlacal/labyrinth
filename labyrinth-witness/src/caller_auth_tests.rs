@@ -183,3 +183,26 @@ async fn a_token_works_once() {
     let (second, body) = fixture.send(PURGE, json!({}), &token).await;
     assert_eq!((first, second), (200, 401), "{body}");
 }
+
+#[tokio::test]
+async fn a_token_may_name_the_service_did_alone_or_with_its_own_service_id() {
+    let fixture = Fixture::with_victim_epoch(&SigningKey::from_bytes(&[0x44; 32])).await;
+    let Json(document) = well_known_did(State(Arc::clone(&fixture.state))).await;
+    assert_eq!(document["service"][0]["id"], "#labyrinth_witness");
+
+    for (audience, expected) in [
+        ("did:web:witness.catbird.blue", 200),
+        ("did:web:witness.catbird.blue#labyrinth_witness", 200),
+        ("did:web:witness.catbird.blue#labyrinth_recovery", 401),
+        ("did:web:witness.catbird.blue#labyrinth-witness-1", 401),
+        ("did:web:recovery.catbird.blue#labyrinth_recovery", 401),
+        ("did:web:recovery.catbird.blue#labyrinth_witness", 401),
+    ] {
+        let token = vec![("authorization", fixture.victim.bearer(audience, PURGE))];
+        let (status, body) = fixture.send(PURGE, json!({}), &token).await;
+        assert_eq!(status, expected, "{audience}: {body}");
+        if expected == 401 {
+            assert_eq!(body["error"], "BadJwtAudience", "{audience}");
+        }
+    }
+}

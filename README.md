@@ -60,7 +60,9 @@ The service split lets operators run the following roles separately. The current
 
 ## Caller Authentication
 
-`labyrinth-recovery` and `labyrinth-witness` identify the caller of an account-scoped route by a verified AT Protocol service token (`labyrinth-service-auth`). The token must be signed by the account's `#atproto` key, addressed to that service's DID, bound to the route's NSID, used once, and valid for at most 120 seconds. No other header, and no `did` in the request, identifies a caller.
+`labyrinth-recovery` and `labyrinth-witness` identify the caller of an account-scoped route by a verified AT Protocol service token (`labyrinth-service-auth`). The token must be signed by the account's `#atproto` key, addressed to that service, bound to the route's NSID, used once, and valid for at most 120 seconds. No other header, and no `did` in the request, identifies a caller.
+
+Each service accepts exactly two audience (`aud`) forms: its DID alone, or its DID with its own service ID (`did#labyrinth_recovery` or `did#labyrinth_witness`). The IDs match the service entries in each `/.well-known/did.json`. The second form lets an app ask for a narrow OAuth `rpc` permission, which names one service, instead of a wildcard.
 
 These routes stay public: `/.well-known/did.json` on both services, `getRecoveryShareCapabilities` on recovery, and `getEpochHead` and `getCustodianBinding` on the witness.
 

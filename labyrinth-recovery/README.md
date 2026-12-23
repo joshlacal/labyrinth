@@ -16,7 +16,7 @@ Standalone rate-limited, hybrid-PQ-sealed version-3 Partridge recovery-share cus
 
 Account-scoped routes require `Authorization: Bearer <token>`, where the token is an AT Protocol service-auth JWT from the calling account's PDS. The caller is the token's verified issuer. A `did` in the body or query is optional and must equal that issuer (`403 Forbidden` otherwise). The `x-catbird-did` and `x-caller-did` headers are ignored.
 
-- The signature must verify against the `#atproto` key in the issuer's DID document, `aud` must be this service's DID, and `lxm` must be the NSID of the route being called.
+- The signature must verify against the `#atproto` key in the issuer's DID document, `aud` must be this service's DID, either alone or followed by `#labyrinth_recovery`, and `lxm` must be the NSID of the route being called.
 - `jti` is required and works once, so every attempt, including a retry, needs a new token. A token may live for at most 120 seconds.
 - Any failure, including a failed DID lookup, returns `401` before the request body is parsed or any state changes.
 

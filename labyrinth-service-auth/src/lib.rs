@@ -59,9 +59,20 @@ pub struct CallerAuth {
 }
 
 impl CallerAuth {
-    /// Accepts tokens addressed to exactly `service_did`, signed by keys from `key_resolver`.
-    pub fn new(service_did: &str, key_resolver: Arc<dyn ServiceAuthKeyResolver>) -> Self {
-        let mut config = ServiceAuthVerifierConfig::new(ServiceAuthAudience::exactly(service_did));
+    /// Accepts tokens addressed to `service_did` or `service_did#service_id` and nothing else,
+    /// signed by keys from `key_resolver`. `service_id` is the service's id in its DID document,
+    /// which is the form a narrow OAuth `rpc` permission names.
+    pub fn new(
+        service_did: &str,
+        service_id: &str,
+        key_resolver: Arc<dyn ServiceAuthKeyResolver>,
+    ) -> Self {
+        let accept_bare_did = true;
+        let mut config = ServiceAuthVerifierConfig::new(ServiceAuthAudience::service(
+            service_did,
+            service_id,
+            accept_bare_did,
+        ));
         config.required_claims = ServiceAuthRequiredClaims::SPECIFICATION;
         config.maximum_lifetime = MAXIMUM_TOKEN_LIFETIME;
         Self {

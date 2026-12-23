@@ -9,6 +9,7 @@ use crate::test_support::{TestCaller, forged_requests};
 use crate::{CallerAuth, MAXIMUM_TOKEN_LIFETIME};
 
 const SERVICE_DID: &str = "did:web:recovery.catbird.blue";
+const SERVICE_ID: &str = "labyrinth_recovery";
 const NSID: &str = "blue.catbird.partridge.deleteRecoveryShare";
 const ALICE_DID: &str = "did:plc:alicealicealicealicealic";
 const MALLORY_DID: &str = "did:plc:mallorymallorymallorymal";
@@ -25,7 +26,7 @@ fn header_map(headers: &[(&'static str, String)]) -> HeaderMap {
 }
 
 fn auth_for(callers: &[&TestCaller]) -> CallerAuth {
-    CallerAuth::new(SERVICE_DID, TestCaller::key_resolver(callers))
+    CallerAuth::new(SERVICE_DID, SERVICE_ID, TestCaller::key_resolver(callers))
 }
 
 async fn code(auth: &CallerAuth, authorization: String) -> Result<String, &'static str> {

@@ -60,6 +60,9 @@ const MAX_SHARES_PER_DID: usize = 32;
 
 type HmacSha256 = Hmac<Sha256>;
 
+/// This service's id in its DID document. A token names the bare DID or `did#id`.
+const SERVICE_ID: &str = "labyrinth_recovery";
+
 // Route NSIDs. The router path and the token's required `lxm` both come from these.
 const PUT_RECOVERY_SHARE: &str = "blue.catbird.partridge.putRecoveryShare";
 const GET_RECOVERY_SHARE: &str = "blue.catbird.partridge.getRecoveryShare";
@@ -765,7 +768,7 @@ impl RecoveryState {
         let kem_key_id = format!("{}#labyrinth_recovery_kem", config.service_did);
 
         Ok(Arc::new(Self {
-            caller_auth: CallerAuth::new(&config.service_did, config.key_resolver),
+            caller_auth: CallerAuth::new(&config.service_did, SERVICE_ID, config.key_resolver),
             service_did: config.service_did,
             ed_key_id,
             kem_key_id,
@@ -1007,7 +1010,7 @@ async fn well_known_did(State(state): State<Arc<RecoveryState>>) -> Json<Value> 
         "assertionMethod": [state.ed_key_id],
         "keyAgreement": [state.kem_key_id],
         "service": [{
-            "id": "#labyrinth_recovery",
+            "id": format!("#{SERVICE_ID}"),
             "type": "LabyrinthRecovery",
             "serviceEndpoint": endpoint,
         }]

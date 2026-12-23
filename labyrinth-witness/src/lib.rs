@@ -35,6 +35,9 @@ pub const WITNESS_CUSTODIAN_DOMAIN_V1: &[u8] = b"CATBIRD-LABYRINTH-WITNESS-CUSTO
 const MAX_EPOCH_NUMBER: u64 = 1 << 40;
 const MAX_CHAIN_HEADERS: usize = 1024;
 
+/// This service's id in its DID document. A token names the bare DID or `did#id`.
+const SERVICE_ID: &str = "labyrinth_witness";
+
 // Route NSIDs. The router path and the token's required `lxm` both come from these.
 const PUBLISH_EPOCH_HEAD: &str = "blue.catbird.partridge.publishEpochHead";
 const PURGE_MAILBOX: &str = "blue.catbird.partridge.purgeMailbox";
@@ -435,7 +438,7 @@ impl WitnessState {
             .unwrap_or_else(|| "http://127.0.0.1".to_owned());
 
         Ok(Arc::new(Self {
-            caller_auth: CallerAuth::new(&service_did, key_resolver),
+            caller_auth: CallerAuth::new(&service_did, SERVICE_ID, key_resolver),
             service_did,
             key_id,
             service_endpoint: Mutex::new(default_endpoint),
@@ -622,7 +625,7 @@ async fn well_known_did(State(state): State<Arc<WitnessState>>) -> Json<Value> {
         }],
         "assertionMethod": [state.key_id],
         "service": [{
-            "id": "#labyrinth_witness",
+            "id": format!("#{SERVICE_ID}"),
             "type": "LabyrinthWitness",
             "serviceEndpoint": endpoint,
         }]

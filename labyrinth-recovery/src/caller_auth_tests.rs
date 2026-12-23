@@ -224,3 +224,26 @@ async fn the_token_decides_the_account_and_did_headers_are_ignored() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["shares"], json!([]));
 }
+
+#[tokio::test]
+async fn a_token_may_name_the_service_did_alone_or_with_its_own_service_id() {
+    let fixture = Fixture::new().await;
+    let Json(document) = well_known_did(State(Arc::clone(&fixture.state))).await;
+    assert_eq!(document["service"][0]["id"], "#labyrinth_recovery");
+
+    for (audience, expected) in [
+        ("did:web:recovery.catbird.blue", 200),
+        ("did:web:recovery.catbird.blue#labyrinth_recovery", 200),
+        ("did:web:recovery.catbird.blue#labyrinth_witness", 401),
+        ("did:web:recovery.catbird.blue#labyrinth_recovery_kem", 401),
+        ("did:web:witness.catbird.blue#labyrinth_witness", 401),
+        ("did:web:witness.catbird.blue#labyrinth_recovery", 401),
+    ] {
+        let token = vec![("authorization", fixture.victim.bearer(audience, LIST))];
+        let (status, body) = fixture.send(LIST, None, STORED_VID, &token).await;
+        assert_eq!(status, expected, "{audience}: {body}");
+        if expected == 401 {
+            assert_eq!(body["error"], "BadJwtAudience", "{audience}");
+        }
+    }
+}
