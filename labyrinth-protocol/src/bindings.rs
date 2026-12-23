@@ -10,7 +10,7 @@ use sha2::Sha256;
 use crate::{
     ProtocolError, Result,
     epoch_chain::ed25519_verify_strict,
-    limits::{ED25519_PUBKEY_LEN, ED25519_SIG_LEN},
+    limits::{ED25519_PUBKEY_LEN, ED25519_SIG_LEN, MAX_EPOCH_NUMBER, MAX_SHARE_GENERATION},
     receipt::{
         SignedSequencerReceipt, expected_receipt_key_id, receipt_key_generation,
         verify_sequencer_receipt_sec1,
@@ -193,6 +193,16 @@ impl RecoveryCustodianBinding {
         if self.signer_device_id.is_empty() {
             return Err(ProtocolError::MalformedEpochChain(
                 "custodian binding signer_device_id must be non-empty",
+            ));
+        }
+        if self.share_generation > MAX_SHARE_GENERATION {
+            return Err(ProtocolError::MalformedEpochChain(
+                "custodian binding share_generation exceeds 2^63 - 1",
+            ));
+        }
+        if self.epoch_number > MAX_EPOCH_NUMBER {
+            return Err(ProtocolError::MalformedEpochChain(
+                "custodian binding epoch_number exceeds 2^40",
             ));
         }
         Ok(())
@@ -471,5 +481,29 @@ mod tests {
         assert_ne!(sk1, sk2);
         assert_ne!(pk1, pk2);
         assert_eq!(SigningKey::from_bytes(&sk1).verifying_key().to_bytes(), pk1);
+    }
+
+    #[test]
+    fn custodian_binding_numbers_are_bounded() {
+        let binding = |share_generation, epoch_number| RecoveryCustodianBinding {
+            account_did: "did:plc:alicealicealicealicealic".to_owned(),
+            custodian_did: "did:web:rec1.catbird.test".to_owned(),
+            share_generation,
+            prev_custodian_did: None,
+            epoch_number,
+            signer_device_id: "dev-1".to_owned(),
+            signature: Vec::new(),
+        };
+        let max_generation = i64::MAX as u64;
+        let max_epoch = 1u64 << 40;
+        binding(max_generation, max_epoch)
+            .validate_structure()
+            .unwrap();
+        for bad in [binding(max_generation + 1, 0), binding(1, max_epoch + 1)] {
+            assert!(matches!(
+                bad.validate_structure(),
+                Err(ProtocolError::MalformedEpochChain(_))
+            ));
+        }
     }
 }

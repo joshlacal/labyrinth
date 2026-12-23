@@ -65,7 +65,7 @@ pub const BATCH_BYTE_BUDGET: usize = 900_000;
 /// from the store, so they are bounded here, well below `u64::MAX`, to
 /// keep every `seq + 1` in the protocol layers far from overflow. The
 /// lexicons carry the same `maximum`.
-pub const MAX_EPOCH_NUMBER: u64 = 1 << 40;
+pub const MAX_EPOCH_NUMBER: u64 = labyrinth_protocol::limits::MAX_EPOCH_NUMBER;
 
 /// Rejects an `epochNumber` above [`MAX_EPOCH_NUMBER`].
 pub fn check_epoch_number(n: u64) -> Result<u64> {

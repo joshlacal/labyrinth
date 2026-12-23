@@ -1,5 +1,13 @@
 //! Protocol size limits and fixed byte widths for Labyrinth 1.1 (Clean-Slate Spaces profile).
 
+/// Largest epoch number any record or signed statement may carry (2^40). It keeps every
+/// `epoch + 1` far from overflow and fits a signed 64-bit database column.
+pub const MAX_EPOCH_NUMBER: u64 = 1 << 40;
+
+/// Largest `share_generation` of a recovery custodian binding: the largest value a signed 64-bit
+/// database column can hold. A larger one would be stored as negative and sort as the oldest.
+pub const MAX_SHARE_GENERATION: u64 = i64::MAX as u64;
+
 /// Maximum number of sealed messages per sender or owner batch.
 pub const MAX_BATCH_ITEMS: usize = 256;
 

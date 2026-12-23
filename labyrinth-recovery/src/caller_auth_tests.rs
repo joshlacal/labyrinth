@@ -8,25 +8,25 @@ use labyrinth_service_auth::test_support::{TestCaller, forged_requests};
 use tower::ServiceExt as _;
 
 const SERVICE_DID: &str = "did:web:recovery.catbird.blue";
-const VICTIM_DID: &str = "did:plc:victimvictimvictimvictim";
+pub(super) const VICTIM_DID: &str = "did:plc:victimvictimvictimvictim";
 const ATTACKER_DID: &str = "did:plc:attackerattackerattacker";
 const PUT: &str = "blue.catbird.partridge.putRecoveryShare";
 const GET: &str = "blue.catbird.partridge.getRecoveryShare";
 const DELETE: &str = "blue.catbird.partridge.deleteRecoveryShare";
 const LIST: &str = "blue.catbird.partridge.listRecoveryShares";
-const STORED_VID: [u8; 16] = [0x12; 16];
+pub(super) const STORED_VID: [u8; 16] = [0x12; 16];
 const FETCH_TOKEN: [u8; 32] = [0x44; 32];
 
-struct Fixture {
-    state: Arc<RecoveryState>,
-    victim: TestCaller,
+pub(super) struct Fixture {
+    pub(super) state: Arc<RecoveryState>,
+    pub(super) victim: TestCaller,
     attacker: TestCaller,
     _dir: tempfile::TempDir,
 }
 
 /// Everything an attacker could have changed.
 #[derive(Debug, PartialEq)]
-struct Snapshot {
+pub(super) struct Snapshot {
     shares: Vec<(String, Vec<u8>, i64)>,
     tombstones: usize,
     rate_limited: usize,
@@ -34,27 +34,12 @@ struct Snapshot {
 
 impl Fixture {
     /// A server where the victim has one stored share.
-    async fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let victim = TestCaller::new(VICTIM_DID);
-        let attacker = TestCaller::new(ATTACKER_DID);
-        let state = RecoveryState::open(RecoveryConfig {
-            service_did: SERVICE_DID.to_owned(),
-            db_path: None,
-            tombstone_path: dir.path().join("tombstones.log"),
-            kek_id: "test-kek".to_owned(),
-            kek_bytes: Zeroizing::new(vec![0x5a; 32]),
-            max_bad_attempts: MAX_BAD_ATTEMPTS,
-            lockout_secs: DEFAULT_LOCKOUT_SECS,
-            key_resolver: TestCaller::key_resolver(&[&victim, &attacker]),
-        })
-        .unwrap();
-        let fixture = Self {
-            state,
-            victim,
-            attacker,
-            _dir: dir,
-        };
+    pub(super) async fn new() -> Self {
+        Self::with_database(None, tempfile::tempdir().unwrap()).await
+    }
+
+    pub(super) async fn with_database(db_path: Option<&Path>, dir: tempfile::TempDir) -> Self {
+        let fixture = Self::open(db_path, dir);
         let headers = fixture.token(&fixture.victim, PUT);
         let (status, body) = fixture
             .send(PUT, Some(VICTIM_DID), STORED_VID, &headers)
@@ -63,16 +48,75 @@ impl Fixture {
         fixture
     }
 
-    fn token(&self, caller: &TestCaller, nsid: &str) -> Vec<(&'static str, String)> {
+    /// Restarts the server on the same files.
+    pub(super) fn reopen(self, db_path: &Path) -> Self {
+        let Self { state, _dir, .. } = self;
+        drop(state);
+        Self::open(Some(db_path), _dir)
+    }
+
+    fn open(db_path: Option<&Path>, dir: tempfile::TempDir) -> Self {
+        let victim = TestCaller::new(VICTIM_DID);
+        let attacker = TestCaller::new(ATTACKER_DID);
+        let state = RecoveryState::open(RecoveryConfig {
+            service_did: SERVICE_DID.to_owned(),
+            db_path: db_path.map(Path::to_path_buf),
+            tombstone_path: dir.path().join("tombstones.log"),
+            kek_id: "test-kek".to_owned(),
+            kek_bytes: Zeroizing::new(vec![0x5a; 32]),
+            max_bad_attempts: MAX_BAD_ATTEMPTS,
+            lockout_secs: DEFAULT_LOCKOUT_SECS,
+            key_resolver: TestCaller::key_resolver(&[&victim, &attacker]),
+        })
+        .unwrap();
+        Self {
+            state,
+            victim,
+            attacker,
+            _dir: dir,
+        }
+    }
+
+    /// The victim's own view of the stored share.
+    pub(super) async fn listed_share(&self) -> Value {
+        let headers = self.token(&self.victim, LIST);
+        let (status, body) = self.send(LIST, None, STORED_VID, &headers).await;
+        assert_eq!(status, 200, "{body}");
+        body["shares"][0].clone()
+    }
+
+    /// Fetches the stored share as the victim, stating `purpose`.
+    pub(super) async fn fetch_for(&self, purpose: &str) {
+        let headers = self.token(&self.victim, GET);
+        let (status, body) = self
+            .send_with(GET, None, STORED_VID, &headers, |body| {
+                body["purpose"] = json!(purpose);
+            })
+            .await;
+        assert_eq!(status, 200, "{body}");
+    }
+
+    pub(super) fn token(&self, caller: &TestCaller, nsid: &str) -> Vec<(&'static str, String)> {
         vec![("authorization", caller.bearer(SERVICE_DID, nsid))]
     }
 
-    async fn send(
+    pub(super) async fn send(
         &self,
         nsid: &str,
         did: Option<&str>,
         vid: [u8; 16],
         headers: &[(&'static str, String)],
+    ) -> (u16, Value) {
+        self.send_with(nsid, did, vid, headers, |_| {}).await
+    }
+
+    async fn send_with(
+        &self,
+        nsid: &str,
+        did: Option<&str>,
+        vid: [u8; 16],
+        headers: &[(&'static str, String)],
+        edit: impl FnOnce(&mut Value),
     ) -> (u16, Value) {
         let mut uri = format!("/xrpc/{nsid}");
         let mut method = Method::POST;
@@ -103,6 +147,7 @@ impl Fixture {
             }
             other => panic!("unknown route {other}"),
         }
+        edit(&mut body);
         let mut request = Request::builder().method(method).uri(uri);
         for (name, value) in headers {
             request = request.header(*name, value);
@@ -119,7 +164,7 @@ impl Fixture {
         (status, serde_json::from_slice(&bytes).unwrap())
     }
 
-    fn snapshot(&self) -> Snapshot {
+    pub(super) fn snapshot(&self) -> Snapshot {
         let conn = self.state.db.lock().unwrap();
         let mut stmt = conn
             .prepare("SELECT did, vdevice_id, fetch_count FROM recovery_shares ORDER BY 1, 2")
