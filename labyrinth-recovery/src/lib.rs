@@ -33,6 +33,7 @@ use labyrinth_protocol::{
     RECOVERY_SHARE_TRANSIT_PROTOCOL_VERSION, seal_recovery_share,
     validate_recovery_recipient_public_key,
 };
+use labyrinth_service_auth::{CallerAuth, CallerAuthError, ServiceAuthKeyResolver};
 use rand::RngCore as _;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -59,6 +60,12 @@ const MAX_SHARES_PER_DID: usize = 32;
 
 type HmacSha256 = Hmac<Sha256>;
 
+// Route NSIDs. The router path and the token's required `lxm` both come from these.
+const PUT_RECOVERY_SHARE: &str = "blue.catbird.partridge.putRecoveryShare";
+const GET_RECOVERY_SHARE: &str = "blue.catbird.partridge.getRecoveryShare";
+const DELETE_RECOVERY_SHARE: &str = "blue.catbird.partridge.deleteRecoveryShare";
+const LIST_RECOVERY_SHARES: &str = "blue.catbird.partridge.listRecoveryShares";
+
 #[derive(Debug, thiserror::Error)]
 pub enum RecoveryError {
     #[error("{code}: {message}")]
@@ -84,6 +91,9 @@ impl RecoveryError {
             message: message.into(),
             retry_after: None,
         }
+    }
+    fn forbidden(message: impl Into<String>) -> Self {
+        Self::api(StatusCode::FORBIDDEN, "Forbidden", message)
     }
     fn invalid(message: impl Into<String>) -> Self {
         Self::api(StatusCode::BAD_REQUEST, "InvalidRequest", message)
@@ -145,6 +155,16 @@ impl IntoResponse for RecoveryError {
             )
                 .into_response(),
         }
+    }
+}
+
+impl From<CallerAuthError> for RecoveryError {
+    fn from(error: CallerAuthError) -> Self {
+        Self::api(
+            StatusCode::UNAUTHORIZED,
+            error.code(),
+            "a valid account service token is required",
+        )
     }
 }
 
@@ -629,6 +649,8 @@ pub struct RecoveryConfig {
     pub kek_bytes: Zeroizing<Vec<u8>>,
     pub max_bad_attempts: u32,
     pub lockout_secs: u64,
+    /// Finds the signing keys that prove which account is calling.
+    pub key_resolver: Arc<dyn ServiceAuthKeyResolver>,
 }
 
 pub struct RecoveryState {
@@ -642,6 +664,7 @@ pub struct RecoveryState {
     tombstones: Mutex<TombstoneJournal>,
     db: Mutex<Connection>,
     limiter: Mutex<RateLimiter>,
+    caller_auth: CallerAuth,
 }
 
 impl RecoveryState {
@@ -742,6 +765,7 @@ impl RecoveryState {
         let kem_key_id = format!("{}#labyrinth_recovery_kem", config.service_did);
 
         Ok(Arc::new(Self {
+            caller_auth: CallerAuth::new(&config.service_did, config.key_resolver),
             service_did: config.service_did,
             ed_key_id,
             kem_key_id,
@@ -797,6 +821,7 @@ impl RecoveryServer {
         service_did: impl Into<String>,
         db_path_or_mem: Option<&Path>,
         tombstone_path: impl AsRef<Path>,
+        key_resolver: Arc<dyn ServiceAuthKeyResolver>,
     ) -> Result<Self> {
         let service_did = service_did.into();
         let kek = ephemeral_kek_for_did(&service_did);
@@ -806,6 +831,7 @@ impl RecoveryServer {
             tombstone_path,
             "ephemeral-kek-1",
             kek.to_vec(),
+            key_resolver,
         )
         .await
     }
@@ -817,6 +843,7 @@ impl RecoveryServer {
         tombstone_path: impl AsRef<Path>,
         kek_id: impl Into<String>,
         kek_bytes: Vec<u8>,
+        key_resolver: Arc<dyn ServiceAuthKeyResolver>,
     ) -> Result<Self> {
         let config = RecoveryConfig {
             service_did: service_did.into(),
@@ -826,6 +853,7 @@ impl RecoveryServer {
             kek_bytes: Zeroizing::new(kek_bytes),
             max_bad_attempts: MAX_BAD_ATTEMPTS,
             lockout_secs: DEFAULT_LOCKOUT_SECS,
+            key_resolver,
         };
         let state = RecoveryState::open(config)?;
         Self::serve_on("127.0.0.1:0", state).await
@@ -906,19 +934,19 @@ pub fn router(state: Arc<RecoveryState>) -> Router {
             get(get_capabilities),
         )
         .route(
-            "/xrpc/blue.catbird.partridge.putRecoveryShare",
+            &format!("/xrpc/{PUT_RECOVERY_SHARE}"),
             post(put_recovery_share),
         )
         .route(
-            "/xrpc/blue.catbird.partridge.getRecoveryShare",
+            &format!("/xrpc/{GET_RECOVERY_SHARE}"),
             post(get_recovery_share),
         )
         .route(
-            "/xrpc/blue.catbird.partridge.deleteRecoveryShare",
+            &format!("/xrpc/{DELETE_RECOVERY_SHARE}"),
             post(delete_recovery_share),
         )
         .route(
-            "/xrpc/blue.catbird.partridge.listRecoveryShares",
+            &format!("/xrpc/{LIST_RECOVERY_SHARES}"),
             get(list_recovery_shares),
         )
         .with_state(state)
@@ -928,77 +956,13 @@ fn now_rfc3339() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-fn extract_did_from_headers(headers: &HeaderMap) -> Result<Option<String>> {
-    let mut found: Option<String> = None;
-    let mut consider = |candidate: String| -> Result<()> {
-        validate_did(&candidate, "caller DID")?;
-        if let Some(prev) = &found
-            && prev != &candidate
-        {
-            return Err(RecoveryError::invalid(
-                "conflicting caller DID across headers",
-            ));
-        }
-        found = Some(candidate);
-        Ok(())
-    };
-
-    for claim_header in ["catbird-partridge-write", "catbird-partridge-read"] {
-        if let Some(val) = headers.get(claim_header).and_then(|v| v.to_str().ok()) {
-            let raw = URL_SAFE_NO_PAD
-                .decode(val.trim())
-                .or_else(|_| URL_SAFE.decode(val.trim()))
-                .map_err(|_| RecoveryError::invalid("invalid device claim header"))?;
-            let obj: Value = serde_json::from_slice(&raw)
-                .map_err(|_| RecoveryError::invalid("invalid device claim JSON"))?;
-            if let Some(did) = obj.get("did").and_then(|v| v.as_str()) {
-                consider(did.to_owned())?;
-            }
-        }
-    }
-    if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok())
-        && let Some(token) = auth
-            .strip_prefix("Bearer ")
-            .or_else(|| auth.strip_prefix("bearer "))
-        && let Some(payload_b64) = token.trim().split('.').nth(1)
-        && let Ok(raw) = URL_SAFE_NO_PAD
-            .decode(payload_b64)
-            .or_else(|_| URL_SAFE.decode(payload_b64))
-        && let Ok(obj) = serde_json::from_slice::<Value>(&raw)
-        && let Some(did) = obj
-            .get("iss")
-            .or_else(|| obj.get("sub"))
-            .and_then(|v| v.as_str())
-        && is_bare_did(did)
-    {
-        consider(did.to_owned())?;
-    }
-    for header_name in ["x-catbird-did", "x-caller-did"] {
-        if let Some(val) = headers.get(header_name).and_then(|v| v.to_str().ok()) {
-            consider(val.trim().to_owned())?;
-        }
-    }
-    Ok(found)
-}
-
-fn resolve_caller_did(headers: &HeaderMap, body_did: Option<&str>) -> Result<String> {
-    let hdr = extract_did_from_headers(headers)?;
-    match (hdr, body_did) {
-        (Some(h), Some(b)) => {
-            validate_did(b, "did")?;
-            if h != b {
-                return Err(RecoveryError::invalid(
-                    "body did disagrees with authenticated caller header",
-                ));
-            }
-            Ok(h)
-        }
-        (Some(h), None) => Ok(h),
-        (None, Some(b)) => {
-            validate_did(b, "did")?;
-            Ok(b.to_owned())
-        }
-        (None, None) => Err(RecoveryError::invalid("missing caller did")),
+/// A request may repeat its account DID, but only the verified caller's own.
+fn require_own_account(caller: &str, stated: Option<&str>) -> Result<()> {
+    match stated {
+        Some(stated) if stated != caller => Err(RecoveryError::forbidden(
+            "the stated account is not the authenticated caller",
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -1075,9 +1039,13 @@ async fn put_recovery_share(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<Value>> {
+    let did = state
+        .caller_auth
+        .verify(&headers, PUT_RECOVERY_SHARE)
+        .await?;
     let input: PutShareIn =
         serde_json::from_slice(&body).map_err(|e| RecoveryError::invalid(e.to_string()))?;
-    let did = resolve_caller_did(&headers, input.did.as_deref())?;
+    require_own_account(&did, input.did.as_deref())?;
     let vid = fixed::<16>(&input.vdevice_id.0, "vdeviceId")?;
     let share = Zeroizing::new(fixed::<32>(&input.share.0, "share")?);
     let verifier = fixed::<32>(&input.fetch_verifier.0, "fetchVerifier")?;
@@ -1202,9 +1170,13 @@ async fn get_recovery_share(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<Value>> {
+    let did = state
+        .caller_auth
+        .verify(&headers, GET_RECOVERY_SHARE)
+        .await?;
     let input: GetShareIn =
         serde_json::from_slice(&body).map_err(|e| RecoveryError::invalid(e.to_string()))?;
-    let did = resolve_caller_did(&headers, input.did.as_deref())?;
+    require_own_account(&did, input.did.as_deref())?;
     let vid = fixed::<16>(&input.vdevice_id.0, "vdeviceId")?;
     let token = Zeroizing::new(fixed::<32>(&input.fetch_token.0, "fetchToken")?);
     validate_recovery_recipient_public_key(&input.recipient_public_key.0)
@@ -1334,9 +1306,13 @@ async fn delete_recovery_share(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<Value>> {
+    let did = state
+        .caller_auth
+        .verify(&headers, DELETE_RECOVERY_SHARE)
+        .await?;
     let input: DeleteShareIn =
         serde_json::from_slice(&body).map_err(|e| RecoveryError::invalid(e.to_string()))?;
-    let did = resolve_caller_did(&headers, input.did.as_deref())?;
+    require_own_account(&did, input.did.as_deref())?;
     let vid = fixed::<16>(&input.vdevice_id.0, "vdeviceId")?;
 
     // Check tombstone first (idempotent delete).
@@ -1438,8 +1414,12 @@ async fn list_recovery_shares(
     headers: HeaderMap,
     RawQuery(q): RawQuery,
 ) -> Result<Json<Value>> {
+    let did = state
+        .caller_auth
+        .verify(&headers, LIST_RECOVERY_SHARES)
+        .await?;
     let params_map = parse_query_params(q.as_deref());
-    let did = resolve_caller_did(&headers, params_map.get("did").map(String::as_str))?;
+    require_own_account(&did, params_map.get("did").map(String::as_str))?;
     let limit = params_map
         .get("limit")
         .map(|s| {
@@ -1526,23 +1506,31 @@ async fn list_recovery_shares(
 }
 
 #[cfg(test)]
+mod caller_auth_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use labyrinth_protocol::RecoveryTransitKeypair;
+    use labyrinth_service_auth::test_support::TestCaller;
 
-    const ALICE_DID: &str = "did:plc:alicerecovery0000000000000";
+    const SERVICE_DID: &str = "did:web:recovery.catbird.blue";
+    const ALICE_DID: &str = "did:plc:alicealicealicealicealic";
 
     #[tokio::test]
     async fn recovery_round_trip_hpke_tombstone_permanence_and_rate_limit() {
+        let alice = TestCaller::new(ALICE_DID);
+        let bearer = |nsid| alice.bearer(SERVICE_DID, nsid);
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("recovery.db");
         let backup_db_path = dir.path().join("recovery.backup.db");
         let tombstone_path = dir.path().join("tombstones.log");
 
         let server = RecoveryServer::start_ephemeral(
-            "did:web:recovery.catbird.test",
+            SERVICE_DID,
             Some(&db_path),
             &tombstone_path,
+            TestCaller::key_resolver(&[&alice]),
         )
         .await
         .unwrap();
@@ -1558,7 +1546,7 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(did_doc["id"], "did:web:recovery.catbird.test");
+        assert_eq!(did_doc["id"], SERVICE_DID);
         let caps: Value = client
             .get(format!(
                 "{base}/xrpc/blue.catbird.partridge.getRecoveryShareCapabilities"
@@ -1583,6 +1571,7 @@ mod tests {
             .post(format!(
                 "{base}/xrpc/blue.catbird.partridge.putRecoveryShare"
             ))
+            .header("authorization", bearer(PUT_RECOVERY_SHARE))
             .json(&json!({
                 "did": ALICE_DID,
                 "vdeviceId": AtBytes(vid.to_vec()),
@@ -1600,6 +1589,7 @@ mod tests {
             .get(format!(
                 "{base}/xrpc/blue.catbird.partridge.listRecoveryShares?did={ALICE_DID}"
             ))
+            .header("authorization", bearer(LIST_RECOVERY_SHARES))
             .send()
             .await
             .unwrap()
@@ -1619,6 +1609,7 @@ mod tests {
             .post(format!(
                 "{base}/xrpc/blue.catbird.partridge.getRecoveryShare"
             ))
+            .header("authorization", bearer(GET_RECOVERY_SHARE))
             .json(&json!({
                 "did": ALICE_DID,
                 "vdeviceId": AtBytes(vid.to_vec()),
@@ -1641,6 +1632,7 @@ mod tests {
             .post(format!(
                 "{base}/xrpc/blue.catbird.partridge.deleteRecoveryShare"
             ))
+            .header("authorization", bearer(DELETE_RECOVERY_SHARE))
             .json(&json!({
                 "did": ALICE_DID,
                 "vdeviceId": AtBytes(vid.to_vec()),
@@ -1655,6 +1647,7 @@ mod tests {
             .post(format!(
                 "{base}/xrpc/blue.catbird.partridge.putRecoveryShare"
             ))
+            .header("authorization", bearer(PUT_RECOVERY_SHARE))
             .json(&json!({
                 "did": ALICE_DID,
                 "vdeviceId": AtBytes(vid.to_vec()),
@@ -1673,9 +1666,10 @@ mod tests {
         // Tombstone replay on startup MUST prevent the deleted share from resurrecting!
         std::fs::copy(&backup_db_path, &db_path).unwrap();
         let restarted = RecoveryServer::start_ephemeral(
-            "did:web:recovery.catbird.test",
+            SERVICE_DID,
             Some(&db_path),
             &tombstone_path,
+            TestCaller::key_resolver(&[&alice]),
         )
         .await
         .unwrap();
@@ -1685,6 +1679,7 @@ mod tests {
             .post(format!(
                 "{rbase}/xrpc/blue.catbird.partridge.getRecoveryShare"
             ))
+            .header("authorization", bearer(GET_RECOVERY_SHARE))
             .json(&json!({
                 "did": ALICE_DID,
                 "vdeviceId": AtBytes(vid.to_vec()),
@@ -1700,6 +1695,7 @@ mod tests {
             .get(format!(
                 "{rbase}/xrpc/blue.catbird.partridge.listRecoveryShares?did={ALICE_DID}"
             ))
+            .header("authorization", bearer(LIST_RECOVERY_SHARES))
             .send()
             .await
             .unwrap()
@@ -1718,6 +1714,7 @@ mod tests {
             .post(format!(
                 "{rbase}/xrpc/blue.catbird.partridge.putRecoveryShare"
             ))
+            .header("authorization", bearer(PUT_RECOVERY_SHARE))
             .json(&json!({
                 "did": ALICE_DID,
                 "vdeviceId": AtBytes(vid2.to_vec()),
@@ -1735,6 +1732,7 @@ mod tests {
                 .post(format!(
                     "{rbase}/xrpc/blue.catbird.partridge.getRecoveryShare"
                 ))
+                .header("authorization", bearer(GET_RECOVERY_SHARE))
                 .json(&json!({
                     "did": ALICE_DID,
                     "vdeviceId": AtBytes(vid2.to_vec()),
@@ -1752,6 +1750,7 @@ mod tests {
             .post(format!(
                 "{rbase}/xrpc/blue.catbird.partridge.getRecoveryShare"
             ))
+            .header("authorization", bearer(GET_RECOVERY_SHARE))
             .json(&json!({
                 "did": ALICE_DID,
                 "vdeviceId": AtBytes(vid2.to_vec()),

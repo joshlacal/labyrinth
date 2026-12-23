@@ -4,22 +4,23 @@ Engineering and coding-agent guidelines for the `labyrinth` workspace.
 
 ## Naming & Wire Namespace Contract
 
-- **Repository & Cargo packages:** Currently named **`labyrinth`** (`labyrinth`, `labyrinth-protocol`, `labyrinth-witness`, `labyrinth-recovery`). A coordinated crate and repository rename to **`partridge`** is planned; do **not** rename Cargo package names in isolation without updating sibling path dependencies in `catbird-mls`, `catbird-mls-web`, `CatbirdMLSCore` (`apple-artifact-manifest.py` / `rebuild-ffi.sh`), `catmos`, and CI workflows.
+- **Repository & Cargo packages:** Currently named **`labyrinth`** (`labyrinth`, `labyrinth-protocol`, `labyrinth-service-auth`, `labyrinth-witness`, `labyrinth-recovery`). A coordinated crate and repository rename to **`partridge`** is planned; do **not** rename Cargo package names in isolation without updating sibling path dependencies in `catbird-mls`, `catbird-mls-web`, `CatbirdMLSCore` (`apple-artifact-manifest.py` / `rebuild-ffi.sh`), `catmos`, and CI workflows.
 - **Wire & Lexicon namespace:** Already cut over on `main` (`partridge-cutover-20261214`, PR `#30`) to **`blue.catbird.partridge.*`** under `lexicons/blue/catbird/partridge/`. Never introduce new `blue.catbird.labyrinth.*` NSIDs, Space URIs, or XRPC endpoints.
 
 ## Workspace Crates & Safety Rules
 
-All four crates use `edition = "2024"`, `rust-version = "1.88"`, and enforce **`#![forbid(unsafe_code)]`** in every library and binary target (`52be84e210df`):
+All five crates use `edition = "2024"`, `rust-version = "1.88"`, and enforce **`#![forbid(unsafe_code)]`** in every library and binary target (`52be84e210df`):
 
 1. **`labyrinth` (root):** Sans-I/O protocol engine (`aead`, `hpke`, `epoch`, `mek`, `message`, `vault_key_table`, `recovery_code`, `virtual_device`, `otc`, `deletion`, `attachment`, `fingerprint`), `blue.catbird.partridge.*` record codecs (`src/records/`), async storage traits (`Send + Sync` native, `?Send` on `wasm32`), `SpaceMailboxStore` / `SpaceThreadStore`, `CompositeDirectory`, and `CircleOwnerState` / `ReadState` CRDTs (`src/client/owner_state.rs`).
 2. **`labyrinth-protocol` (`labyrinth-protocol/`):** Zero-secrets shared verification and transit primitives: `I13` ES256 receipt & blinded `archive_commitment` checks, `EpochPublicHeader` hash chains + `membersHash` + `PARTRIDGE-PROMOTE-V1:` `promotionSig`, `0xFF02` MLS leaf epoch-floor extension codec (`leaf_extension.rs`), `SequencerReceiptKeyBinding`, `MemberDeviceKeyBinding`, `RecoveryCustodianBinding`, `derive_space_read_capability` (`catbird.labyrinth.space-read-cap.v1`), and V3 hybrid-PQ recovery-share transit (`X25519 + ML-KEM-768`, `recovery_transit.rs`).
 3. **`labyrinth-witness` (`labyrinth-witness/`):** Standalone Axum + SQLite transparency witness (`#labyrinth_witness`, `CB-47`) serving `blue.catbird.partridge.{publishEpochHead,getEpochHead,purgeMailbox,publishCustodianBinding,getCustodianBinding}` and `/.well-known/did.json`.
 4. **`labyrinth-recovery` (`labyrinth-recovery/`):** Standalone Axum + SQLite + fsynced HMAC external-tombstone custodian (`#labyrinth_recovery`, `CB-48`) serving `blue.catbird.partridge.{getRecoveryShareCapabilities,putRecoveryShare,getRecoveryShare,deleteRecoveryShare,listRecoveryShares}` with per-DID/per-IP rate limiting and V3 hybrid-PQ share transit sealing.
+5. **`labyrinth-service-auth` (`labyrinth-service-auth/`):** Caller authentication for the two services: `CallerAuth` wraps Petrel's `ServiceAuthVerifier`, and `network_key_resolver` looks up signing keys. Every account-scoped handler MUST call `CallerAuth::verify` with its own route NSID before it parses the body or touches state, and use the returned DID as the account. Never take the caller from another header, the body or the query. The `test-support` feature mints tokens and forged requests for tests only.
 
 ## Sibling Dependencies
 
 Cargo resolves two sibling repositories beside `labyrinth/` (matching revisions pinned in `.github/workflows/ci.yml`):
-- `../Petrel` (`rust/petrel-spaces`, `rust/petrel-crypto`)
+- `../Petrel` (`rust/petrel-spaces`, `rust/petrel-crypto`, `rust/petrel-atproto`)
 - `../catbird-atproto` (`atproto-spaces`)
 
 ## Key Protocol & Verification Invariants
@@ -32,7 +33,7 @@ Cargo resolves two sibling repositories beside `labyrinth/` (matching revisions 
 ## Build, Test & Deep Verification Commands
 
 ```bash
-# Tier-1 format, clippy (all 4 workspace crates), and release tests
+# Tier-1 format, clippy (all 5 workspace crates), and release tests
 cargo fmt --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo clippy --workspace --all-targets -- -D warnings

@@ -12,17 +12,27 @@ Standalone rate-limited, hybrid-PQ-sealed version-3 Partridge recovery-share cus
 - **Constant-time verification & lockout:** `fetchVerifier` comparisons use `subtle::ConstantTimeEq`. Wrong attempts trigger per-DID and per-IP `429 RateLimited` lockouts (`MAX_BAD_ATTEMPTS = 5`, `DEFAULT_LOCKOUT_SECS = 300`, `Retry-After` header).
 - **Hybrid-PQ transit sealing (`Rule I16`):** Released shares are encapsulated to the caller's single-use 1,216-byte hybrid post-quantum `recipientPublicKey` (`X25519 || ML-KEM-768`, `labyrinth_protocol::seal_recovery_share`) bound to `did || 0x00 || vid`.
 
+## Caller Authentication
+
+Account-scoped routes require `Authorization: Bearer <token>`, where the token is an AT Protocol service-auth JWT from the calling account's PDS. The caller is the token's verified issuer. A `did` in the body or query is optional and must equal that issuer (`403 Forbidden` otherwise). The `x-catbird-did` and `x-caller-did` headers are ignored.
+
+- The signature must verify against the `#atproto` key in the issuer's DID document, `aud` must be this service's DID, and `lxm` must be the NSID of the route being called.
+- `jti` is required and works once, so every attempt, including a retry, needs a new token. A token may live for at most 120 seconds.
+- Any failure, including a failed DID lookup, returns `401` before the request body is parsed or any state changes.
+
+See [Caller authentication](../README.md#caller-authentication) for what this does not protect against, and for the rule that the service runs as a single instance.
+
 ## HTTP & XRPC Surface (`blue.catbird.partridge.*`)
 
-| Route | Method | Purpose |
-|---|---|---|
-| `/.well-known/did.json` | `GET` | Publishes `{serviceDid}`, `#labyrinth-recovery-1` verification method, and `#labyrinth_recovery` service endpoint |
-| `/xrpc/blue.catbird.partridge.getRecoveryShareCapabilities` | `GET` | Reports active hybrid-PQ transit suite (`RECOVERY_SHARE_PQ_SUITE`), transit protocol version, and key IDs |
-| `/xrpc/blue.catbird.partridge.putRecoveryShare` | `POST` | Stores a KEK-encrypted 32-byte share and `fetchVerifier`, rejecting tombstoned `(did, vdeviceId)` pairs with `409 RecoveryShareConflict` |
-| `/xrpc/blue.catbird.partridge.getRecoveryShare` | `POST` | Enforces rate limits, checks `fetchVerifier` in constant time, and returns the share sealed under hybrid-PQ `X25519 + ML-KEM-768` |
-| `/xrpc/blue.catbird.partridge.deleteRecoveryShare` | `POST` | Fsyncs the external HMAC tombstone journal first, then deletes the SQLite ciphertext row |
-| `/xrpc/blue.catbird.partridge.listRecoveryShares` | `GET` | Lists active share metadata (`vdeviceId`, `mechanism`, timestamps, `fetchCount`) for the authenticated DID |
+| Route | Method | Caller | Purpose |
+|---|---|---|---|
+| `/.well-known/did.json` | `GET` | Public | Publishes `{serviceDid}`, `#labyrinth-recovery-1` verification method, and `#labyrinth_recovery` service endpoint |
+| `/xrpc/blue.catbird.partridge.getRecoveryShareCapabilities` | `GET` | Public | Reports active hybrid-PQ transit suite (`RECOVERY_SHARE_PQ_SUITE`), transit protocol version, and key IDs |
+| `/xrpc/blue.catbird.partridge.putRecoveryShare` | `POST` | Account token | Stores a KEK-encrypted 32-byte share and `fetchVerifier`, rejecting tombstoned `(did, vdeviceId)` pairs with `409 RecoveryShareConflict` |
+| `/xrpc/blue.catbird.partridge.getRecoveryShare` | `POST` | Account token | Enforces rate limits, checks `fetchVerifier` in constant time, and returns the share sealed under hybrid-PQ `X25519 + ML-KEM-768` |
+| `/xrpc/blue.catbird.partridge.deleteRecoveryShare` | `POST` | Account token | Fsyncs the external HMAC tombstone journal first, then deletes the SQLite ciphertext row |
+| `/xrpc/blue.catbird.partridge.listRecoveryShares` | `GET` | Account token | Lists active share metadata (`vdeviceId`, `mechanism`, timestamps, `fetchCount`) for the authenticated DID |
 
 ## Embedding & Testing
 
-`RecoveryServer::start_ephemeral(service_did, db_path_or_mem, tombstone_path)` starts an in-process loopback server on `127.0.0.1:0` (`cargo test -p labyrinth-recovery`).
+`RecoveryServer::start_ephemeral(service_did, db_path_or_mem, tombstone_path, key_resolver)` starts an in-process loopback server on `127.0.0.1:0` (`cargo test -p labyrinth-recovery`). `key_resolver` supplies the accounts' signing keys. Tests get a fixed one, and matching tokens, from the `test-support` feature of `labyrinth-service-auth`.

@@ -23,6 +23,7 @@ use labyrinth_protocol::{
     EpochPublicHeader, ProtocolError, RecoveryCustodianBinding, transcripts::push_len_prefixed,
     verify_epoch_public_chain,
 };
+use labyrinth_service_auth::{CallerAuth, CallerAuthError, ServiceAuthKeyResolver};
 use rand::RngCore as _;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -33,6 +34,11 @@ pub const WITNESS_EPOCH_DOMAIN_V1: &[u8] = b"CATBIRD-LABYRINTH-WITNESS-EPOCH-V1\
 pub const WITNESS_CUSTODIAN_DOMAIN_V1: &[u8] = b"CATBIRD-LABYRINTH-WITNESS-CUSTODIAN-V1\0";
 const MAX_EPOCH_NUMBER: u64 = 1 << 40;
 const MAX_CHAIN_HEADERS: usize = 1024;
+
+// Route NSIDs. The router path and the token's required `lxm` both come from these.
+const PUBLISH_EPOCH_HEAD: &str = "blue.catbird.partridge.publishEpochHead";
+const PURGE_MAILBOX: &str = "blue.catbird.partridge.purgeMailbox";
+const PUBLISH_CUSTODIAN_BINDING: &str = "blue.catbird.partridge.publishCustodianBinding";
 
 #[derive(Debug, thiserror::Error)]
 pub enum WitnessError {
@@ -55,6 +61,9 @@ impl WitnessError {
             code,
             message: message.into(),
         }
+    }
+    fn forbidden(message: impl Into<String>) -> Self {
+        Self::api(StatusCode::FORBIDDEN, "Forbidden", message)
     }
     fn invalid(message: impl Into<String>) -> Self {
         Self::api(StatusCode::BAD_REQUEST, "InvalidRequest", message)
@@ -91,6 +100,16 @@ impl IntoResponse for WitnessError {
             )
                 .into_response(),
         }
+    }
+}
+
+impl From<CallerAuthError> for WitnessError {
+    fn from(error: CallerAuthError) -> Self {
+        Self::api(
+            StatusCode::UNAUTHORIZED,
+            error.code(),
+            "a valid account service token is required",
+        )
     }
 }
 
@@ -319,13 +338,16 @@ pub struct WitnessState {
     service_endpoint: Mutex<String>,
     signing_key: SigningKey,
     db: Mutex<Connection>,
+    caller_auth: CallerAuth,
 }
 
 impl WitnessState {
+    /// `key_resolver` finds the signing keys that prove which account is calling.
     pub fn open(
         service_did: impl Into<String>,
         db_path: Option<&Path>,
         signing_seed: Option<[u8; 32]>,
+        key_resolver: Arc<dyn ServiceAuthKeyResolver>,
     ) -> Result<Arc<Self>> {
         let service_did = service_did.into();
         validate_did(&service_did, "service_did")?;
@@ -413,6 +435,7 @@ impl WitnessState {
             .unwrap_or_else(|| "http://127.0.0.1".to_owned());
 
         Ok(Arc::new(Self {
+            caller_auth: CallerAuth::new(&service_did, key_resolver),
             service_did,
             key_id,
             service_endpoint: Mutex::new(default_endpoint),
@@ -462,8 +485,9 @@ impl WitnessServer {
     pub async fn start_ephemeral(
         service_did: impl Into<String>,
         db_path_or_mem: Option<&Path>,
+        key_resolver: Arc<dyn ServiceAuthKeyResolver>,
     ) -> Result<Self> {
-        let state = WitnessState::open(service_did, db_path_or_mem, None)?;
+        let state = WitnessState::open(service_did, db_path_or_mem, None, key_resolver)?;
         Self::serve_on("127.0.0.1:0", state).await
     }
 
@@ -544,19 +568,16 @@ pub fn router(state: Arc<WitnessState>) -> Router {
     Router::new()
         .route("/.well-known/did.json", get(well_known_did))
         .route(
-            "/xrpc/blue.catbird.partridge.publishEpochHead",
+            &format!("/xrpc/{PUBLISH_EPOCH_HEAD}"),
             post(publish_epoch_head),
         )
         .route(
             "/xrpc/blue.catbird.partridge.getEpochHead",
             get(get_epoch_head),
         )
+        .route(&format!("/xrpc/{PURGE_MAILBOX}"), post(purge_mailbox))
         .route(
-            "/xrpc/blue.catbird.partridge.purgeMailbox",
-            post(purge_mailbox),
-        )
-        .route(
-            "/xrpc/blue.catbird.partridge.publishCustodianBinding",
+            &format!("/xrpc/{PUBLISH_CUSTODIAN_BINDING}"),
             post(publish_custodian_binding),
         )
         .route(
@@ -570,78 +591,13 @@ fn now_rfc3339() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-fn extract_did_from_headers(headers: &HeaderMap) -> Result<Option<String>> {
-    let mut found: Option<String> = None;
-    let mut consider = |candidate: String| -> Result<()> {
-        validate_did(&candidate, "caller DID")?;
-        if let Some(prev) = &found
-            && prev != &candidate
-        {
-            return Err(WitnessError::invalid(
-                "conflicting caller DID across headers",
-            ));
-        }
-        found = Some(candidate);
-        Ok(())
-    };
-
-    if let Some(val) = headers
-        .get("catbird-partridge-write")
-        .and_then(|v| v.to_str().ok())
-    {
-        let raw = URL_SAFE_NO_PAD
-            .decode(val.trim())
-            .or_else(|_| URL_SAFE.decode(val.trim()))
-            .map_err(|_| WitnessError::invalid("invalid catbird-partridge-write claim"))?;
-        let obj: Value = serde_json::from_slice(&raw)
-            .map_err(|_| WitnessError::invalid("invalid catbird-partridge-write JSON"))?;
-        if let Some(did) = obj.get("did").and_then(|v| v.as_str()) {
-            consider(did.to_owned())?;
-        }
-    }
-    if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok())
-        && let Some(token) = auth
-            .strip_prefix("Bearer ")
-            .or_else(|| auth.strip_prefix("bearer "))
-        && let Some(payload_b64) = token.trim().split('.').nth(1)
-        && let Ok(raw) = URL_SAFE_NO_PAD
-            .decode(payload_b64)
-            .or_else(|_| URL_SAFE.decode(payload_b64))
-        && let Ok(obj) = serde_json::from_slice::<Value>(&raw)
-        && let Some(did) = obj
-            .get("iss")
-            .or_else(|| obj.get("sub"))
-            .and_then(|v| v.as_str())
-        && is_bare_did(did)
-    {
-        consider(did.to_owned())?;
-    }
-    for header_name in ["x-catbird-did", "x-caller-did"] {
-        if let Some(val) = headers.get(header_name).and_then(|v| v.to_str().ok()) {
-            consider(val.trim().to_owned())?;
-        }
-    }
-    Ok(found)
-}
-
-fn resolve_caller_did(headers: &HeaderMap, body_did: Option<&str>) -> Result<String> {
-    let hdr = extract_did_from_headers(headers)?;
-    match (hdr, body_did) {
-        (Some(h), Some(b)) => {
-            validate_did(b, "did")?;
-            if h != b {
-                return Err(WitnessError::invalid(
-                    "body did disagrees with authenticated caller header",
-                ));
-            }
-            Ok(h)
-        }
-        (Some(h), None) => Ok(h),
-        (None, Some(b)) => {
-            validate_did(b, "did")?;
-            Ok(b.to_owned())
-        }
-        (None, None) => Err(WitnessError::invalid("missing caller did")),
+/// A request may repeat its account DID, but only the verified caller's own.
+fn require_own_account(caller: &str, stated: Option<&str>) -> Result<()> {
+    match stated {
+        Some(stated) if stated != caller => Err(WitnessError::forbidden(
+            "the stated account is not the authenticated caller",
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -688,12 +644,16 @@ async fn publish_epoch_head(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<Value>> {
+    let did = state
+        .caller_auth
+        .verify(&headers, PUBLISH_EPOCH_HEAD)
+        .await?;
     let input: PublishEpochHeadIn =
         serde_json::from_slice(&body).map_err(|e| WitnessError::invalid(e.to_string()))?;
     if let Some(ref sig) = input.promotion_sig {
         fixed::<64>(&sig.0, "promotionSig")?;
     }
-    let did = resolve_caller_did(&headers, input.did.as_deref())?;
+    require_own_account(&did, input.did.as_deref())?;
     let header = input.epoch.to_protocol_header()?;
     header.verify(&did, None).map_err(map_protocol_err)?;
     let epoch_json = serde_json::to_string(&input.epoch).map_err(|_| WitnessError::internal())?;
@@ -976,12 +936,13 @@ async fn purge_mailbox(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<Value>> {
+    let did = state.caller_auth.verify(&headers, PURGE_MAILBOX).await?;
     let input: PurgeMailboxIn = if body.is_empty() {
         PurgeMailboxIn { did: None }
     } else {
         serde_json::from_slice(&body).map_err(|e| WitnessError::invalid(e.to_string()))?
     };
-    let did = resolve_caller_did(&headers, input.did.as_deref())?;
+    require_own_account(&did, input.did.as_deref())?;
     let mut conn = state.db.lock().map_err(|_| WitnessError::internal())?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
@@ -1033,6 +994,10 @@ async fn publish_custodian_binding(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<Value>> {
+    let did = state
+        .caller_auth
+        .verify(&headers, PUBLISH_CUSTODIAN_BINDING)
+        .await?;
     let parsed: PublishCustodianInput =
         serde_json::from_slice(&body).map_err(|e| WitnessError::invalid(e.to_string()))?;
     let binding = match parsed {
@@ -1040,13 +1005,7 @@ async fn publish_custodian_binding(
             binding
         }
     };
-    if let Some(hdr_did) = extract_did_from_headers(&headers)?
-        && hdr_did != binding.account_did
-    {
-        return Err(WitnessError::invalid(
-            "custodian binding account_did disagrees with caller header",
-        ));
-    }
+    require_own_account(&did, Some(&binding.account_did))?;
     binding.validate_structure().map_err(map_protocol_err)?;
     let received_at = now_rfc3339();
     let binding_json = serde_json::to_string(&binding).map_err(|_| WitnessError::internal())?;
@@ -1177,6 +1136,9 @@ async fn get_custodian_binding(
 }
 
 #[cfg(test)]
+mod caller_auth_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use curve25519_dalek::{
@@ -1190,9 +1152,11 @@ mod tests {
         limits::HAWK_ENC_PUBKEY_LEN,
         transcripts::{EPOCH_ATTEST_PREFIX, EPOCH_PREV_SIG_PREFIX, EPOCH_SELF_SIG_PREFIX},
     };
+    use labyrinth_service_auth::test_support::TestCaller;
     use sha2::{Digest as _, Sha512};
 
-    const ALICE_DID: &str = "did:plc:alicewitness00000000000000";
+    const SERVICE_DID: &str = "did:web:witness.catbird.blue";
+    const ALICE_DID: &str = "did:plc:alicealicealicealicealic";
 
     fn test_xeddsa_sign(secret: &[u8; 32], msg: &[u8], z: &[u8; 64]) -> ([u8; 32], [u8; 64]) {
         let clamped = clamp_integer(*secret);
@@ -1232,7 +1196,7 @@ mod tests {
         (mont_pub, sig)
     }
 
-    fn make_epoch_wire(
+    pub(super) fn make_epoch_wire(
         did: &str,
         seq: u64,
         transport_sk: &SigningKey,
@@ -1288,10 +1252,15 @@ mod tests {
     #[tokio::test]
     async fn witness_http_monotonic_chain_fork_purge_and_custodian_binding() {
         let tmp = tempfile::NamedTempFile::new().unwrap();
-        let server =
-            WitnessServer::start_ephemeral("did:web:witness.catbird.test", Some(tmp.path()))
-                .await
-                .unwrap();
+        let alice = TestCaller::new(ALICE_DID);
+        let bearer = |nsid| alice.bearer(SERVICE_DID, nsid);
+        let server = WitnessServer::start_ephemeral(
+            SERVICE_DID,
+            Some(tmp.path()),
+            TestCaller::key_resolver(&[&alice]),
+        )
+        .await
+        .unwrap();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let base = server.base_url().to_owned();
 
@@ -1304,7 +1273,7 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(did_doc["id"], "did:web:witness.catbird.test");
+        assert_eq!(did_doc["id"], SERVICE_DID);
         assert_eq!(did_doc["verificationMethod"][0]["type"], "Multikey");
 
         // 2. Monotonic epoch head chain (0 -> 1 -> 2)
@@ -1318,6 +1287,7 @@ mod tests {
                 .post(format!(
                     "{base}/xrpc/blue.catbird.partridge.publishEpochHead"
                 ))
+                .header("authorization", bearer(PUBLISH_EPOCH_HEAD))
                 .json(&json!({ "did": ALICE_DID, "epoch": ep }))
                 .send()
                 .await
@@ -1342,6 +1312,7 @@ mod tests {
             .post(format!(
                 "{base}/xrpc/blue.catbird.partridge.publishEpochHead"
             ))
+            .header("authorization", bearer(PUBLISH_EPOCH_HEAD))
             .json(&json!({ "did": ALICE_DID, "epoch": &e1 }))
             .send()
             .await
@@ -1354,6 +1325,7 @@ mod tests {
             .post(format!(
                 "{base}/xrpc/blue.catbird.partridge.publishEpochHead"
             ))
+            .header("authorization", bearer(PUBLISH_EPOCH_HEAD))
             .json(&json!({ "did": ALICE_DID, "epoch": &fork1 }))
             .send()
             .await
@@ -1366,6 +1338,7 @@ mod tests {
             .post(format!(
                 "{base}/xrpc/blue.catbird.partridge.publishEpochHead"
             ))
+            .header("authorization", bearer(PUBLISH_EPOCH_HEAD))
             .json(&json!({ "did": ALICE_DID, "epoch": &gap4 }))
             .send()
             .await
@@ -1411,6 +1384,7 @@ mod tests {
             .post(format!(
                 "{base}/xrpc/blue.catbird.partridge.publishCustodianBinding"
             ))
+            .header("authorization", bearer(PUBLISH_CUSTODIAN_BINDING))
             .json(&json!({ "binding": b1 }))
             .send()
             .await
@@ -1443,6 +1417,7 @@ mod tests {
             .post(format!(
                 "{base}/xrpc/blue.catbird.partridge.publishCustodianBinding"
             ))
+            .header("authorization", bearer(PUBLISH_CUSTODIAN_BINDING))
             .json(&json!({ "binding": bad_sig_binding }))
             .send()
             .await
@@ -1464,6 +1439,7 @@ mod tests {
             .post(format!(
                 "{base}/xrpc/blue.catbird.partridge.publishCustodianBinding"
             ))
+            .header("authorization", bearer(PUBLISH_CUSTODIAN_BINDING))
             .json(&json!({ "binding": b2 }))
             .send()
             .await
@@ -1478,6 +1454,7 @@ mod tests {
             .post(format!(
                 "{base}/xrpc/blue.catbird.partridge.publishCustodianBinding"
             ))
+            .header("authorization", bearer(PUBLISH_CUSTODIAN_BINDING))
             .json(&json!({ "binding": rollback_b }))
             .send()
             .await
@@ -1510,6 +1487,7 @@ mod tests {
         // 4. purgeMailbox raises floor to 2 (restartEpochNumber = 3) and rejects rollback to <= 2.
         let purge_res: Value = client
             .post(format!("{base}/xrpc/blue.catbird.partridge.purgeMailbox"))
+            .header("authorization", bearer(PURGE_MAILBOX))
             .json(&json!({ "did": ALICE_DID }))
             .send()
             .await
@@ -1523,6 +1501,7 @@ mod tests {
             .post(format!(
                 "{base}/xrpc/blue.catbird.partridge.publishEpochHead"
             ))
+            .header("authorization", bearer(PUBLISH_EPOCH_HEAD))
             .json(&json!({ "did": ALICE_DID, "epoch": &e0 }))
             .send()
             .await
@@ -1534,6 +1513,7 @@ mod tests {
             .post(format!(
                 "{base}/xrpc/blue.catbird.partridge.publishEpochHead"
             ))
+            .header("authorization", bearer(PUBLISH_EPOCH_HEAD))
             .json(&json!({ "did": ALICE_DID, "epoch": &e3 }))
             .send()
             .await
