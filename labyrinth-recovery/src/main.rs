@@ -8,6 +8,7 @@ use labyrinth_recovery::{
     DEFAULT_LOCKOUT_SECS, MAX_BAD_ATTEMPTS, RecoveryConfig, RecoveryCrypto, RecoveryServer,
     RecoveryState,
 };
+use labyrinth_service_auth::network_key_resolver;
 use zeroize::Zeroizing;
 
 #[tokio::main]
@@ -45,6 +46,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         kek_bytes,
         max_bad_attempts: MAX_BAD_ATTEMPTS,
         lockout_secs: DEFAULT_LOCKOUT_SECS,
+        key_resolver: network_key_resolver()?,
     })?;
 
     let server = RecoveryServer::serve_on(&bind_addr, state).await?;

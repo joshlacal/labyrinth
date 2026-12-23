@@ -1,0 +1,23 @@
+[package]
+name = "labyrinth-service-auth"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+description = "AT Protocol service-token caller authentication for the standalone labyrinth-recovery and labyrinth-witness services"
+
+[features]
+# Token minting and forged-request builders for the service test suites. Never enabled by a
+# service's normal dependencies.
+test-support = ["dep:base64"]
+
+[dependencies]
+base64 = { version = "0.22", optional = true }
+http = "1"
+petrel-atproto = { path = "../../Petrel/rust/petrel-atproto" }
+petrel-crypto = { path = "../../Petrel/rust/petrel-crypto" }
+thiserror = "2"
+
+[dev-dependencies]
+base64 = "0.22"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

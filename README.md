@@ -4,7 +4,7 @@ Post-quantum encrypted message-history backup, multi-device recovery, and Circle
 
 ## Naming & Wire Namespace (`labyrinth` crate vs. `blue.catbird.partridge.*`)
 
-- **Crate & repository name:** Currently **`labyrinth`** (Cargo workspace members: `labyrinth`, `labyrinth-protocol`, `labyrinth-witness`, `labyrinth-recovery`), with a planned crate/repository rename to **`partridge`** for naming consistency with `catbird`, `petrel`, and `swan`.
+- **Crate & repository name:** Currently **`labyrinth`** (Cargo workspace members: `labyrinth`, `labyrinth-protocol`, `labyrinth-service-auth`, `labyrinth-witness`, `labyrinth-recovery`), with a planned crate/repository rename to **`partridge`** for naming consistency with `catbird`, `petrel`, and `swan`.
 - **Active wire & lexicon namespace:** Already cut over on `main` (`partridge-cutover-20261214`, PR `#30`) to **`blue.catbird.partridge.*`** (`lexicons/blue/catbird/partridge/`), including post-OAuth stateless QR Partridge device handoff, `PARTRIDGE-PROMOTE-V1:` `promotionSig`, and WebAuthn `rpId` binding.
 - **Zero `unsafe` code:** Every crate and binary in this workspace enforces `#![forbid(unsafe_code)]`.
 
@@ -51,11 +51,27 @@ The service split lets operators run the following roles separately. The current
 | `src/store/` | Async traits (`MailboxStore`, `ThreadStore`, `MailboxDirectory`, `KeyPublisher`), `MemoryBackend`, `PdsDirectory`/`PdsPublisher`, and `SpaceMailboxStore` / `SpaceThreadStore` / `MemorySpaceHost` |
 | `src/client/` | `Labyrinth` client, `CompositeDirectory` (PDS × `#labyrinth_witness` + offline own-chain fallback), multi-shard + `ownerBatch` gap rescue, and `CircleOwnerState` / `ReadState` CRDTs |
 | `labyrinth-protocol/` | Zero-secrets verifier & transit crate (`I13` receipts, `EpochPublicHeader` + `promotionSig`, `0xFF02` leaf extension codec, `SequencerReceiptKeyBinding`, `MemberDeviceKeyBinding`, `RecoveryCustodianBinding`, `derive_space_read_capability`, V3 hybrid-PQ share transit) |
+| `labyrinth-service-auth/` | Service-token caller authentication shared by the two standalone services |
 | `labyrinth-witness/` | Standalone HTTP + SQLite epoch-head and `RecoveryCustodianBinding` transparency witness (`#labyrinth_witness`) |
 | `labyrinth-recovery/` | Standalone HTTP + SQLite + fsynced external-tombstone v3 recovery-share custodian (`#labyrinth_recovery`) |
 | `lexicons/blue/catbird/partridge/` | Active `blue.catbird.partridge.*` record and XRPC lexicons |
 
 **We do not claim wire compatibility with Meta's Messenger.** Meta publishes no test vectors; Catbird's vectors live in `tests/vectors/` and `tests/fixtures/`.
+
+## Caller Authentication
+
+`labyrinth-recovery` and `labyrinth-witness` identify the caller of an account-scoped route by a verified AT Protocol service token (`labyrinth-service-auth`). The token must be signed by the account's `#atproto` key, addressed to that service, bound to the route's NSID, used once, and valid for at most 120 seconds. No other header, and no `did` in the request, identifies a caller.
+
+Each service accepts exactly two audience (`aud`) forms: its DID alone, or its DID with its own service ID (`did#labyrinth_recovery` or `did#labyrinth_witness`). The IDs match the service entries in each `/.well-known/did.json`. The second form lets an app ask for a narrow OAuth `rpc` permission, which names one service, instead of a wildcard.
+
+These routes stay public: `/.well-known/did.json` on both services, `getRecoveryShareCapabilities` on recovery, and `getEpochHead` and `getCustodianBinding` on the witness.
+
+Limits:
+
+- **A PDS session is enough to act for its account.** Anyone who holds the account's PDS session, or its signing key, can obtain these tokens. On the recovery service they can store, list and delete shares; releasing a share also needs the fetch token. On the witness they can purge the account's epoch history, register its first keys and publish a custodian binding, and `promotionSig` is accepted but not verified. Do not treat the witness as a source of account keys.
+- **No device-signed claim is checked.** The services have no table of an account's devices. Adding one is a separate decision.
+- **Run each service as a single instance.** Used tokens are remembered in process memory. A second instance would accept a token the first has already seen, and a token used just before a restart can be replayed until it expires (at most 120 seconds plus 5 seconds of clock skew).
+- **A replaced signing key can work for up to 5 more minutes**, because fetched keys are cached for that long. An expired entry is never used, so an account whose DID document cannot be fetched is refused.
 
 ## Running the Tests
 
@@ -63,6 +79,7 @@ Clone `Petrel` and `catbird-atproto` beside `labyrinth/` (Rust `1.88+`, `edition
 
 ```bash
 cargo test --release                  # release mode keeps ML-KEM and GF(32) recovery-code tests fast
+cargo test --release --workspace      # adds the protocol, service-auth, witness and recovery crates
 cargo test --release --all-features   # includes sim and plant_p16 fault-injection paths
 cargo clippy --all-targets --all-features -- -D warnings
 cargo fmt --check

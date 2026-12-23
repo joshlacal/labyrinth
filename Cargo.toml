@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "labyrinth-protocol", "labyrinth-witness", "labyrinth-recovery"]
+members = [".", "labyrinth-protocol", "labyrinth-service-auth", "labyrinth-witness", "labyrinth-recovery"]
 resolver = "2"
 
 [package]

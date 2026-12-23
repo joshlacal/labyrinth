@@ -8,6 +8,7 @@ description = "Standalone Labyrinth epoch-head and RecoveryCustodianBinding tran
 
 [dependencies]
 labyrinth-protocol = { path = "../labyrinth-protocol" }
+labyrinth-service-auth = { path = "../labyrinth-service-auth" }
 axum = "0.8"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
@@ -25,6 +26,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
+labyrinth-service-auth = { path = "../labyrinth-service-auth", features = ["test-support"] }
 curve25519-dalek = "4"
 reqwest = { version = "0.12", features = ["json"] }
 tempfile = "3"

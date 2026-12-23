@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 
+use labyrinth_service_auth::network_key_resolver;
 use labyrinth_witness::{WitnessServer, WitnessState};
 
 #[tokio::main]
@@ -33,7 +34,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             arr
         });
 
-    let state = WitnessState::open(&service_did, db_path.as_deref(), seed)?;
+    let state = WitnessState::open(
+        &service_did,
+        db_path.as_deref(),
+        seed,
+        network_key_resolver()?,
+    )?;
     let server = WitnessServer::serve_on(&bind_addr, state).await?;
     tracing::info!(
         did = %server.service_did(),
