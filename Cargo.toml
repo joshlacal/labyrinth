@@ -68,3 +68,6 @@ rand = "0.10"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 ureq = { version = "3", default-features = false }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

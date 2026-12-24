@@ -1,14 +1,11 @@
-//! Mixed-version (`N-1` / `N`) `CircleOwnerState` CRDT & OwnerMailbox AAD compatibility proptests.
+//! Convergence of `CircleOwnerState` copies and compatibility of stored records.
 //!
-//! Exercises:
-//! 1. `N-1` peers (alpha `at://{did}/space/...` URIs, unversioned `__acl__:<did>` tombstones
-//!    without `__acl_ver__:<did>`, legacy `aclRemovedCleared:<ver>` strings, and
-//!    `OWNER_STATE_AAD_PREFIX_LEGACY_V1` records at `cas_version == 0`) exchanging and merging
-//!    with `N` peers (`at:space/{did}/...`, explicit `__acl_ver__`/`__acl_cleared__`, `V2` AAD at
-//!    `cas_version >= 1`).
-//! 2. Exact convergence across all 6 permutation orders of 3-way merges (`(a⊔b)⊔c`, etc.),
-//!    tombstone dominance, and explicit fail-closed `Err` on mismatched `circleId`/`spaceUri`,
-//!    malformed ACL versions, or `V1`-AAD replay into a `cas_version >= 1` slot.
+//! 1. Any three valid copies of one Circle's state merge to the same result in
+//!    every order, and no merge approves an account that the newest decision
+//!    about it removed.
+//! 2. A record from before the roster existed reads as "no roster": it stays
+//!    listable, authorizes nobody, and is replaced by the owner's confirmation.
+//! 3. A record sealed with the unversioned AAD never opens in a versioned slot.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -16,13 +13,12 @@ use std::sync::Arc;
 use futures::executor::block_on;
 use labyrinth::aead;
 use labyrinth::client::{
-    ACL_CLEARED_TOMBSTONE_PREFIX, ACL_REMOVE_PENDING, ACL_REMOVE_PENDING_ROTATED,
-    ACL_TOMBSTONE_PREFIX, ACL_TOMBSTONE_VER_PREFIX, Backends, CircleOwnerState, Clock,
-    CompositeDirectory, Labyrinth,
+    Backends, CircleOwnerState, Clock, CompositeDirectory, HistoryPolicy, Labyrinth,
+    RosterConfirmation, RosterConfirmed, RosterEntry, RosterStanding, RosterState, WrapDecision,
 };
 use labyrinth::encoding::{kdf32, minos_salt};
 use labyrinth::padding::pad;
-use labyrinth::records::{CircleOwnerStateRecord, nsid};
+use labyrinth::records::{CircleOwnerStateRecord, datetime_from_ms, nsid};
 use labyrinth::sign::Ed25519Transport;
 use labyrinth::store::memory::MemoryBackend;
 use labyrinth::store::space::host::MemorySpaceHost;
@@ -103,7 +99,7 @@ fn seal_legacy_v1_circle_owner_state(
     did: &str,
     rkey: &str,
     epoch_seq: u64,
-    state: &CircleOwnerState,
+    payload: &serde_json::Value,
 ) -> CircleOwnerStateRecord {
     let mut info = Vec::with_capacity(CIRCLE_OWNER_STATE_KDF_LABEL.len() + 8);
     info.extend_from_slice(CIRCLE_OWNER_STATE_KDF_LABEL);
@@ -122,241 +118,115 @@ fn seal_legacy_v1_circle_owner_state(
     }
     aad.extend_from_slice(&epoch_seq.to_be_bytes());
 
-    let json = serde_json::to_vec(state).expect("json");
+    let json = serde_json::to_vec(payload).expect("json");
     let padded = pad(&json);
     let ct = aead::seal(&key, &aad, &padded).expect("seal v1");
-    CircleOwnerStateRecord::new(ct, epoch_seq, state.updated_at.clone()).expect("record")
+    CircleOwnerStateRecord::new(ct, epoch_seq, datetime_from_ms(1_795_000_000_000)).expect("record")
 }
 
-#[derive(Clone, Debug)]
-enum MemberSpec {
-    Absent,
-    Joined(u64),
-    TombstoneUnversioned { rotated: bool },
-    TombstoneVersioned { rotated: bool, birth_ver: u64 },
-    Cleared { ver: u64, legacy_prefix: bool },
-}
-
-fn arb_ver() -> impl Strategy<Value = u64> {
-    prop_oneof![
-        4 => 1u64..=12,
-        1 => Just(0u64),
-        1 => Just(u64::MAX - 1),
-        1 => Just(u64::MAX),
-    ]
-}
-
-fn arb_member_spec(legacy_peer: bool) -> impl Strategy<Value = MemberSpec> {
-    if legacy_peer {
-        prop_oneof![
-            2 => Just(MemberSpec::Absent),
-            3 => arb_ver().prop_map(MemberSpec::Joined),
-            3 => any::<bool>().prop_map(|rotated| MemberSpec::TombstoneUnversioned { rotated }),
-            1 => (arb_ver(), any::<bool>()).prop_map(|(ver, legacy_prefix)| MemberSpec::Cleared { ver, legacy_prefix }),
-        ]
-        .boxed()
-    } else {
-        prop_oneof![
-            2 => Just(MemberSpec::Absent),
-            3 => arb_ver().prop_map(MemberSpec::Joined),
-            3 => (any::<bool>(), arb_ver()).prop_map(|(rotated, birth_ver)| MemberSpec::TombstoneVersioned { rotated, birth_ver }),
-            2 => arb_ver().prop_map(|ver| MemberSpec::Cleared { ver, legacy_prefix: false }),
-        ]
-        .boxed()
-    }
-}
-
-fn arb_timestamp() -> impl Strategy<Value = String> {
-    prop_oneof![
-        Just("2026-11-15T10:00:00.000Z".to_owned()),
-        Just("2026-11-15T10:00:00Z".to_owned()),
-        Just("2026-11-15T10:05:00.000Z".to_owned()),
-        Just("2026-11-15T11:00:00.123Z".to_owned()),
-    ]
-}
-
-fn build_state(
-    legacy_uri: bool,
-    kv: u64,
-    specs: &[MemberSpec; 4],
-    extra_op: Option<(usize, String)>,
-    updated_at: String,
-) -> CircleOwnerState {
-    let mut joined_at_version_by_did = BTreeMap::new();
-    let mut pending_ops = BTreeMap::new();
-    for (idx, spec) in specs.iter().enumerate() {
-        let did = DIDS[idx];
-        match spec {
-            MemberSpec::Absent => {}
-            MemberSpec::Joined(v) => {
-                joined_at_version_by_did.insert(did.to_owned(), *v);
-            }
-            MemberSpec::TombstoneUnversioned { rotated } => {
-                pending_ops.insert(
-                    format!("{ACL_TOMBSTONE_PREFIX}{did}"),
-                    if *rotated {
-                        ACL_REMOVE_PENDING_ROTATED
-                    } else {
-                        ACL_REMOVE_PENDING
-                    }
-                    .to_owned(),
-                );
-            }
-            MemberSpec::TombstoneVersioned { rotated, birth_ver } => {
-                pending_ops.insert(
-                    format!("{ACL_TOMBSTONE_PREFIX}{did}"),
-                    if *rotated {
-                        ACL_REMOVE_PENDING_ROTATED
-                    } else {
-                        ACL_REMOVE_PENDING
-                    }
-                    .to_owned(),
-                );
-                pending_ops.insert(
-                    format!("{ACL_TOMBSTONE_VER_PREFIX}{did}"),
-                    birth_ver.to_string(),
-                );
-            }
-            MemberSpec::Cleared { ver, legacy_prefix } => {
-                let v = if *legacy_prefix {
-                    format!("aclRemovedCleared:{ver}")
-                } else {
-                    ver.to_string()
-                };
-                pending_ops.insert(format!("{ACL_CLEARED_TOMBSTONE_PREFIX}{did}"), v);
-            }
-        }
-    }
-    if let Some((idx, val)) = extra_op {
-        pending_ops.insert(DIDS[idx % DIDS.len()].to_owned(), val);
-    }
-    CircleOwnerState {
-        circle_id: CIRCLE_ID.to_owned(),
-        space_uri: if legacy_uri {
-            SPACE_ALPHA.to_owned()
-        } else {
-            SPACE_CANON.to_owned()
+fn arb_entry() -> impl Strategy<Value = RosterEntry> {
+    (1u64..4, any::<bool>(), 1u64..5, any::<bool>(), 0u64..3).prop_map(
+        |(seq, removed, history_from, settled, at)| RosterEntry {
+            state: if removed {
+                RosterState::Removed
+            } else {
+                RosterState::Approved
+            },
+            seq,
+            history_from,
+            settled,
+            decided_at: datetime_from_ms(1_795_000_000_000 + at),
         },
-        current_key_version: kv,
-        joined_at_version_by_did,
-        pending_ops,
-        updated_at,
-    }
-}
-
-fn arb_peer_state(legacy_peer: bool) -> impl Strategy<Value = CircleOwnerState> {
-    (
-        if legacy_peer {
-            Just(true).boxed()
-        } else {
-            any::<bool>().boxed()
-        },
-        arb_ver(),
-        prop::array::uniform4(arb_member_spec(legacy_peer)),
-        prop::option::of((0usize..4, "[a-zA-Z0-9:_-]{1,12}")),
-        arb_timestamp(),
     )
-        .prop_map(|(legacy_uri, kv, specs, extra_op, ts)| {
-            build_state(legacy_uri, kv, &specs, extra_op, ts)
-        })
+}
+
+fn arb_state() -> impl Strategy<Value = CircleOwnerState> {
+    (
+        prop::array::uniform4(prop::option::of(arb_entry())),
+        prop::option::of((any::<bool>(), 1u64..4)),
+        (1u64..4, 0u64..3),
+        (0u64..5, 0u64..6, 3u64..5, 0u64..3),
+    )
+        .prop_map(
+            |(entries, policy, confirmed, (current, required, seq, at))| CircleOwnerState {
+                current_key_version: current,
+                required_key_version: required,
+                roster_seq: seq,
+                roster: DIDS
+                    .iter()
+                    .zip(entries)
+                    .filter_map(|(did, e)| Some(((*did).to_owned(), e?)))
+                    .collect::<BTreeMap<_, _>>(),
+                history_policy: policy.map(|(on, seq)| HistoryPolicy {
+                    new_members_see_history: on,
+                    seq,
+                }),
+                roster_confirmed: Some(RosterConfirmed {
+                    seq: confirmed.0,
+                    at: datetime_from_ms(1_795_000_000_000 + confirmed.1),
+                }),
+                ..CircleOwnerState::without_roster(
+                    CIRCLE_ID,
+                    SPACE_CANON,
+                    &datetime_from_ms(1_795_000_000_000 + at),
+                )
+            },
+        )
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(128))]
+    #![proptest_config(ProptestConfig::with_cases(512))]
 
-    /// Mixed `N-1` (legacy `at://.../space/...` URIs, unversioned `__acl__:<did>`, legacy
-    /// `aclRemovedCleared:` prefix) and `N` (`at:space/...`, explicit `__acl_ver__` /
-    /// `__acl_cleared__`) peers must converge identically across all 6 merge permutations
-    /// and never retain legacy alpha URIs or resurrect cleared/tombstoned members.
     #[test]
-    fn mixed_version_n_minus_1_and_n_peers_converge_across_all_merge_orders(
-        n_minus_1 in arb_peer_state(true),
-        n_a in arb_peer_state(false),
-        n_b in arb_peer_state(false),
+    fn copies_converge_across_all_merge_orders(
+        a in arb_state(),
+        b in arb_state(),
+        c in arb_state(),
     ) {
-        let ab = n_minus_1.merge(&n_a).expect("n-1 merge n_a");
-        let ba = n_a.merge(&n_minus_1).expect("n_a merge n-1");
-        prop_assert_eq!(&ab, &ba);
-
-        let bc = n_a.merge(&n_b).expect("n_a merge n_b");
-        let ac = n_minus_1.merge(&n_b).expect("n-1 merge n_b");
-
-        let abc_1 = ab.merge(&n_b).expect("(n-1 ⊔ n_a) ⊔ n_b");
-        let abc_2 = n_minus_1.merge(&bc).expect("n-1 ⊔ (n_a ⊔ n_b)");
-        let abc_3 = ba.merge(&n_b).expect("(n_a ⊔ n-1) ⊔ n_b");
-        let abc_4 = n_b.merge(&ab).expect("n_b ⊔ (n-1 ⊔ n_a)");
-        let abc_5 = n_a.merge(&ac).expect("n_a ⊔ (n-1 ⊔ n_b)");
-        let abc_6 = ac.merge(&n_a).expect("(n-1 ⊔ n_b) ⊔ n_a");
-
-        prop_assert_eq!(&abc_1, &abc_2);
-        prop_assert_eq!(&abc_1, &abc_3);
-        prop_assert_eq!(&abc_1, &abc_4);
-        prop_assert_eq!(&abc_1, &abc_5);
-        prop_assert_eq!(&abc_1, &abc_6);
-
-        // Canonical URI normalization and idempotence on converged state.
-        prop_assert_eq!(&abc_1.space_uri, SPACE_CANON);
-        prop_assert_eq!(abc_1.merge(&abc_1).expect("idempotent"), abc_1.clone());
-
-        // Tombstone/cleared invariants: no DID may hold both active membership and active tombstone,
-        // and any active tombstone has an explicit `__acl_ver__:<did>` after N merge.
+        let m = |x: &CircleOwnerState, y: &CircleOwnerState| x.merge(y).unwrap();
+        let all = m(&m(&a, &b), &c);
+        prop_assert!(all.validate().is_ok());
+        prop_assert_eq!(&all, &m(&a, &m(&b, &c)));
+        prop_assert_eq!(&all, &m(&m(&b, &a), &c));
+        prop_assert_eq!(&all, &m(&c, &m(&a, &b)));
+        prop_assert_eq!(&all, &m(&b, &m(&a, &c)));
+        prop_assert_eq!(&all, &m(&m(&a, &c), &b));
+        prop_assert_eq!(&m(&all, &all), &all);
+        for copy in [&a, &b, &c] {
+            prop_assert!(all.covers(copy));
+        }
         for did in DIDS {
-            let has_join = abc_1.joined_at_version_by_did.contains_key(did);
-            let has_tomb = abc_1.has_acl_tombstone(did);
-            prop_assert!(!(has_join && has_tomb));
-            if has_tomb {
-                prop_assert!(
-                    abc_1.pending_ops.contains_key(&CircleOwnerState::acl_tombstone_ver_key(did)),
-                    "merged N state must materialize __acl_ver__ for active tombstone"
-                );
-            }
+            let decisions: Vec<&RosterEntry> =
+                [&a, &b, &c].into_iter().filter_map(|s| s.roster.get(did)).collect();
+            let newest = decisions.iter().map(|e| e.seq).max();
+            let removed_last = decisions
+                .iter()
+                .any(|e| Some(e.seq) == newest && e.state == RosterState::Removed);
+            prop_assert_eq!(all.is_approved(did), newest.is_some() && !removed_last);
         }
     }
 
-    /// Invalid mixed-version inputs (mismatched circleId, mismatched spaceUri, malformed ACL
-    /// version strings, empty DIDs, invalid timestamps) must fail closed with `Err`.
     #[test]
-    fn mixed_version_invalid_states_fail_closed(
-        base in arb_peer_state(true),
-        other in arb_peer_state(false),
-        bad_kind in 0u8..5,
-    ) {
-        let mut bad = other;
-        match bad_kind {
+    fn copies_of_different_circles_never_merge(a in arb_state(), b in arb_state(), kind in 0u8..3) {
+        let mut bad = b;
+        match kind {
             0 => bad.circle_id = "different-circle".to_owned(),
-            1 => bad.space_uri = "at://did:plc:alice0000000000000000000/space/blue.catbird.circles.circle/other".to_owned(),
-            2 => {
-                bad.pending_ops.insert(
-                    format!("{ACL_TOMBSTONE_VER_PREFIX}{}", DIDS[0]),
-                    "not-a-number".to_owned(),
-                );
-            }
-            3 => {
-                bad.pending_ops.insert(
-                    format!("{ACL_CLEARED_TOMBSTONE_PREFIX}{}", DIDS[1]),
-                    "aclRemovedCleared:bad".to_owned(),
-                );
-            }
-            _ => {
-                bad.updated_at = "not-rfc3339".to_owned();
-            }
+            1 => bad.space_uri.push('x'),
+            _ => bad.updated_at = "not-rfc3339".to_owned(),
         }
-        prop_assert!(base.merge(&bad).is_err());
-        prop_assert!(bad.merge(&base).is_err());
+        prop_assert!(a.merge(&bad).is_err());
+        prop_assert!(bad.merge(&a).is_err());
     }
 }
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(24))]
 
-    /// End-to-end OwnerMailbox `SpaceMailboxStore` exchange between an `N-1` peer writing a
-    /// `OWNER_STATE_AAD_PREFIX_LEGACY_V1` record at unversioned rkey (`cas_version == 0`) with
-    /// alpha URI + unversioned `__acl__:<did>` and two `N` peers upgrading to `V2` AAD
-    /// (`cas_version >= 1`). Also verifies V1-AAD replay into a `cas_version >= 1` slot fails closed.
+    /// End to end through the owner mailbox Space, with two enrolled devices.
     #[test]
-    fn owner_mailbox_v1_aad_upgrades_to_v2_aad_and_blocks_v1_replay_in_versioned_slot(
-        n_minus_1 in arb_peer_state(true),
-        n_peer_update in arb_peer_state(false),
+    fn a_record_without_a_roster_authorizes_nobody_until_the_owner_confirms(
+        old_version in 1u64..50,
+        listed in prop::sample::subsequence(DIDS.to_vec(), 0..=4),
     ) {
         let host = MemorySpaceHost::new();
         let net = MemoryBackend::new();
@@ -424,39 +294,61 @@ proptest! {
         let exported = peer1.export_state().expect("export_state");
         let root_0 = extract_epoch0_root(&exported);
 
-        // Simulate an N-1 writer publishing a legacy V1-AAD record directly at unversioned rkey `CIRCLE_ID`.
-        let legacy_record = seal_legacy_v1_circle_owner_state(&root_0, ALICE, CIRCLE_ID, 0, &n_minus_1);
-        let v1_value = serde_json::to_value(&legacy_record).expect("v1 json value");
-        host.tamper(&owner_space, ALICE, nsid::CIRCLE_OWNER_STATE, CIRCLE_ID, v1_value.clone());
+        // The payload written before there was a roster, under the unversioned AAD.
+        let joined: BTreeMap<&str, u64> = listed.iter().map(|d| (*d, 1)).collect();
+        let old = serde_json::json!({
+            "circleId": CIRCLE_ID,
+            "spaceUri": SPACE_ALPHA,
+            "currentKeyVersion": old_version,
+            "joinedAtVersionByDid": joined,
+            "pendingOps": {},
+            "updatedAt": "2026-11-15T10:00:00.000Z",
+        });
+        let record = seal_legacy_v1_circle_owner_state(&root_0, ALICE, CIRCLE_ID, 0, &old);
+        let v1_value = serde_json::to_value(&record).expect("v1 json value");
+        host.tamper(&owner_space, ALICE, nsid::CIRCLE_OWNER_STATE, CIRCLE_ID, v1_value);
 
-        // N peer1 reads the legacy V1-AAD record (`cas_version == 0`) seamlessly.
-        let (read_v1, cid_v0) = block_on(peer1.get_circle_owner_state(CIRCLE_ID))
-            .expect("get legacy v1")
+        let (read, standing) = block_on(peer1.read_circle_roster(CIRCLE_ID, None))
+            .expect("read old record")
             .expect("present");
-        prop_assert_eq!(&read_v1, &n_minus_1);
-        prop_assert!(cid_v0.is_some());
+        prop_assert_eq!(standing, RosterStanding::NoRoster);
+        prop_assert_eq!(&read.state.space_uri, SPACE_CANON);
+        prop_assert_eq!(read.state.current_key_version, old_version);
+        for did in &listed {
+            prop_assert_eq!(
+                read.state.wrap_decision(did, old_version, true),
+                WrapDecision::Unapproved { previously_removed: false }
+            );
+        }
+        prop_assert_eq!(
+            block_on(peer1.approve_circle_member(CIRCLE_ID, None, DIDS[0], false)).unwrap_err(),
+            labyrinth::Error::RosterUnconfirmed
+        );
 
-        // N peer1 merges its N update, writing versioned `cas_version = 1` under V2 AAD.
-        let (merged, _cid_v1) = block_on(peer1.merge_circle_owner_state(&n_peer_update))
-            .expect("merge into v2");
-        let expected = n_minus_1.merge(&n_peer_update).expect("expected merge");
-        prop_assert_eq!(&merged.circle_id, &expected.circle_id);
-        prop_assert_eq!(&merged.space_uri, SPACE_CANON);
-        prop_assert_eq!(merged.current_key_version, expected.current_key_version);
-        prop_assert_eq!(&merged.joined_at_version_by_did, &expected.joined_at_version_by_did);
-        prop_assert_eq!(&merged.pending_ops, &expected.pending_ops);
-
-        // Verify sibling N peer2 reads the exact same upgraded state.
-        let (peer2_read, _) = block_on(peer2.get_circle_owner_state(CIRCLE_ID))
-            .expect("peer2 get v2")
+        let answer = RosterConfirmation {
+            approved: listed.iter().map(|d| (*d).to_owned()).collect(),
+            listed: listed.iter().map(|d| (*d).to_owned()).collect(),
+            ..RosterConfirmation::default()
+        };
+        let confirmed = block_on(peer1.confirm_circle_roster(CIRCLE_ID, SPACE_CANON, &answer))
+            .expect("confirm");
+        prop_assert_eq!(confirmed.cas_version, 1);
+        prop_assert_eq!(confirmed.state.required_key_version, old_version + 1);
+        let (seen, standing) = block_on(peer2.read_circle_roster(CIRCLE_ID, None))
+            .expect("peer2 read")
             .expect("present");
-        prop_assert_eq!(&peer2_read, &merged);
+        prop_assert_eq!(standing, RosterStanding::Current);
+        prop_assert_eq!(&seen, &confirmed);
 
-        // Fail-closed security invariant: placing a legacy V1-AAD ciphertext into a versioned
-        // `cas_version >= 1` slot MUST be rejected with `Error::Decrypt`!
-        let versioned_rkey_2 = format!("{CIRCLE_ID}-000000000002");
-        host.tamper(&owner_space, ALICE, nsid::CIRCLE_OWNER_STATE, &versioned_rkey_2, v1_value);
-        let err = block_on(peer2.get_circle_owner_state(CIRCLE_ID)).unwrap_err();
+        // The same kind of ciphertext must not open in a versioned slot.
+        let other = "circle-versioned-slot";
+        let mut payload = old;
+        payload["circleId"] = other.into();
+        let record = seal_legacy_v1_circle_owner_state(&root_0, ALICE, other, 0, &payload);
+        let slot = format!("{other}-000000000001");
+        let value = serde_json::to_value(&record).expect("json value");
+        host.tamper(&owner_space, ALICE, nsid::CIRCLE_OWNER_STATE, &slot, value);
+        let err = block_on(peer2.read_circle_owner_state(other)).unwrap_err();
         prop_assert!(matches!(err, labyrinth::Error::Decrypt), "expected Error::Decrypt, got {err:?}");
     }
 }

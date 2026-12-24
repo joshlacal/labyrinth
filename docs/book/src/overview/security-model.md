@@ -36,7 +36,7 @@ This page says what Partridge / Labyrinth (`labyrinth` workspace, wire namespace
 | Recovery bundles & V3 share transit | `AES-256-DNDK-GCM` under recovery-code key (plus 32-byte `#labyrinth_recovery` share sealed in transit under single-use 1,216-byte `X25519 + ML-KEM-768`) | §6.1–§6.2 |
 | One-time-code enrollment payload | `CPace + ephemeral ML-KEM-768`, then `AES-256-DNDK-GCM` | §6.5 |
 | Attachments | `AES-256-GCM` with a per-blob random key carried inside the encrypted message; checked by size and constant-time SHA-256 before decrypting | §8 |
-| `ReadState` & `CircleOwnerState` CRDTs | `AES-256-DNDK-GCM` + PADMÉ under keys derived from the mailbox epoch root; associative version-primary `(birth_ver, tombstone_rank, val)` semilattice merge | [Spaces](../reference/SPACE_CONVERSATIONS.md) |
+| `ReadState` & `CircleOwnerState` CRDTs | `AES-256-DNDK-GCM` + PADMÉ under keys derived from the mailbox epoch root; associative merges; every Circle roster tie resolves toward less access | [Spaces](../reference/SPACE_CONVERSATIONS.md) |
 
 Every v1.1 object is pinned to the DNDK-GCM suite byte (`0x02`), so a backend can't relabel it as the weaker v1.0 construction (§3.1).
 

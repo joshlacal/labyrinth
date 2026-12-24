@@ -12,7 +12,7 @@
 
 **Chat device / transport key.** An install's MLS identity, registered with `mls-ds`. Its Ed25519 key is the *transport key* Partridge signs with.
 
-**`CircleOwnerState`.** Encrypted multi-device CRDT record (`blue.catbird.partridge.circleOwnerState`) in the personal mailbox Space managing Catbird Circles membership and key versions via associative version-primary `(birth_ver, tombstone_rank, val)` semilattice merges (`#28`).
+**`CircleOwnerState`.** Encrypted record (`blue.catbird.partridge.circleOwnerState`) in the personal mailbox Space that holds the owner-approved member list of a Catbird Circle and its key-version state. It decides who may receive a Circle key.
 
 **`CompositeDirectory`.** The directory requiring the public PDS (`blue.catbird.partridge.mailboxKeys`) and `#labyrinth_witness` (`labyrinth-witness`) to agree on every epoch head for peers, enrollment, and rotation, with offline-tolerant own-chain verification on cold restore (`CB-47`).
 

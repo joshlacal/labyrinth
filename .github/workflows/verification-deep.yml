@@ -68,6 +68,12 @@ jobs:
           set -euo pipefail
           cargo install --locked kani-verifier --version 0.68.0
           cargo kani setup
+      - name: Run the Circle roster proofs
+        working-directory: labyrinth
+        run: |
+          set -euo pipefail
+          cargo kani --lib -Z unstable-options --harness-timeout 600s \
+            --harness kani_circle_owner_state_
       - name: Run Labyrinth Kani CBMC proofs
         working-directory: catbird-mls
         run: |
@@ -80,7 +86,6 @@ jobs:
             --harness kani_pad \
             --harness kani_unpad \
             --harness kani_i13_ \
-            --harness kani_circle_owner_state_ \
             --harness kani_epoch_and_send_counter_overflow_bounds \
             --cbmc-args --object-bits 16
 
@@ -123,11 +128,11 @@ jobs:
           export MIRI_SYSROOT="${RUNNER_TEMP}/miri-sysroot"
           cargo +nightly-2026-08-21 miri setup
           cargo +nightly-2026-08-21 miri test -p labyrinth --lib -- \
-            client::owner_state::tests::circle_owner_state_merge_accepts_alpha_space_uri_and_emits_new_form \
-            client::owner_state::tests::stale_v1_rotated_tombstone_never_promotes_v2_unrotated_removal \
-            client::owner_state::tests::mark_acl_remove_pending_does_not_carry_stale_rotated_across_key_versions \
-            client::owner_state::tests::non_acl_pending_ops_join_is_associative_across_unrelated_timestamp_bumps \
-            client::owner_state::tests::circle_owner_state_settled_tombstone_forms_associative_semilattice \
+            client::circle_roster::tests::decision_merge_is_a_semilattice_and_ties_give_less_access \
+            client::circle_roster::tests::history_policy_merge_prefers_the_later_choice_and_off_on_a_tie \
+            client::circle_roster::tests::a_state_covers_its_own_past_but_not_a_parallel_change \
+            client::circle_roster::tests::only_an_approved_account_is_ever_included \
+            client::circle_roster::tests::removal_owes_a_version_no_device_can_already_have_created \
             padding::tests::padme_known_values \
             padding::tests::short_inputs_pad_to_ten \
             padding::tests::unpad_rejects_malformed \

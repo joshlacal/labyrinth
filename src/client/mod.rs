@@ -26,6 +26,8 @@
 //! [`MailboxDirectory`] reports them.
 
 pub mod archive;
+pub mod circle_ops;
+pub mod circle_roster;
 pub mod composite;
 pub mod delete;
 pub mod enroll;
@@ -42,6 +44,11 @@ pub mod state;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub use crate::store::{AuthorQuarantine, LeaveArchiveReport, QuarantineReason};
+pub use circle_ops::{ResealOutcome, RosterStanding, VerifiedOwnerState};
+pub use circle_roster::{
+    ApprovalPlan, CircleOwnerState, HistoryPolicy, RosterConfirmation, RosterConfirmed,
+    RosterDecision, RosterEntry, RosterState, WrapDecision,
+};
 pub use composite::CompositeDirectory;
 pub use delete::{PurgeReport, delete_account_remote};
 pub use enroll::{
@@ -51,10 +58,7 @@ pub use enroll::{
 pub use epochs::{InvalidatedRecoveryMethod, RotationReport, SyncReport};
 pub use lookup::{ThreadCursor, ThreadList, ThreadPage, ThreadSummary};
 pub use members::{ExcludedMember, ExclusionReason};
-pub use owner_state::{
-    ACL_CLEARED_TOMBSTONE_PREFIX, ACL_REMOVE_PENDING, ACL_REMOVE_PENDING_ROTATED,
-    ACL_TOMBSTONE_PREFIX, ACL_TOMBSTONE_VER_PREFIX, CircleOwnerState, ReadState,
-};
+pub use owner_state::ReadState;
 pub use pins::{PeerPin, RepinProposal};
 pub use read::{
     LoadedControlMarker, LoadedMessage, MessageSource, RedactedMessage, RejectedCopy, Rejection,
@@ -83,6 +87,9 @@ use crate::{Error, Result};
 pub trait Clock: MaybeSend + MaybeSync {
     fn now_ms(&self) -> u64;
 }
+
+/// Key of the per-Circle mailbox epoch floors in the owner-state floor table.
+const CIRCLE_EPOCH_FLOOR: &str = "blue.catbird.partridge.circleOwnerStateEpoch";
 
 /// Durable callback invoked synchronously whenever [`Labyrinth`]'s exportable
 /// state mutates, closing the crash window between security state/key mutation
@@ -510,6 +517,40 @@ impl Labyrinth {
             return Err(err);
         }
         Ok(())
+    }
+
+    /// Mailbox epoch floor for one Circle's owner state. It lives in the same
+    /// persisted table as the version floors, under a name no store uses.
+    fn circle_epoch_floor_key(circle_id: &str) -> (String, String) {
+        (CIRCLE_EPOCH_FLOOR.to_owned(), circle_id.to_owned())
+    }
+
+    /// Refuse an owner state sealed under an older mailbox secret than the
+    /// last one accepted for the same Circle: a device that was since revoked
+    /// still holds that secret.
+    pub(super) fn check_circle_epoch_floor(&self, circle_id: &str, epoch: u64) -> Result<()> {
+        match self
+            .owner_state_floors
+            .get(&Self::circle_epoch_floor_key(circle_id))
+        {
+            Some(&floor) if epoch < floor => Err(Error::Malformed(
+                "owner state sealed under a retired mailbox secret",
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Raise the version and epoch floors of one Circle's owner state after it
+    /// decrypted and authenticated.
+    pub(super) fn confirm_circle_owner_state(
+        &mut self,
+        circle_id: &str,
+        ver: u64,
+        epoch: u64,
+    ) -> Result<()> {
+        self.check_circle_epoch_floor(circle_id, epoch)?;
+        self.confirm_owner_state_version(CIRCLE_EPOCH_FLOOR, circle_id, epoch)?;
+        self.confirm_owner_state_version(crate::records::nsid::CIRCLE_OWNER_STATE, circle_id, ver)
     }
 
     /// Pinned CAS version floor for `(collection, logical_id)`, if one has been observed.

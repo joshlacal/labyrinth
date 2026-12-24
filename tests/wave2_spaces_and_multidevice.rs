@@ -15,10 +15,10 @@ use std::sync::{Arc, Mutex};
 use futures::executor::block_on;
 use labyrinth::Error;
 use labyrinth::client::{
-    ACL_REMOVE_PENDING_ROTATED, Backends, CircleOwnerState, Clock, CompositeDirectory, Labyrinth,
-    StateSink,
+    Backends, CircleOwnerState, Clock, CompositeDirectory, Labyrinth, ResealOutcome,
+    RosterConfirmation, RosterStanding, StateSink, VerifiedOwnerState,
 };
-use labyrinth::records::{Batch, ReadStateRecord, nsid};
+use labyrinth::records::{Batch, CircleOwnerStateRecord, ReadStateRecord, nsid};
 use labyrinth::sign::Ed25519Transport;
 use labyrinth::store::memory::MemoryBackend;
 use labyrinth::store::space::host::MemorySpaceHost;
@@ -775,88 +775,325 @@ fn encrypted_read_state_monotonic_crdt_and_historical_epoch_aad_binding() {
     assert_eq!(swap_err, Error::Decrypt);
 }
 
+fn circle_uri(circle_id: &str) -> String {
+    format!("at:space/{ALICE}/blue.catbird.circle.encrypted/{circle_id}")
+}
+
+fn members(dids: &[&str]) -> BTreeSet<String> {
+    dids.iter().map(|d| (*d).to_owned()).collect()
+}
+
+fn first_members(dids: &[&str]) -> RosterConfirmation {
+    RosterConfirmation {
+        approved: members(dids),
+        ..RosterConfirmation::default()
+    }
+}
+
 #[test]
-fn encrypted_circle_owner_state_cas_monotonic_join_version_and_acl_tombstone_dominance() {
+fn owner_devices_share_one_circle_roster() {
     let h = SpaceHarness::new();
     let mut phone = h.init(ALICE, 1);
     let mut tablet = h.enroll_sibling(&mut phone, ALICE, 2, h.backends(ALICE, 2));
+    let id = "circle-close-friends";
+    let uri = circle_uri(id);
 
-    let circle_id = "circle-close-friends";
-    let space_uri = "at:space/did:plc:alice/blue.catbird.circles.circle/circle-close-friends";
-    let initial = CircleOwnerState {
-        circle_id: circle_id.to_owned(),
-        space_uri: space_uri.to_owned(),
-        current_key_version: 1,
-        joined_at_version_by_did: BTreeMap::from([(BOB.to_owned(), 1), (CAROL.to_owned(), 1)]),
-        pending_ops: BTreeMap::new(),
-        updated_at: "2026-11-13T12:00:00.000Z".to_owned(),
+    assert_eq!(block_on(phone.read_circle_roster(id, None)).unwrap(), None);
+    assert_eq!(
+        block_on(phone.approve_circle_member(id, None, BOB, false)).unwrap_err(),
+        Error::RosterUnconfirmed
+    );
+    let created =
+        block_on(phone.confirm_circle_roster(id, &uri, &first_members(&[BOB, CAROL]))).unwrap();
+    assert_eq!(created.cas_version, 1);
+    // `#create` succeeds once, and a stale CID never overwrites.
+    assert_eq!(
+        block_on(tablet.write_circle_owner_state(&created.state, None)),
+        Err(Error::Conflict)
+    );
+    let recorded = block_on(phone.record_circle_key_version(id, Some(&created.state), 1)).unwrap();
+    assert_eq!(
+        block_on(tablet.write_circle_owner_state(&created.state, created.cid.as_deref())),
+        Err(Error::Conflict)
+    );
+    // Recording the same version again writes nothing.
+    let again = block_on(phone.record_circle_key_version(id, Some(&recorded.state), 1)).unwrap();
+    assert_eq!(again, recorded);
+
+    // The tablet still holds the state from before the phone removed Bob. It
+    // adds Dave; Bob stays removed.
+    let removed = block_on(phone.remove_circle_member(id, Some(&recorded.state), BOB)).unwrap();
+    let (added, plan) =
+        block_on(tablet.approve_circle_member(id, Some(&recorded.state), "did:plc:dave", false))
+            .unwrap();
+    assert!(!added.state.is_approved(BOB));
+    assert!(added.state.is_approved(CAROL) && added.state.is_approved("did:plc:dave"));
+    assert!(added.state.covers(&removed.state));
+    assert!(plan.needs_new_version);
+    assert_eq!(plan.key_version, 3);
+
+    let settled = block_on(phone.settle_circle_member(
+        id,
+        Some(&removed.state),
+        BOB,
+        removed.state.roster[BOB].seq,
+    ))
+    .unwrap();
+    assert!(settled.state.roster[BOB].settled && !settled.state.is_approved(BOB));
+    let opened = block_on(phone.set_circle_history_policy(id, Some(&settled.state), true)).unwrap();
+    assert!(opened.state.new_members_see_history());
+    let owed = block_on(phone.require_circle_key_version(id, Some(&opened.state), 0)).unwrap();
+    assert!(owed.state.required_key_version > opened.state.required_key_version);
+
+    assert_eq!(
+        block_on(tablet.list_circle_owner_states()).unwrap(),
+        vec![owed.clone()]
+    );
+    // The confirmation names a Space; it cannot move the Circle to another one.
+    assert!(
+        block_on(tablet.confirm_circle_roster(id, &circle_uri("other"), &first_members(&[])))
+            .is_err()
+    );
+}
+
+/// The state of a Circle that this device has seen never reads as absent.
+#[test]
+fn a_missing_circle_record_is_an_error_once_it_was_seen() {
+    let h = SpaceHarness::new();
+    let mut phone = h.init(ALICE, 1);
+    let id = "circle-gone";
+    let made =
+        block_on(phone.confirm_circle_roster(id, &circle_uri(id), &first_members(&[BOB]))).unwrap();
+    let del = serde_json::to_vec(&serde_json::json!({
+        "space": SpaceRef::mailbox(ALICE).to_string(),
+        "repo": ALICE,
+        "collection": nsid::CIRCLE_OWNER_STATE,
+        "rkey": format!("{id}-000000000001"),
+    }))
+    .unwrap();
+    block_on(
+        h.host
+            .client(ALICE)
+            .procedure("com.atproto.space.deleteRecord", &del),
+    )
+    .unwrap();
+    let gone = Error::Malformed("owner state version rollback");
+    assert_eq!(
+        block_on(phone.read_circle_roster(id, Some(&made.state))).unwrap_err(),
+        gone
+    );
+    assert_eq!(
+        block_on(phone.confirm_circle_roster(id, &circle_uri(id), &first_members(&[BOB])))
+            .unwrap_err(),
+        gone
+    );
+    // A device that never saw it has nothing to compare with.
+    let mut tablet = h.enroll_sibling(&mut phone, ALICE, 2, h.backends(ALICE, 2));
+    assert_eq!(block_on(tablet.read_circle_roster(id, None)).unwrap(), None);
+}
+
+/// Linking a device starts a new mailbox epoch but takes access from nobody,
+/// so the list stays usable, also on the new device.
+#[test]
+fn linking_a_device_keeps_the_circle_roster_usable() {
+    let h = SpaceHarness::new();
+    let mut phone = h.init(ALICE, 1);
+    let id = "circle-linked";
+    let made =
+        block_on(phone.confirm_circle_roster(id, &circle_uri(id), &first_members(&[BOB]))).unwrap();
+    let mut tablet = h.enroll_sibling(&mut phone, ALICE, 2, h.backends(ALICE, 2));
+    assert!(tablet.latest_epoch() > made.epoch);
+    let (read, standing) = block_on(tablet.read_circle_roster(id, None))
+        .unwrap()
+        .unwrap();
+    assert_eq!(read, made);
+    assert_eq!(standing, RosterStanding::Current);
+
+    // Once that device is removed, the same record no longer speaks for itself.
+    block_on(phone.revoke_device(&tablet.device_public().device_key_pub)).unwrap();
+    let mut laptop = h.enroll_sibling(&mut phone, ALICE, 3, h.backends(ALICE, 3));
+    let (_, standing) = block_on(laptop.read_circle_roster(id, None))
+        .unwrap()
+        .unwrap();
+    assert_eq!(standing, RosterStanding::RetiredSecret);
+}
+
+/// Seal `state` for `(circle, epoch, version)` with a bare epoch secret, the
+/// way any device that holds that secret could.
+fn seal_with_root(
+    root: &[u8; 32],
+    state: &CircleOwnerState,
+    epoch: u64,
+    version: u64,
+) -> CircleOwnerStateRecord {
+    use labyrinth::encoding::{kdf32, minos_salt};
+    let mut info = b"catbird.labyrinth.circle_owner_state.v1\0".to_vec();
+    info.extend_from_slice(&epoch.to_be_bytes());
+    let key = kdf32(root, Some(&minos_salt()), &info);
+    let mut aad = b"catbird.labyrinth.owner_state_aad.v2\0".to_vec();
+    for part in [ALICE, nsid::CIRCLE_OWNER_STATE, state.circle_id.as_str()] {
+        aad.extend_from_slice(&(part.len() as u32).to_be_bytes());
+        aad.extend_from_slice(part.as_bytes());
+    }
+    aad.extend_from_slice(&epoch.to_be_bytes());
+    aad.extend_from_slice(&version.to_be_bytes());
+    let padded = labyrinth::padding::pad(&serde_json::to_vec(state).unwrap());
+    let sealed = labyrinth::aead::seal(&key, &aad, &padded).unwrap();
+    CircleOwnerStateRecord::new(sealed, epoch, state.updated_at.clone()).unwrap()
+}
+
+fn epoch_root(device: &Labyrinth, epoch: u64) -> [u8; 32] {
+    let id = labyrinth::epoch::space_epoch_id(epoch);
+    let exported = device.export_state().unwrap();
+    let at = exported
+        .windows(id.len())
+        .position(|w| w == id.as_bytes())
+        .expect("epoch in exported state")
+        + id.len();
+    exported[at..at + 32].try_into().unwrap()
+}
+
+#[test]
+fn owner_state_under_a_replaced_mailbox_secret_is_refused_after_the_resave() {
+    let h = SpaceHarness::new();
+    let mut phone = h.init(ALICE, 1);
+    let tablet = h.enroll_sibling(&mut phone, ALICE, 2, h.backends(ALICE, 2));
+    let old_epoch = phone.latest_epoch();
+    let old_root = epoch_root(&tablet, old_epoch);
+
+    let make = |phone: &mut Labyrinth, id: &str| {
+        block_on(phone.confirm_circle_roster(id, &circle_uri(id), &first_members(&[BOB]))).unwrap()
+    };
+    // A state only the owner should be able to write: Mallory is approved.
+    let with_mallory = |genuine: &VerifiedOwnerState| {
+        let mut state = genuine.state.clone();
+        state.roster_seq += 1;
+        let mut entry = state.roster[BOB].clone();
+        entry.seq = state.roster_seq;
+        state.roster.insert("did:plc:mallory".to_owned(), entry);
+        seal_with_root(&old_root, &state, old_epoch, genuine.cas_version + 1)
+    };
+    let plant = |id: &str, genuine: &VerifiedOwnerState, record: &CircleOwnerStateRecord| {
+        block_on(
+            h.mailbox(ALICE)
+                .put_circle_owner_state(id, record, genuine.cid.as_deref()),
+        )
+        .unwrap()
     };
 
-    // #create succeeds once; a second #create with expected_cid = None fails with Error::Conflict.
-    let cid1 = block_on(phone.put_circle_owner_state(&initial, None)).unwrap();
+    // Positive control: while that secret is the current one, the same record
+    // is accepted, so the refusals below are not caused by a malformed record.
+    let control = make(&mut phone, "circle-control");
+    plant("circle-control", &control, &with_mallory(&control));
+    let (read, standing) =
+        block_on(phone.read_circle_roster("circle-control", Some(&control.state)))
+            .unwrap()
+            .unwrap();
+    assert!(read.state.is_approved("did:plc:mallory"));
+    assert_eq!(standing, RosterStanding::Current);
+
+    let saved = make(&mut phone, "circle-saved");
+    let waiting = make(&mut phone, "circle-waiting");
+    block_on(phone.revoke_device(&tablet.device_public().device_key_pub)).unwrap();
+    assert!(phone.latest_epoch() > old_epoch);
+
+    // Saved again: the old secret no longer counts for this Circle.
+    let ResealOutcome::Resealed(resaved) =
+        block_on(phone.reseal_circle_owner_state(&saved)).unwrap()
+    else {
+        panic!("expected the state to be saved again");
+    };
+    assert_eq!(resaved.state, saved.state);
+    assert_eq!(resaved.epoch, phone.latest_epoch());
     assert_eq!(
-        block_on(tablet.put_circle_owner_state(&initial, None)),
-        Err(Error::Conflict)
+        block_on(phone.reseal_circle_owner_state(&saved)).unwrap(),
+        ResealOutcome::AlreadyCurrent
+    );
+    plant("circle-saved", &resaved, &with_mallory(&resaved));
+    let retired = Error::Malformed("owner state sealed under a retired mailbox secret");
+    assert_eq!(
+        block_on(phone.read_circle_roster("circle-saved", Some(&resaved.state))).unwrap_err(),
+        retired
+    );
+    // The floor survives a restart.
+    let state = phone.export_state().unwrap();
+    let mut phone = block_on(Labyrinth::from_state(
+        &state,
+        ALICE,
+        Box::new(signer(1)),
+        h.backends(ALICE, 1),
+    ))
+    .unwrap();
+    assert_eq!(
+        block_on(phone.read_circle_roster("circle-saved", Some(&resaved.state))).unwrap_err(),
+        retired
     );
 
-    // Phone removes Bob (marking __acl__:did:plc:bob with rotated=true) and re-adds Carol at key version 4.
-    let mut phone_update = initial.clone();
-    phone_update.current_key_version = 4;
-    phone_update
-        .joined_at_version_by_did
-        .insert(CAROL.to_owned(), 4);
-    phone_update.mark_acl_remove_pending(BOB, true);
-    phone_update.updated_at = "2026-11-13T12:05:00.000Z".to_owned();
-    let cid2 = block_on(phone.put_circle_owner_state(&phone_update, Some(&cid1))).unwrap();
-    assert_ne!(cid1, cid2);
-
-    // Stale CAS update using cid1 fails with Error::Conflict.
-    assert_eq!(
-        block_on(tablet.put_circle_owner_state(&initial, Some(&cid1))),
-        Err(Error::Conflict)
-    );
-
-    // Tablet holds stale snapshot (Bob at v1, Carol at v1, plus a new member Dave at v2) and calls merge_circle_owner_state:
-    // - __acl__:did:plc:bob tombstone MUST win (Bob stays excluded, tombstone retained as aclRemovePending:rotated)
-    // - Carol's joinedAtVersion MUST be MAX(4, 1) = 4 (no downgrade to hidden history v1..v3)
-    // - Dave is preserved at v2, and currentKeyVersion = MAX(4, 2) = 4.
-    let mut tablet_stale = initial.clone();
-    tablet_stale.current_key_version = 2;
-    tablet_stale
-        .joined_at_version_by_did
-        .insert("did:plc:dave".to_owned(), 2);
-    tablet_stale
-        .pending_ops
-        .insert(BOB.to_owned(), "staleAddOp".to_owned());
-    tablet_stale.updated_at = "2026-11-13T12:02:00.000Z".to_owned();
-
-    let (merged, _cid3) = block_on(tablet.merge_circle_owner_state(&tablet_stale)).unwrap();
-    assert_eq!(merged.current_key_version, 4);
-    assert!(!merged.joined_at_version_by_did.contains_key(BOB));
-    assert_eq!(merged.joined_at_version_by_did.get(CAROL), Some(&4));
-    assert_eq!(
-        merged.joined_at_version_by_did.get("did:plc:dave"),
-        Some(&2)
-    );
-    assert!(!merged.pending_ops.contains_key(BOB));
-    assert_eq!(
-        merged
-            .pending_ops
-            .get(&CircleOwnerState::acl_tombstone_key(BOB))
-            .map(String::as_str),
-        Some(ACL_REMOVE_PENDING_ROTATED)
-    );
-
-    // Once Space ACL removeMembers completes, clear_circle_acl_tombstone removes the tombstone cleanly.
-    let (cleared, _) = block_on(phone.clear_circle_acl_tombstone(circle_id, BOB))
+    // Not saved again yet: our own copy still counts, a foreign one does not,
+    // and saving again never picks the foreign copy up.
+    let (_, standing) = block_on(phone.read_circle_roster("circle-waiting", Some(&waiting.state)))
         .unwrap()
-        .expect("circle state exists");
-    assert!(!cleared.has_acl_tombstone(BOB));
-    assert!(!cleared.joined_at_version_by_did.contains_key(BOB));
+        .unwrap();
+    assert_eq!(standing, RosterStanding::Current);
+    let (_, standing) = block_on(phone.read_circle_roster("circle-waiting", None))
+        .unwrap()
+        .unwrap();
+    assert_eq!(standing, RosterStanding::RetiredSecret);
+    plant("circle-waiting", &waiting, &with_mallory(&waiting));
+    let (_, standing) = block_on(phone.read_circle_roster("circle-waiting", Some(&waiting.state)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(standing, RosterStanding::RetiredSecret);
+    assert_eq!(
+        block_on(phone.approve_circle_member("circle-waiting", Some(&waiting.state), CAROL, false))
+            .unwrap_err(),
+        Error::RosterUnconfirmed
+    );
+    assert_eq!(
+        block_on(phone.reseal_circle_owner_state(&waiting)).unwrap(),
+        ResealOutcome::Superseded
+    );
+    // The owner's answer settles it, whatever the stored copy claimed.
+    let answer = RosterConfirmation {
+        approved: members(&[BOB]),
+        rejected: members(&["did:plc:mallory"]),
+        listed: members(&[BOB, "did:plc:mallory"]),
+        ..RosterConfirmation::default()
+    };
+    let confirmed = block_on(phone.confirm_circle_roster(
+        "circle-waiting",
+        &circle_uri("circle-waiting"),
+        &answer,
+    ))
+    .unwrap();
+    assert!(!confirmed.state.is_approved("did:plc:mallory"));
+    let (_, standing) =
+        block_on(phone.read_circle_roster("circle-waiting", Some(&confirmed.state)))
+            .unwrap()
+            .unwrap();
+    assert_eq!(standing, RosterStanding::Current);
+}
 
-    let all_circles = block_on(tablet.list_circle_owner_states()).unwrap();
-    assert_eq!(all_circles.len(), 1);
-    assert_eq!(all_circles[0].circle_id, circle_id);
+#[test]
+fn a_copy_that_lacks_known_decisions_needs_the_owner() {
+    let h = SpaceHarness::new();
+    let mut phone = h.init(ALICE, 1);
+    let id = "circle-diverged";
+    let made =
+        block_on(phone.confirm_circle_roster(id, &circle_uri(id), &first_members(&[BOB]))).unwrap();
+    let removed = block_on(phone.remove_circle_member(id, Some(&made.state), BOB)).unwrap();
+    // A newer version of the record whose content predates the removal.
+    let stale =
+        block_on(phone.write_circle_owner_state(&made.state, removed.cid.as_deref())).unwrap();
+    assert!(stale.state.is_approved(BOB));
+    let (_, standing) = block_on(phone.read_circle_roster(id, Some(&removed.state)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(standing, RosterStanding::Diverged);
+    assert_eq!(
+        block_on(phone.require_circle_key_version(id, Some(&removed.state), 0)).unwrap_err(),
+        Error::RosterUnconfirmed
+    );
 }
 
 #[test]
@@ -1370,7 +1607,7 @@ impl SpaceRpc for SpySpaceRpc {
 }
 
 #[test]
-fn versioned_circle_owner_state_create_cas_eliminates_toctou_and_preserves_acl_tombstones() {
+fn circle_roster_updates_survive_a_lost_create_race() {
     let h = SpaceHarness::new();
     let mut phone = h.init(ALICE, 1);
 
@@ -1383,24 +1620,19 @@ fn versioned_circle_owner_state_create_cas_eliminates_toctou_and_preserves_acl_t
     let hook_armed_cl = hook_armed.clone();
 
     let circle_id = "550e8400-e29b-41d4-a716-446655440000";
-    let space_uri = format!("at:space/{ALICE}/blue.catbird.circles.circle/{circle_id}");
-
     // Seed initial state v1 on phone.
-    let initial = CircleOwnerState {
-        circle_id: circle_id.to_owned(),
-        space_uri: space_uri.clone(),
-        current_key_version: 1,
-        joined_at_version_by_did: BTreeMap::from([(BOB.to_owned(), 1), (CAROL.to_owned(), 1)]),
-        pending_ops: BTreeMap::new(),
-        updated_at: "2026-11-14T10:00:00.000Z".to_owned(),
-    };
-    let cid_v1 = block_on(phone.put_circle_owner_state(&initial, None)).unwrap();
+    let initial = block_on(phone.confirm_circle_roster(
+        circle_id,
+        &circle_uri(circle_id),
+        &first_members(&[BOB, CAROL]),
+    ))
+    .unwrap();
+    let cid_v1 = initial.cid.clone().unwrap();
 
     // Enroll tablet with an intercepting transport that injects a concurrent phone write
     // AFTER tablet has listed circleOwnerState v1 and right BEFORE tablet sends #create v2!
     let pre_create_target = format!("{circle_id}-000000000002");
     let cid_v1_for_hook = cid_v1.clone();
-    let initial_for_hook = initial.clone();
     let spy_rpc: Arc<dyn SpaceRpc> = Arc::new(SpySpaceRpc {
         inner: h.transport(ALICE),
         log: tablet_log.clone(),
@@ -1408,7 +1640,7 @@ fn versioned_circle_owner_state_create_cas_eliminates_toctou_and_preserves_acl_t
             let mut armed = hook_armed_cl.lock().unwrap();
             if *armed && collection == nsid::CIRCLE_OWNER_STATE && rkey == pre_create_target {
                 *armed = false;
-                // Concurrent writer (phone) commits v2 with __acl__ removal tombstone for BOB
+                // Concurrent writer (phone) commits v2 removing BOB
                 // in the exact window between tablet's pre-read and tablet's applyWrites!
                 let mb = SpaceMailboxStore::for_owner(
                     ALICE,
@@ -1447,32 +1679,23 @@ fn versioned_circle_owner_state_create_cas_eliminates_toctou_and_preserves_acl_t
     let mut tablet = h.enroll_sibling(&mut phone, ALICE, 2, tablet_backends);
 
     // Both devices read v1 (`cid_v1`) concurrently.
-    let (phone_snap, phone_cid) = block_on(phone.get_circle_owner_state(circle_id))
+    let phone_snap = block_on(phone.read_circle_owner_state(circle_id))
         .unwrap()
         .unwrap();
-    let (_tablet_snap, tablet_cid) = block_on(tablet.get_circle_owner_state(circle_id))
+    let tablet_snap = block_on(tablet.read_circle_owner_state(circle_id))
         .unwrap()
         .unwrap();
-    assert_eq!(phone_cid.as_deref(), Some(cid_v1.as_str()));
-    assert_eq!(tablet_cid.as_deref(), Some(cid_v1.as_str()));
+    assert_eq!(phone_snap, initial);
+    assert_eq!(tablet_snap, initial);
 
-    // Phone writes v2 removing BOB with an __acl__ tombstone.
-    let mut phone_v2 = phone_snap;
-    phone_v2.current_key_version = 2;
-    phone_v2.mark_acl_remove_pending(BOB, true);
-    phone_v2.updated_at = "2026-11-14T10:01:00.000Z".to_owned();
-    let cid_v2 = block_on(phone.put_circle_owner_state(&phone_v2, phone_cid.as_deref())).unwrap();
-    assert_ne!(cid_v1, cid_v2);
+    // Phone writes v2 removing BOB.
+    let phone_v2 =
+        block_on(phone.remove_circle_member(circle_id, Some(&phone_snap.state), BOB)).unwrap();
+    assert_ne!(phone_v2.cid, initial.cid);
 
-    // Tablet races a direct CAS put using stale `tablet_cid` (`cid_v1`): must fail closed with Conflict.
-    let mut tablet_candidate = initial_for_hook;
-    tablet_candidate.current_key_version = 3;
-    tablet_candidate
-        .joined_at_version_by_did
-        .insert("did:plc:dave".to_owned(), 3);
-    tablet_candidate.updated_at = "2026-11-14T10:02:00.000Z".to_owned();
+    // Tablet races a direct CAS put using stale `cid_v1`: must fail closed with Conflict.
     assert_eq!(
-        block_on(tablet.put_circle_owner_state(&tablet_candidate, tablet_cid.as_deref())),
+        block_on(tablet.write_circle_owner_state(&tablet_snap.state, tablet_snap.cid.as_deref())),
         Err(Error::Conflict)
     );
 
@@ -1501,11 +1724,15 @@ fn versioned_circle_owner_state_create_cas_eliminates_toctou_and_preserves_acl_t
                 std::thread::scope(|s| {
                     s.spawn(|| {
                         let mut winner = winning_sibling_cl.lock().unwrap();
-                        let (cur, cur_cid) = block_on(winner.get_circle_owner_state(&circle_id_cl))
+                        let cur = block_on(winner.read_circle_owner_state(&circle_id_cl))
                             .unwrap()
                             .expect("v2 present before race");
-                        block_on(winner.put_circle_owner_state(&cur, cur_cid.as_deref()))
-                            .expect("winning concurrent #create on v3 succeeds");
+                        block_on(winner.remove_circle_member(
+                            &circle_id_cl,
+                            Some(&cur.state),
+                            CAROL,
+                        ))
+                        .expect("winning concurrent #create on v3 succeeds");
                     })
                     .join()
                     .unwrap();
@@ -1533,23 +1760,18 @@ fn versioned_circle_owner_state_create_cas_eliminates_toctou_and_preserves_acl_t
         },
     );
 
-    // `merge_circle_owner_state` hits atomic RecordAlreadyExists on v3, re-reads v3, merges CRDT,
-    // and commits append-only v4 without deleting older versions!
-    let (merged, _cid_v4) = block_on(racing_tablet.merge_circle_owner_state(&tablet_candidate))
-        .expect("merge retries onto v4 after atomic #create conflict on v3");
-    assert_eq!(merged.current_key_version, 3);
-    assert!(!merged.joined_at_version_by_did.contains_key(BOB));
-    assert_eq!(
-        merged.joined_at_version_by_did.get("did:plc:dave"),
-        Some(&3)
-    );
-    assert_eq!(
-        merged
-            .pending_ops
-            .get(&CircleOwnerState::acl_tombstone_key(BOB))
-            .map(String::as_str),
-        Some(ACL_REMOVE_PENDING_ROTATED)
-    );
+    // The approval hits atomic RecordAlreadyExists on v3, starts over from v3, and commits
+    // append-only v4 without undoing either removal.
+    let (added, _) = block_on(racing_tablet.approve_circle_member(
+        circle_id,
+        Some(&initial.state),
+        "did:plc:dave",
+        false,
+    ))
+    .expect("approval retries onto v4 after atomic #create conflict on v3");
+    assert_eq!(added.cas_version, 4);
+    assert!(added.state.is_approved("did:plc:dave"));
+    assert!(!added.state.is_approved(BOB) && !added.state.is_approved(CAROL));
 
     // Verify ZERO `#update` or `#delete` ops were emitted on circleOwnerState, and all append-only rkeys v1..=v4 remain!
     let audit = race_log.lock().unwrap();
@@ -1603,14 +1825,14 @@ fn versioned_circle_owner_state_create_cas_eliminates_toctou_and_preserves_acl_t
         ]
     );
 
-    // Replaying v1 ciphertext into v5 fails AEAD (`cas_version` bound in AAD),
+    // Replaying v4 ciphertext into v5 fails AEAD (`cas_version` bound in AAD),
     // and deleting v4 after racing_tablet observed v4 fails closed with version rollback (even across restart)!
-    let v1_rkey = format!("{circle_id}-000000000001");
-    let v1_value = raw_list["records"]
+    let v4_rkey = format!("{circle_id}-000000000004");
+    let v4_value = raw_list["records"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|r| r["rkey"].as_str() == Some(v1_rkey.as_str()))
+        .find(|r| r["rkey"].as_str() == Some(v4_rkey.as_str()))
         .unwrap()["value"]
         .clone();
     let plant_v5_replay = serde_json::to_vec(&serde_json::json!({
@@ -1621,7 +1843,7 @@ fn versioned_circle_owner_state_create_cas_eliminates_toctou_and_preserves_acl_t
             "$type": "com.atproto.space.applyWrites#create",
             "collection": nsid::CIRCLE_OWNER_STATE,
             "rkey": format!("{circle_id}-000000000005"),
-            "value": v1_value,
+            "value": v4_value,
         }]
     }))
     .unwrap();
@@ -1632,7 +1854,7 @@ fn versioned_circle_owner_state_create_cas_eliminates_toctou_and_preserves_acl_t
     )
     .unwrap();
     assert!(matches!(
-        block_on(racing_tablet.get_circle_owner_state(circle_id)).unwrap_err(),
+        block_on(racing_tablet.read_circle_owner_state(circle_id)).unwrap_err(),
         Error::Decrypt
     ));
 
@@ -1661,17 +1883,19 @@ fn versioned_circle_owner_state_create_cas_eliminates_toctou_and_preserves_acl_t
     ))
     .unwrap();
     assert!(matches!(
-        block_on(restarted_tablet.get_circle_owner_state(circle_id)).unwrap_err(),
+        block_on(restarted_tablet.read_circle_owner_state(circle_id)).unwrap_err(),
         Error::Malformed("owner state version rollback")
     ));
 
     // 36-char UUID ending in 12 decimal digits parses as unversioned `ver = 0`,
     // and planting a `v1` ciphertext under `ver = 0` is rejected by `cas_version` AAD binding!
     let legacy_id = "123e4567-e89b-12d3-a456-123456789012";
-    let mut legacy_state = initial;
-    legacy_state.circle_id = legacy_id.to_owned();
-    legacy_state.space_uri = format!("at://{ALICE}/com.atproto.space.space/3k00000000099");
-    let _ = block_on(phone.put_circle_owner_state(&legacy_state, None)).unwrap();
+    block_on(phone.confirm_circle_roster(
+        legacy_id,
+        &circle_uri(legacy_id),
+        &first_members(&[BOB]),
+    ))
+    .unwrap();
     let (v1_rec, _, parsed_v1) =
         block_on(h.mailbox(ALICE).get_circle_owner_state_versioned(legacy_id))
             .unwrap()
@@ -1718,7 +1942,7 @@ fn versioned_circle_owner_state_create_cas_eliminates_toctou_and_preserves_acl_t
     let mut fresh_sibling = h.enroll_sibling(&mut phone, ALICE, 6, h.backends(ALICE, 6));
     assert!(
         matches!(
-            block_on(fresh_sibling.get_circle_owner_state(legacy_id)).unwrap_err(),
+            block_on(fresh_sibling.read_circle_owner_state(legacy_id)).unwrap_err(),
             Error::Decrypt
         ),
         "downgrading v1 ciphertext to unversioned ver = 0 must fail AEAD"
@@ -2052,11 +2276,9 @@ impl SpaceRpc for TamperingSpaceRpc {
 }
 
 #[test]
-fn space_thread_store_authenticates_star_commit_and_record_macs_and_settled_tombstones_resist_resurrection()
- {
+fn space_thread_store_authenticates_star_commit_and_record_macs() {
     let h = SpaceHarness::new();
     let mut alice = h.init(ALICE, 1);
-    let mut tablet = h.enroll_sibling(&mut alice, ALICE, 2, h.backends(ALICE, 2));
     let mut bob = h.init(BOB, 3);
 
     let roster_b = block_on(bob.resolve_roster(&[ALICE, BOB])).unwrap();
@@ -2114,45 +2336,4 @@ fn space_thread_store_authenticates_star_commit_and_record_macs_and_settled_tomb
         block_on(rec_threads.find_mek_from_author(THREAD, BOB, &bob_mek_id)).unwrap_err(),
         Error::BadSignature
     );
-
-    // 3. Multi-device settled ACL tombstone prevents resurrection when tablet merges stale pre-removal state.
-    let circle_id = "circle-monotone-tombstone";
-    let s1 = CircleOwnerState {
-        circle_id: circle_id.to_owned(),
-        space_uri: format!("at://{ALICE}/com.atproto.space.space/3k00000000077"),
-        current_key_version: 1,
-        joined_at_version_by_did: BTreeMap::from([(ALICE.to_owned(), 1), (BOB.to_owned(), 1)]),
-        pending_ops: BTreeMap::new(),
-        updated_at: "2026-11-15T12:00:00.000Z".to_owned(),
-    };
-    let (_, _) = block_on(alice.merge_circle_owner_state(&s1)).unwrap();
-
-    // Tablet snapshots v1 before BOB is removed and cleared on Alice's phone.
-    let (tablet_stale, _) = block_on(tablet.get_circle_owner_state(circle_id))
-        .unwrap()
-        .unwrap();
-
-    // Phone removes BOB at key version 2 and then clears the pending ACL tombstone.
-    let mut s2_remove = s1.clone();
-    s2_remove.current_key_version = 2;
-    s2_remove.updated_at = "2026-11-15T12:01:00.000Z".to_owned();
-    s2_remove.mark_acl_remove_pending(BOB, true);
-    block_on(alice.merge_circle_owner_state(&s2_remove)).unwrap();
-    let (cleared, _) = block_on(alice.clear_circle_acl_tombstone(circle_id, BOB))
-        .unwrap()
-        .expect("circle state present");
-    assert!(!cleared.has_acl_tombstone(BOB));
-    assert!(!cleared.joined_at_version_by_did.contains_key(BOB));
-
-    // Tablet adds CAROL onto its stale v1 snapshot (which still contained BOB at v1) and merges:
-    // BOB MUST stay evicted and `__acl__:bob` MUST stay cleared!
-    let mut tablet_update = tablet_stale;
-    tablet_update
-        .joined_at_version_by_did
-        .insert(CAROL.to_owned(), 2);
-    tablet_update.updated_at = "2026-11-15T12:02:00.000Z".to_owned();
-    let (merged, _) = block_on(tablet.merge_circle_owner_state(&tablet_update)).unwrap();
-    assert!(!merged.joined_at_version_by_did.contains_key(BOB));
-    assert!(!merged.has_acl_tombstone(BOB));
-    assert_eq!(merged.joined_at_version_by_did.get(CAROL), Some(&2));
 }

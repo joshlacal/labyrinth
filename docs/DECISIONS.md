@@ -391,3 +391,17 @@ The backup client added two binding tables to a layout already shipped as LBYS v
 ## 2026-12-16 · CB-30 · Keep immediate checkpoints compatible with the selected reader
 
 A device can stop between a key change and the final session save. The staged iOS writer must therefore persist both writes in the same format. A vault can now request binding-aware v4 for every export through its state sink. Each v4 write retains the proof tables and rejects ambiguous encodings. Other vaults continue to write v5. This choice is provisional until all readers sharing the vault understand v5. At that point the native client can drop its v4 opt-in.
+
+## 2026-12-24 · labyrinth · Circle owner state holds an owner-approved member list
+
+`circleOwnerState` payload version 2 replaces `joinedAtVersionByDid` and `pendingOps` with an explicit roster, a history choice and the owner's confirmation. The server-visible record is unchanged. The contract is in [Circle owner state](SPACE_CONVERSATIONS.md#circle-owner-state).
+
+- **One `settled` flag instead of pending operations.** An unsettled approval is a grant in flight and an unsettled removal is still owed to the server. The tombstone, birth-version and cleared-watermark keys are gone. Rejected: keeping `pendingOps` beside the roster, because two places could then disagree about the same account.
+- **`requiredKeyVersion` is stored.** A crash between a decision and the new key version must not lose the debt. Decisions that end or withhold access owe a version above any version already owed, so a version created moments earlier on another device never counts as the answer. Skipped version numbers are expected.
+- **Payloads without `payloadVersion` read as having no roster.** Only the Circle id, Space URI and current key version are kept. Unknown payload versions are refused.
+- **The epoch floor reuses the version-floor table** under the reserved name `blue.catbird.partridge.circleOwnerStateEpoch`, so exported client state keeps its format.
+- **A retired secret is judged by membership.** The client compares the signed member sets of the epochs since the record was sealed with the latest one. Membership that cannot be verified counts as lost access.
+- **Re-saving writes only a copy verified before the rotation.** Taking whatever the store holds afterwards would let a removed device's last write be saved under the new secret.
+- **The Kani proofs moved here** (`src/client/circle_roster_proofs.rs`), next to the rules they prove.
+
+Reversible until: the first release that writes payload version 2. Override by: changing `src/client/circle_roster.rs` and the model in the same commit.
