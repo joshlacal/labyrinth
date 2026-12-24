@@ -74,20 +74,39 @@ jobs:
           set -euo pipefail
           cargo kani --lib -Z unstable-options --harness-timeout 600s \
             --harness kani_circle_owner_state_
-      - name: Run Labyrinth Kani CBMC proofs
+      - name: Run Labyrinth Kani CBMC proofs sequentially
         working-directory: catbird-mls
         run: |
           set -euo pipefail
-          cargo kani --manifest-path Cargo.toml \
-            -Z unstable-options -Z stubbing \
-            --harness-timeout 600s \
-            --lib \
-            --harness kani_gf32_ \
-            --harness kani_pad \
-            --harness kani_unpad \
-            --harness kani_i13_ \
-            --harness kani_epoch_and_send_counter_overflow_bounds \
-            --cbmc-args --object-bits 16
+          harnesses="$(python3 - <<'PY'
+          import re
+          with open("src/kani_proofs.rs", "r", encoding="utf-8") as fh:
+              src = fh.read()
+          prefixes = (
+              "kani_gf32_",
+              "kani_pad",
+              "kani_unpad",
+              "kani_i13_",
+              "kani_epoch_and_send_counter_overflow_bounds",
+          )
+          names = []
+          for m in re.finditer(r"(?:pub\s+)?fn\s+(kani_[A-Za-z0-9_]+)\s*\(", src):
+              name = m.group(1)
+              if name.startswith(prefixes) and name not in names:
+                  names.append(name)
+          assert names, "no matching labyrinth Kani harnesses found"
+          print(" ".join(names))
+          PY
+          )"
+          for h in ${harnesses}; do
+            echo "=== Running Kani harness: ${h} ==="
+            cargo kani --manifest-path Cargo.toml \
+              -Z unstable-options -Z stubbing \
+              --harness-timeout 600s \
+              --lib \
+              --harness "${h}" \
+              --cbmc-args --object-bits 16
+          done
 
   miri:
     name: Miri strict provenance & aliasing
@@ -172,8 +191,9 @@ jobs:
         with:
           workspaces: labyrinth
           shared-key: mutants
-      - name: Install cargo-mutants
-        run: cargo install --locked cargo-mutants --version 27.1.0
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2
+        with:
+          tool: cargo-mutants@27.1.0
       - name: Run cargo-mutants sweep and enforce 0 missed/timeout
         working-directory: labyrinth
         run: |

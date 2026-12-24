@@ -258,7 +258,8 @@ fn validate_promotion_inputs(did: &str, device_id: &str) -> Result<()> {
 }
 
 /// Sign the canonical `PARTRIDGE-PROMOTE-V1:` transcript under `epoch_signing_secret`
-/// (either the predecessor epoch's signing secret or the new epoch's signing secret).
+/// (either the predecessor epoch's signing secret or the new epoch's signing secret),
+/// using 64 fresh CSPRNG bytes.
 pub fn sign_promotion_sig(
     epoch_signing_secret: &[u8; 32],
     did: &str,
@@ -266,9 +267,34 @@ pub fn sign_promotion_sig(
     caller_signing_key: &[u8; ED25519_PUBKEY_LEN],
     head: &[u8; EPOCH_HEAD_LEN],
 ) -> Result<[u8; XEDDSA_SIG_LEN]> {
+    let mut z = [0u8; 64];
+    getrandom::fill(&mut z).map_err(|_| ProtocolError::RngFailure)?;
+    let sig = sign_promotion_sig_with_z(
+        epoch_signing_secret,
+        did,
+        device_id,
+        caller_signing_key,
+        head,
+        &z,
+    );
+    z.zeroize();
+    sig
+}
+
+/// [`sign_promotion_sig`] with caller-supplied 64-byte XEdDSA randomness `z`, for
+/// callers that own their entropy source. `z` must be fresh and secret for every
+/// signature; the caller zeroizes it.
+pub fn sign_promotion_sig_with_z(
+    epoch_signing_secret: &[u8; 32],
+    did: &str,
+    device_id: &str,
+    caller_signing_key: &[u8; ED25519_PUBKEY_LEN],
+    head: &[u8; EPOCH_HEAD_LEN],
+    z: &[u8; 64],
+) -> Result<[u8; XEDDSA_SIG_LEN]> {
     validate_promotion_inputs(did, device_id)?;
     let msg = promotion_sig_message(did, device_id, caller_signing_key, head);
-    xeddsa_sign(epoch_signing_secret, &msg)
+    Ok(xeddsa_sign_with_z(epoch_signing_secret, &msg, z))
 }
 
 /// Verify a `PARTRIDGE-PROMOTE-V1:` `promotionSig` under either `prev_signing_pubkey`

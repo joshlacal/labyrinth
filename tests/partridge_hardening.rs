@@ -19,6 +19,8 @@ use labyrinth::Error;
 use labyrinth::client::{
     Labyrinth, inspect_passkey_bundle, list_passkey_bundles_for_rp_id, passkey_bundles_for_rp_id,
 };
+use labyrinth::encoding::{RandomFillHook, with_random_hook};
+use labyrinth::mailbox::{EpochPublic, MailboxKeys};
 use labyrinth::otc::{Initiator, OneTimeCode};
 use labyrinth::protocol::{
     RecoveryTransitKeypair, seal_recovery_share, verify_promotion_sig, verify_recovery_chain_proof,
@@ -237,6 +239,100 @@ fn promotion_sig_emitted_on_publish_and_verifies_as_recovery_chain_proof() {
     assert_eq!(head_on_demand, ep1.head);
     verify_recovery_chain_proof(A, dev2_id, &pk2, &chain, 0, Some(&ep0.head), &sig_on_demand)
         .unwrap();
+}
+
+/// Deterministic randomness: a byte counter starting at `start`.
+fn counter_hook(start: u8) -> RandomFillHook {
+    let next = Mutex::new(start);
+    Arc::new(move |out: &mut [u8]| {
+        let mut cur = next.lock().unwrap();
+        for b in out.iter_mut() {
+            *b = *cur;
+            *cur = cur.wrapping_add(1);
+        }
+        Ok(())
+    })
+}
+
+/// Both `promotionSig` signers draw their XEdDSA nonce from `encoding::random`,
+/// so a seeded simulator run replays the same `publishEpochHead` request.
+#[test]
+fn promotion_sigs_replay_under_a_random_hook_and_stay_randomized_without_one() {
+    let device_id = "55555555-5555-4555-8555-555555555555";
+    let caller_key = DeviceSigner::new(device_id, 5).transport_public_key();
+
+    // One client lifetime: the `promotionSig` sent with the genesis publication
+    // (`EpochPublic::sign_promotion_sig`), then an on-demand one
+    // (`Labyrinth::sign_promotion_sig_for_head`).
+    let run = || {
+        let net = MemoryBackend::new();
+        let clock = TestClock::default();
+        net.register_chat_device_with_id(A, device_id, caller_key);
+        let published = Arc::new(Mutex::new(Vec::new()));
+        let mut b = backends(&net, &clock, A);
+        b.publishers.push(Box::new(RecordingPromotionPublisher {
+            inner: Box::new(net.ds_publisher(A)),
+            published: published.clone(),
+        }));
+        let signer = Box::new(DeviceSigner::new(device_id, 5));
+        let client = block_on(Labyrinth::initialize(A, signer, b)).unwrap();
+
+        let (record, sig) = published.lock().unwrap()[0].clone();
+        let public = record.to_public().unwrap();
+        let sent = sig.expect("genesis publish emits promotionSig");
+        let (head, on_demand) = client.sign_latest_promotion_sig(device_id).unwrap();
+        assert_eq!(head, public.head);
+        for sig in [&sent, &on_demand] {
+            let epoch_key = &public.keys.sig.0;
+            verify_promotion_sig(A, device_id, &caller_key, &head, None, epoch_key, sig).unwrap();
+        }
+        (client, head, sent, on_demand)
+    };
+
+    let (_, head_1, sent_1, on_demand_1) = with_random_hook(counter_hook(0x41), run);
+    let (client, head_2, sent_2, on_demand_2) = with_random_hook(counter_hook(0x41), run);
+    assert_eq!(head_1, head_2);
+    assert_eq!(sent_1, sent_2, "published promotionSig must replay");
+    assert_eq!(
+        on_demand_1, on_demand_2,
+        "on-demand promotionSig must replay"
+    );
+
+    // Without a hook the same key signs the same transcript with fresh nonces.
+    let fresh_1 = client.sign_latest_promotion_sig(device_id).unwrap().1;
+    let fresh_2 = client.sign_latest_promotion_sig(device_id).unwrap().1;
+    assert_ne!(fresh_1, fresh_2);
+
+    let transport = DeviceSigner::new(device_id, 5);
+    let keys = MailboxKeys::derive(&[7u8; 32], 0);
+    let public = EpochPublic::sign(A, 0, &keys, [0x42; 32], None, None, &transport).unwrap();
+    let sign = || {
+        let sig = public
+            .sign_promotion_sig(&keys.sig_secret, A, device_id, &caller_key)
+            .unwrap();
+        public
+            .verify_promotion_sig(A, device_id, &caller_key, None, &sig)
+            .unwrap();
+        sig
+    };
+    assert_eq!(
+        with_random_hook(counter_hook(0x41), sign),
+        with_random_hook(counter_hook(0x41), sign)
+    );
+    assert_ne!(sign(), sign());
+
+    // Malformed identities are still refused, and an entropy failure surfaces.
+    for (did, id) in [("not-a-did", device_id), (A, ""), (A, "a:b"), (A, "a#b")] {
+        assert!(matches!(
+            public.sign_promotion_sig(&keys.sig_secret, did, id, &caller_key),
+            Err(Error::Malformed(_))
+        ));
+    }
+    let failing: RandomFillHook = Arc::new(|_: &mut [u8]| Err(Error::Rng));
+    assert!(matches!(
+        with_random_hook(failing, || client.sign_latest_promotion_sig(device_id)),
+        Err(Error::Rng)
+    ));
 }
 
 #[test]

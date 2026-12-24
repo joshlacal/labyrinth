@@ -206,18 +206,36 @@ impl CodeVersion {
 // RecoveryCode
 // ---------------------------------------------------------------------------
 
+const SYMBOL_LUT: [i8; 256] = {
+    let mut lut = [-1i8; 256];
+    let mut i = 0;
+    while i < ALPHABET.len() {
+        let ch = ALPHABET[i];
+        lut[ch as usize] = i as i8;
+        if ch >= b'A' && ch <= b'Z' {
+            lut[(ch + 32) as usize] = i as i8;
+        }
+        i += 1;
+    }
+    // Homoglyphs: B->8, G->C, I->1, O->0 (both upper and lower case).
+    lut[b'B' as usize] = lut[b'8' as usize];
+    lut[b'b' as usize] = lut[b'8' as usize];
+    lut[b'G' as usize] = lut[b'C' as usize];
+    lut[b'g' as usize] = lut[b'C' as usize];
+    lut[b'I' as usize] = lut[b'1' as usize];
+    lut[b'i' as usize] = lut[b'1' as usize];
+    lut[b'O' as usize] = lut[b'0' as usize];
+    lut[b'o' as usize] = lut[b'0' as usize];
+    lut
+};
+
 /// Map one input character to a symbol value, applying case folding and the
 /// homoglyph rules `B→8`, `G→C`, `I→1`, `O→0`. `None` if it isn't in the
 /// alphabet after mapping.
+#[inline]
 fn symbol_of(ch: u8) -> Option<u8> {
-    let ch = match ch.to_ascii_uppercase() {
-        b'B' => b'8',
-        b'G' => b'C',
-        b'I' => b'1',
-        b'O' => b'0',
-        other => other,
-    };
-    ALPHABET.iter().position(|&a| a == ch).map(|i| i as u8)
+    let v = SYMBOL_LUT[ch as usize];
+    if v >= 0 { Some(v as u8) } else { None }
 }
 
 fn is_separator(ch: u8) -> bool {
@@ -516,20 +534,23 @@ struct Raw {
 
 impl Raw {
     fn parse(input: &str) -> Result<Self> {
-        let mut chars = Vec::with_capacity(CODE_LEN);
+        let mut chars = Zeroizing::new([0u8; CODE_LEN]);
+        let mut len = 0usize;
         for &b in input.as_bytes() {
             if !is_separator(b) {
-                chars.push(b);
+                if len == CODE_LEN {
+                    return Err(Error::BadRecoveryCode);
+                }
+                chars[len] = b;
+                len += 1;
             }
         }
-        if chars.len() != CODE_LEN {
-            chars.zeroize();
+        if len != CODE_LEN {
             return Err(Error::BadRecoveryCode);
         }
         let version_sym = symbol_of(chars[0]);
         let header_ok = version_sym.is_some() && symbol_of(chars[1]) == symbol_of(IDENTIFIER);
         if !header_ok {
-            chars.zeroize();
             return Err(Error::BadRecoveryCode);
         }
         let version_sym = version_sym.expect("checked");
@@ -541,7 +562,6 @@ impl Raw {
                 None => erased |= 1 << i,
             }
         }
-        chars.zeroize();
         Ok(Self {
             word,
             erased,
