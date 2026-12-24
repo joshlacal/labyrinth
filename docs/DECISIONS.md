@@ -405,3 +405,9 @@ A device can stop between a key change and the final session save. The staged iO
 - **The Kani proofs moved here** (`src/client/circle_roster_proofs.rs`), next to the rules they prove.
 
 Reversible until: the first release that writes payload version 2. Override by: changing `src/client/circle_roster.rs` and the model in the same commit.
+
+## 2026-12-24 · CB-11, CB-39 · Finish interrupted revocations and delete replaced shares last
+
+Replaced recovery shares are now deleted after the epoch commits instead of before it is written, so the account keeps a working code or passkey throughout. The cost is that a replaced share can outlive the rotation if its deletion fails; the replaced code is refused meanwhile. The revoked bundle is kept as the record of the unfinished deletion, so the client state format does not change. Reversible until release by moving the deletion back before `create_epoch`.
+
+A client can now finish a revocation that stopped before its epoch committed. The strict `sync_epochs` refuses an epoch that lists a revoked device, so `sync_epochs_for_archive` is public for reopening, and `finish_pending_revocations` completes the rotation. Epochs opened by a revoked or pending device, and committed revocations, are still refused.
