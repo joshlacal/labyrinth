@@ -23,6 +23,58 @@ use crate::{Error, Result};
 /// single `load_thread` pass before quarantining further misses from that author.
 const MAX_UNCACHED_MEK_MISSES_PER_AUTHOR: usize = 16;
 
+/// Maximum distinct MEKs of one batch author that a single pass looks up and
+/// finds sealed to other accounts only. A member who joined late meets one per
+/// roster change before it joined, so this is far above ordinary use; it only
+/// bounds the store lookups that one author's records can cause.
+const MAX_UNADDRESSED_MEKS_PER_AUTHOR: usize = 1024;
+
+/// Why a MEK id is known to be unavailable for the rest of a pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MekMiss {
+    /// No MEK record carries this id.
+    NotFound,
+    /// Every record with this id is authentic and sealed to other accounts,
+    /// as expected for history outside this account's membership interval.
+    NotRecipient,
+}
+
+impl MekMiss {
+    fn error(self) -> Error {
+        match self {
+            Self::NotFound => Error::NotFound("mek"),
+            Self::NotRecipient => Error::NotRecipient,
+        }
+    }
+}
+
+/// MEK lookups that failed during one pass, and what each author has used of
+/// its lookup budgets.
+#[derive(Default)]
+struct MekLookups {
+    unavailable: HashMap<[u8; 12], MekMiss>,
+    misses: HashMap<String, usize>,
+    unaddressed: HashMap<String, usize>,
+}
+
+impl MekLookups {
+    /// The detail of the budget `author` has used up, if any.
+    fn exhausted(&self, author: &str) -> Option<String> {
+        let used = |budget: &HashMap<String, usize>| budget.get(author).copied().unwrap_or(0);
+        if used(&self.misses) >= MAX_UNCACHED_MEK_MISSES_PER_AUTHOR {
+            Some(format!(
+                "exceeded {MAX_UNCACHED_MEK_MISSES_PER_AUTHOR} uncached MEK lookups"
+            ))
+        } else if used(&self.unaddressed) >= MAX_UNADDRESSED_MEKS_PER_AUTHOR {
+            Some(format!(
+                "exceeded {MAX_UNADDRESSED_MEKS_PER_AUTHOR} MEKs sealed to other accounts"
+            ))
+        } else {
+            None
+        }
+    }
+}
+
 /// Where a loaded message came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MessageSource {
@@ -632,8 +684,7 @@ impl Labyrinth {
                 None => {}
             }
         }
-        let mut missing_meks: HashSet<[u8; 12]> = HashSet::new();
-        let mut author_mek_misses: HashMap<String, usize> = HashMap::new();
+        let mut mek_lookups = MekLookups::default();
         for b in batches {
             if leaves_tracked {
                 let is_member = if let Some(is_member) = roster_membership.get(&b.author) {
@@ -765,8 +816,7 @@ impl Labyrinth {
                         at,
                         receipts_required,
                         &mut dir_cache,
-                        &mut missing_meks,
-                        &mut author_mek_misses,
+                        &mut mek_lookups,
                         &mut h.quarantined,
                     )
                     .await
@@ -1114,8 +1164,7 @@ impl Labyrinth {
         receipts_required: bool,
     ) -> Result<OpenedSealed> {
         let mut dir_cache = ReadDirectoryCache::default();
-        let mut missing_meks = HashSet::new();
-        let mut author_mek_misses = HashMap::new();
+        let mut mek_lookups = MekLookups::default();
         let mut quarantined = Vec::new();
         self.open_sealed_bounded(
             thread_id,
@@ -1124,8 +1173,7 @@ impl Labyrinth {
             at,
             receipts_required,
             &mut dir_cache,
-            &mut missing_meks,
-            &mut author_mek_misses,
+            &mut mek_lookups,
             &mut quarantined,
         )
         .await
@@ -1197,8 +1245,7 @@ impl Labyrinth {
         at: VouchAt,
         receipts_required: bool,
         dir_cache: &mut ReadDirectoryCache,
-        missing_meks: &mut HashSet<[u8; 12]>,
-        author_mek_misses: &mut HashMap<String, usize>,
+        mek_lookups: &mut MekLookups,
         quarantined: &mut Vec<AuthorQuarantine>,
     ) -> Result<OpenedSealed> {
         if let Some(archived) = &s.sequencer_receipt {
@@ -1229,8 +1276,7 @@ impl Labyrinth {
                     &s.mek_id,
                     issued_ms,
                     Some(receipt_order),
-                    missing_meks,
-                    author_mek_misses,
+                    mek_lookups,
                     quarantined,
                 )
                 .await?;
@@ -1299,8 +1345,7 @@ impl Labyrinth {
                     &s.mek_id,
                     s.timestamp,
                     Some(receipt_order),
-                    missing_meks,
-                    author_mek_misses,
+                    mek_lookups,
                     quarantined,
                 )
                 .await?;
@@ -1328,8 +1373,7 @@ impl Labyrinth {
                 &s.mek_id,
                 s.timestamp,
                 None,
-                missing_meks,
-                author_mek_misses,
+                mek_lookups,
                 quarantined,
             )
             .await?;
@@ -1460,8 +1504,7 @@ impl Labyrinth {
         mek_id: &[u8; 12],
         claim_ms: u64,
         receipt_order: Option<ServerOrder>,
-        missing_meks: &mut HashSet<[u8; 12]>,
-        author_mek_misses: &mut HashMap<String, usize>,
+        mek_lookups: &mut MekLookups,
         quarantined: &mut Vec<AuthorQuarantine>,
     ) -> Result<Mek> {
         if let Some(m) = self
@@ -1479,29 +1522,29 @@ impl Labyrinth {
         {
             return Ok(Mek::from_ingested(*mek_id, zeroize::Zeroizing::new(secret)));
         }
-        if missing_meks.contains(mek_id) {
-            return Err(Error::NotFound("mek"));
+        if let Some(miss) = mek_lookups.unavailable.get(mek_id) {
+            return Err(miss.error());
         }
-        let prior_misses = author_mek_misses.get(author).copied().unwrap_or(0);
-        if prior_misses >= MAX_UNCACHED_MEK_MISSES_PER_AUTHOR {
+        if let Some(detail) = mek_lookups.exhausted(author) {
             push_quarantine(
                 quarantined,
                 author.to_owned(),
                 QuarantineReason::ExcessiveMekMisses,
-                format!("exceeded {MAX_UNCACHED_MEK_MISSES_PER_AUTHOR} uncached MEK lookups"),
+                detail,
             );
             return Err(Error::NotFound("mek lookup budget exceeded for author"));
         }
+        let mut candidate_seen = false;
+        let mut all_unaddressed = true;
         let mut err = Error::NotFound("mek");
         if self.b.threads.supports_author_mek_fast_path() {
-            let mut author_candidate_seen = false;
             if let Some(c) = self
                 .b
                 .threads
                 .find_mek_from_author(thread_id, author, mek_id)
                 .await?
             {
-                author_candidate_seen = true;
+                candidate_seen = true;
                 let at = VouchAt::of(c.order.or(receipt_order), claim_ms);
                 match self.open_mek_record(thread_id, &c, at).await {
                     Ok(m) => {
@@ -1512,7 +1555,10 @@ impl Labyrinth {
                         self.checkpoint_state()?;
                         return Ok(m);
                     }
-                    Err(e) => err = e,
+                    Err(e) => {
+                        all_unaddressed &= e == Error::NotRecipient;
+                        err = e;
+                    }
                 }
             }
             let candidates = self
@@ -1520,8 +1566,8 @@ impl Labyrinth {
                 .threads
                 .find_meks_excluding_author(thread_id, author, mek_id)
                 .await?;
-            let other_candidate_seen = !candidates.is_empty();
             for c in candidates {
+                candidate_seen = true;
                 let at = VouchAt::of(c.order.or(receipt_order), claim_ms);
                 match self.open_mek_record(thread_id, &c, at).await {
                     Ok(m) => {
@@ -1532,11 +1578,11 @@ impl Labyrinth {
                         self.checkpoint_state()?;
                         return Ok(m);
                     }
-                    Err(e) => err = e,
+                    Err(e) => {
+                        all_unaddressed &= e == Error::NotRecipient;
+                        err = e;
+                    }
                 }
-            }
-            if !author_candidate_seen && !other_candidate_seen {
-                missing_meks.insert(*mek_id);
             }
         } else {
             let candidates = self
@@ -1544,10 +1590,8 @@ impl Labyrinth {
                 .threads
                 .find_meks_with_hint(thread_id, mek_id, Some(author))
                 .await?;
-            if candidates.is_empty() {
-                missing_meks.insert(*mek_id);
-            }
             for c in candidates {
+                candidate_seen = true;
                 let at = VouchAt::of(c.order.or(receipt_order), claim_ms);
                 match self.open_mek_record(thread_id, &c, at).await {
                     Ok(m) => {
@@ -1558,18 +1602,35 @@ impl Labyrinth {
                         self.checkpoint_state()?;
                         return Ok(m);
                     }
-                    Err(e) => err = e,
+                    Err(e) => {
+                        all_unaddressed &= e == Error::NotRecipient;
+                        err = e;
+                    }
                 }
             }
         }
-        let misses = author_mek_misses.entry(author.to_owned()).or_insert(0);
-        *misses = misses.saturating_add(1);
-        if *misses >= MAX_UNCACHED_MEK_MISSES_PER_AUTHOR {
+        let budget = if !candidate_seen {
+            mek_lookups.unavailable.insert(*mek_id, MekMiss::NotFound);
+            &mut mek_lookups.misses
+        } else if all_unaddressed {
+            // Ordinary history from before this account joined. The answer
+            // holds for every item under this MEK, so it is asked for once and
+            // does not use the budget meant for missing and forged MEKs.
+            mek_lookups
+                .unavailable
+                .insert(*mek_id, MekMiss::NotRecipient);
+            &mut mek_lookups.unaddressed
+        } else {
+            &mut mek_lookups.misses
+        };
+        let used = budget.entry(author.to_owned()).or_insert(0);
+        *used = used.saturating_add(1);
+        if let Some(detail) = mek_lookups.exhausted(author) {
             push_quarantine(
                 quarantined,
                 author.to_owned(),
                 QuarantineReason::ExcessiveMekMisses,
-                format!("exceeded {MAX_UNCACHED_MEK_MISSES_PER_AUTHOR} uncached MEK lookups"),
+                detail,
             );
         }
         Err(err)
