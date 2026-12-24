@@ -13,7 +13,7 @@ use crate::epoch::{
     verify_member, verify_public,
 };
 use crate::hpke::hawk::HawkEncSecret;
-use crate::mailbox::EpochPublic;
+use crate::mailbox::{EpochPublic, sign_promotion_sig_for};
 use crate::records::{Device, Epoch, EpochMember, MailboxKeysRecord, VirtualDevice};
 use crate::recovery_code::RecoveryCode;
 use crate::sign::{TransportSigner, XVerifyingKey};
@@ -854,18 +854,13 @@ impl Labyrinth {
     ) -> Result<[u8; 64]> {
         let epoch = self.epochs.get(&seq).ok_or(Error::NotFound("epoch"))?;
         let keys = epoch.mailbox_keys();
-        let secret = zeroize::Zeroizing::new(keys.sig_secret.to_bytes());
-        labyrinth_protocol::epoch_chain::sign_promotion_sig(
-            &secret,
+        sign_promotion_sig_for(
+            &keys.sig_secret,
             &self.did,
             device_id,
             &self.transport.transport_public_key(),
             head,
         )
-        .map_err(|err| match err {
-            labyrinth_protocol::ProtocolError::RngFailure => Error::Rng,
-            _ => Error::Malformed("invalid promotionSig inputs"),
-        })
     }
 
     /// Synchronously sign `PARTRIDGE-PROMOTE-V1:` for the cached latest epoch,
