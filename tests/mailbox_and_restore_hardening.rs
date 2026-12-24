@@ -1524,6 +1524,152 @@ fn per_author_quarantine_isolates_corrupt_repos_timestamps_non_participants_and_
     );
 }
 
+/// Accounts that were in `T` only before Carol joined, with their device seeds.
+const EARLIER_MEMBERS: [(&str, u8); 5] = [
+    (D, 4),
+    (E, 5),
+    (M, 6),
+    ("did:plc:frank", 7),
+    ("did:plc:grace", 8),
+];
+
+/// Carol joins `T` after Alice and Bob archived `rosters.len()` runs of
+/// `per_roster` items each. Returns what she loads, the number of MEK lookups
+/// the load made, and the ids sent before and after she joined.
+fn load_as_late_joiner(
+    rosters: &[&[&str]],
+    per_roster: usize,
+) -> (
+    labyrinth::client::ThreadHistory,
+    usize,
+    Vec<String>,
+    Vec<String>,
+) {
+    let net = MemoryBackend::new();
+    let clock = TestClock::default();
+    let find_calls = Arc::new(AtomicUsize::new(0));
+    let mut alice = init(&net, &clock, A, 1);
+    let mut bob = init(&net, &clock, B, 2);
+    for (did, seed) in [(A, 1), (B, 2)] {
+        net.add_leaf(T, did, tpub(seed));
+    }
+    for (did, seed) in EARLIER_MEMBERS {
+        if rosters.iter().any(|roster| roster.contains(&did)) {
+            let _ = init(&net, &clock, did, seed);
+            net.add_leaf(T, did, tpub(seed));
+        }
+    }
+
+    let mut ts = 1_000u64;
+    let mut before = Vec::new();
+    for (run, roster) in rosters.iter().enumerate() {
+        for i in 0..per_roster {
+            ts += 10;
+            let id = format!("a-before-{run}-{i}");
+            queue_outgoing(&mut alice, T, roster, &id, ts, b"before carol");
+            before.push(id);
+        }
+        block_on(alice.flush()).unwrap();
+    }
+
+    net.register_chat_device(C, tpub(3));
+    let mut carol = block_on(Labyrinth::initialize(
+        C,
+        Box::new(signer(3)),
+        Backends {
+            mailbox: Box::new(net.mailbox(C)),
+            threads: Box::new(CountingThreads {
+                inner: Box::new(net.threads(C)),
+                find_mek_calls: find_calls.clone(),
+            }),
+            directory: Box::new(net.directory()),
+            publishers: vec![],
+            clock: Box::new(clock.clone()),
+        },
+    ))
+    .unwrap();
+    net.add_leaf(T, C, tpub(3));
+
+    let group = [A, B, C];
+    let mut after = Vec::new();
+    for i in 0..3 {
+        for (who, client) in [("a", &mut alice), ("b", &mut bob)] {
+            ts += 10;
+            let id = format!("{who}-after-{i}");
+            queue_outgoing(client, T, &group, &id, ts, b"after carol");
+            after.push(id);
+        }
+    }
+    block_on(alice.flush()).unwrap();
+    block_on(bob.flush()).unwrap();
+
+    find_calls.store(0, Ordering::SeqCst);
+    let history = block_on(carol.load_thread(T, TimeRange::ALL)).unwrap();
+    (history, find_calls.load(Ordering::SeqCst), before, after)
+}
+
+fn assert_only_history_after_joining(
+    history: &labyrinth::client::ThreadHistory,
+    before: &[String],
+    after: &[String],
+) {
+    let read: Vec<&str> = history
+        .messages
+        .iter()
+        .map(|m| m.message_id.as_str())
+        .collect();
+    assert_eq!(read, after, "every message sent after the join must load");
+    let sealed: BTreeSet<&str> = history
+        .undecryptable
+        .iter()
+        .map(|u| u.message_id.as_str())
+        .collect();
+    assert_eq!(sealed, before.iter().map(String::as_str).collect());
+    assert!(
+        history
+            .undecryptable
+            .iter()
+            .all(|u| u.error == Error::NotRecipient),
+        "history from before the join is sealed to others, not damaged: {:?}",
+        history.undecryptable
+    );
+    assert!(history.quarantined.is_empty(), "{:?}", history.quarantined);
+}
+
+#[test]
+fn late_joiner_loads_its_messages_past_a_long_earlier_history() {
+    // 40 items under one MEK that was never sealed to Carol: one lookup.
+    let (history, calls, before, after) = load_as_late_joiner(&[&[A, B]], 40);
+    assert_only_history_after_joining(&history, &before, &after);
+    assert!(
+        calls <= 3,
+        "one lookup per MEK (1 earlier + 2 current), got {calls}"
+    );
+}
+
+#[test]
+fn late_joiner_loads_its_messages_past_many_earlier_rosters() {
+    // The roster took 20 different shapes before Carol joined, so one author
+    // used more MEKs that are not hers than the budget for missing MEKs allows.
+    let groups: Vec<Vec<&str>> = (0..20usize)
+        .map(|shape| {
+            let extra = EARLIER_MEMBERS
+                .iter()
+                .enumerate()
+                .filter(|(bit, _)| shape & (1 << bit) != 0)
+                .map(|(_, (did, _))| *did);
+            [A, B].into_iter().chain(extra).collect()
+        })
+        .collect();
+    let rosters: Vec<&[&str]> = groups.iter().map(Vec::as_slice).collect();
+    let (history, calls, before, after) = load_as_late_joiner(&rosters, 1);
+    assert_only_history_after_joining(&history, &before, &after);
+    assert!(
+        calls > 16,
+        "each earlier roster needs its own MEK, got {calls}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 7. Per-flush directory cache & pre-commit roster re-validation
 // ---------------------------------------------------------------------------
