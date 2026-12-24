@@ -109,6 +109,11 @@ pub enum Error {
     /// available: no share store is configured, or the service holds none.
     #[error("recovery share unavailable")]
     RecoveryShareUnavailable,
+    /// The Circle has no member list its owner has confirmed, or the stored
+    /// one cannot be relied on. Nothing may be wrapped or changed until the
+    /// owner confirms the list.
+    #[error("circle member list is not confirmed by its owner")]
+    RosterUnconfirmed,
 }
 
 pub type Result<T> = core::result::Result<T, Error>;

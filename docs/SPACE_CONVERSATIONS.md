@@ -23,7 +23,37 @@ Readers list the Space's writers via paginated `com.atproto.space.listWriters` (
 
 In addition to `device`, `epoch`, `epochMember`, `virtualDevice`, `otcSession`, `ownerBatch`, and `attachmentManifest`, the personal mailbox Space (`at:space/<did>/blue.catbird.partridge.mailbox/self`) stores two encrypted multi-device state collections sealed with PADMÉ + `AES-256-DNDK-GCM` under domain-separated keys derived from the mailbox epoch root and AAD-bound to `(did, collection, rkey, epoch)`:
 - `blue.catbird.partridge.readState` (`rkey = <conversationId>`): `{ conversationId, readThroughSeq, updatedAt }`, synchronized monotonically across sibling devices via `MAX(readThroughSeq)` CRDT + optimistic CAS (`Labyrinth::advance_read_state`).
-- `blue.catbird.partridge.circleOwnerState` (`rkey = <circleId>`): `{ circleId, spaceUri, currentKeyVersion, joinedAtVersionByDid, pendingOps, updatedAt }`, updated via `#create` / CID-checked CAS (`Labyrinth::merge_circle_owner_state`), enforcing `joinedAtVersion = MAX`, version-primary total-order `(birth_ver, tombstone_rank, val)` semilattice dominance on `__acl__:<did>` removal tombstones until ACL removal completes (`Labyrinth::clear_circle_acl_tombstone`, `#28`), and per-key `pendingOps` join associativity.
+- `blue.catbird.partridge.circleOwnerState` (`rkey = <circleId>`): the owner-approved member list and key-version bookkeeping of one Circle, written with `#create` and CID-checked CAS. See [Circle owner state](#circle-owner-state).
+
+### Circle owner state
+
+The payload (`payloadVersion` 2) is the only authority on who may receive a Circle key. A member list served by any server is untrusted input: it can narrow the recipients of a key, never widen them.
+
+| Field | Meaning |
+|---|---|
+| `currentKeyVersion` | Newest key version whose record was written and read back. |
+| `requiredKeyVersion` | Version the owner's decisions call for. While it is higher than `currentKeyVersion`, a new version is owed. |
+| `rosterSeq` | Number of owner decisions. It only rises. |
+| `roster` | Per account: `state` (`approved` or `removed`), `seq` of the decision, `historyFrom` (earliest key version the account may receive), `settled` (the matching server-side change completed) and `decidedAt`. A removed account keeps its entry. |
+| `historyPolicy` | `newMembersSeeHistory` and the `seq` of that choice. Absent means no. |
+| `rosterConfirmed` | When the owner confirmed the list. Absent means no key may be wrapped. |
+
+**Who receives a version** (`wrap_decision`): an approved account whose `historyFrom` is not above that version and which the server lists. An account whose grant has not settled receives the newest version before it is listed. Everyone else is reported and left out.
+
+**Decisions** go through `confirm_circle_roster`, `approve_circle_member`, `remove_circle_member`, `settle_circle_member`, `set_circle_history_policy`, `record_circle_key_version` and `require_circle_key_version`. Each one reads, applies one decision and writes with CAS, starting over if another device wrote first. Confirming, removing an approved account, and approving an account without access to earlier posts always owe a version above every version already owed, because another device may have created that one for the previous members without having recorded it yet.
+
+**Merging** compares copies entry by entry: the higher `seq` wins, and a tie resolves toward less access (removed, then the later `historyFrom`). A copy that does not contain every decision this device already accepted is not a successor of it.
+
+**Which copy is trusted.** Each device keeps a floor for the CAS version and for the mailbox epoch of every Circle's record. A missing record with a floor is an error, not an empty Circle. A record sealed under an older mailbox epoch than the last accepted one is refused. `read_circle_roster` reports one of these standings, and every one but `Current` needs the owner to confirm the list again:
+
+| Standing | Cause |
+|---|---|
+| `Current` | Confirmed, and contains everything this device accepted before. |
+| `NoRoster` | Never confirmed. Records written before the list existed read this way; their member data is not taken over. |
+| `RetiredSecret` | Sealed under an epoch secret that a since removed device holds, and not the copy this device already verified. Linking a device also starts an epoch but does not cause this. |
+| `Diverged` | Lacks decisions this device has already seen. |
+
+After a rotation that removes a device, the client calls `reseal_circle_owner_state` with the copy it verified beforehand. That copy is saved under the new epoch secret and raises the epoch floor. A stored copy that differs from it is left alone and reported.
 
 ## Reading a conversation Space
 

@@ -15,6 +15,7 @@ use futures::executor::block_on;
 use labyrinth::Error;
 use labyrinth::client::{
     Backends, CircleOwnerState, Clock, CompositeDirectory, Labyrinth, MessageSource,
+    RosterConfirmation, RosterDecision, RosterEntry, RosterStanding, RosterState, WrapDecision,
 };
 use labyrinth::device::DeviceSecrets;
 use labyrinth::epoch::{add_device_mac, open_genesis};
@@ -108,18 +109,6 @@ fn itf_map_str_u64(v: &Value) -> BTreeMap<String, u64> {
     itf_map_entries(v)
         .into_iter()
         .map(|(k, val)| (k.as_str().expect("str key").to_owned(), itf_u64(val)))
-        .collect()
-}
-
-fn itf_map_str_str(v: &Value) -> BTreeMap<String, String> {
-    itf_map_entries(v)
-        .into_iter()
-        .map(|(k, val)| {
-            (
-                k.as_str().expect("str key").to_owned(),
-                val.as_str().expect("str val").to_owned(),
-            )
-        })
         .collect()
 }
 
@@ -873,64 +862,53 @@ fn replay_labyrinth_backup_itf() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 2: labyrinth_circles.itf.json -> CircleOwnerState CRDT + OwnerMailbox
+// Test 2: labyrinth_circles.itf.json -> two devices sharing one Circle roster
 // ---------------------------------------------------------------------------
 
-fn assert_circle_state_matches(label: &str, actual: &CircleOwnerState, quint_state: &Value) {
+/// The model names accounts by a bare word.
+fn circle_did(name: &str) -> String {
+    format!("did:plc:{name}")
+}
+
+fn assert_circle_record_matches(idx: usize, actual: &CircleOwnerState, model: &Value) {
+    let field = |name: &str| itf_u64(&model[name]);
+    assert_eq!(actual.current_key_version, field("current"), "state {idx}");
     assert_eq!(
-        actual.current_key_version,
-        itf_u64(&quint_state["current_key_version"]),
-        "{label}: current_key_version mismatch"
+        actual.required_key_version,
+        field("required"),
+        "state {idx}"
     );
-    let expected_joined = itf_map_str_u64(&quint_state["joined_at_version"]);
-    for (member, ver) in &expected_joined {
-        if *ver > 0 {
-            assert_eq!(
-                actual.joined_at_version_by_did.get(member).copied(),
-                Some(*ver),
-                "{label}: joined_at_version_by_did[{member}] mismatch"
-            );
-        } else {
-            assert!(
-                !actual.joined_at_version_by_did.contains_key(member),
-                "{label}: unexpected member {member} in joined_at_version_by_did"
-            );
-        }
-    }
-    let expected_tombstones = itf_map_str_str(&quint_state["acl_tombstone"]);
-    for (member, kind) in &expected_tombstones {
-        if kind.is_empty() {
-            assert!(
-                !actual.has_acl_tombstone(member),
-                "{label}: unexpected tombstone for {member}"
-            );
-        } else {
-            assert!(
-                actual.has_acl_tombstone(member),
-                "{label}: missing tombstone for {member}"
-            );
-        }
-    }
-    let expected_cleared = itf_map_str_u64(&quint_state["acl_cleared_ver"]);
-    for (member, ver) in &expected_cleared {
-        if *ver > 0 {
-            assert_eq!(
-                actual.cleared_acl_version(member),
-                Some(*ver),
-                "{label}: cleared_acl_version[{member}] mismatch"
-            );
-        } else {
-            assert_eq!(
-                actual.cleared_acl_version(member),
-                None,
-                "{label}: unexpected cleared_acl_version for {member}"
-            );
-        }
+    assert_eq!(actual.roster_seq, field("seq"), "state {idx}");
+    assert_eq!(
+        actual.new_members_see_history(),
+        model["see_history"].as_bool().unwrap(),
+        "state {idx}"
+    );
+    for (name, entry) in itf_map_entries(&model["roster"]) {
+        let name = name.as_str().unwrap();
+        let expected = match entry["state"].as_str().unwrap() {
+            "" => None,
+            state => Some(RosterDecision {
+                seq: itf_u64(&entry["seq"]),
+                state: if state == "approved" {
+                    RosterState::Approved
+                } else {
+                    RosterState::Removed
+                },
+                history_from: itf_u64(&entry["from"]),
+                settled: entry["settled"].as_bool().unwrap(),
+            }),
+        };
+        let decision = actual
+            .roster
+            .get(&circle_did(name))
+            .map(RosterEntry::decision);
+        assert_eq!(decision, expected, "state {idx}: {name}");
     }
 }
 
 #[test]
-fn replay_circle_owner_state_itf() {
+fn replay_circle_roster_itf() {
     let states = load_itf_states(
         "LABYRINTH_CIRCLES_ITF",
         concat!(
@@ -938,183 +916,126 @@ fn replay_circle_owner_state_itf() {
             "/tests/fixtures/labyrinth_circles.itf.json"
         ),
     );
-    assert!(
-        states.len() >= 10,
-        "expected >= 10 states, got {}",
-        states.len()
-    );
 
     let net = MemoryBackend::new();
     let clock = TestClock::default();
-    let mut alice = init_client(&net, &clock, ALICE, 1);
+    let mut phone = init_client(&net, &clock, ALICE, 1);
+    net.register_chat_device(ALICE, transport(2).transport_public_key());
+    let mut responder = phone.otc_offer().unwrap();
+    let typed = responder.code().as_str().to_owned();
+    let (initiator, hello) = Labyrinth::otc_start(ALICE, &typed).unwrap();
+    let reply = block_on(phone.otc_respond(&mut responder, &hello)).unwrap();
+    let (mut tablet, _) = block_on(Labyrinth::enroll_via_otc(
+        ALICE,
+        initiator,
+        &reply.message,
+        &reply.sealed_payload,
+        Box::new(transport(2)),
+        make_backends(&net, &clock, ALICE),
+    ))
+    .unwrap();
 
-    // Matches `initSnapshot` in `specs/mls/labyrinth_circles.qnt` (v1 with "alice" active).
-    let mut d1 = CircleOwnerState {
-        circle_id: "circle-itf".to_owned(),
-        space_uri: format!("at:space/{ALICE}/blue.catbird.circle.encrypted/circle-itf"),
-        current_key_version: 1,
-        joined_at_version_by_did: BTreeMap::from([("alice".to_owned(), 1)]),
-        pending_ops: BTreeMap::new(),
-        updated_at: datetime_from_ms(clock.now_ms()),
+    let circle = "circle-itf";
+    let uri = format!("at:space/{ALICE}/blue.catbird.circle.encrypted/{circle}");
+    // Matches `initRecord`: "alice" approved and listed, version 1 recorded.
+    let first = RosterConfirmation {
+        approved: BTreeSet::from([circle_did("alice")]),
+        listed: BTreeSet::from([circle_did("alice")]),
+        ..RosterConfirmation::default()
     };
-    let mut d2 = d1.clone();
-    let mut history_for_new_members = true;
-    let mut last_cid: Option<String> = None;
+    let made = block_on(phone.confirm_circle_roster(circle, &uri, &first)).unwrap();
+    let mut now = block_on(phone.record_circle_key_version(circle, Some(&made.state), 1)).unwrap();
+    // The newest copy each device has seen, as in the model's `dev_cache`.
+    let mut seen = BTreeMap::from([("d1", now.state.clone()), ("d2", now.state.clone())]);
+    assert_circle_record_matches(0, &now.state, &states[0]["record"]);
 
+    let mut kinds = BTreeSet::new();
     for (idx, state) in states.iter().enumerate().skip(1) {
         let op = &state["last_op"];
-        let kind = op["kind"].as_str().expect("last_op.kind");
-        let dev = op["dev"].as_str().unwrap_or("");
-        let actor = op["actor"].as_str().unwrap_or("");
-
-        let merged_before = d1.merge(&d2).expect("pre-step merge");
-
-        match kind {
-            "ToggleHistory" => {
-                history_for_new_members = !history_for_new_members;
+        let kind = op["kind"].as_str().unwrap();
+        kinds.insert(kind.to_owned());
+        let dev = op["dev"].as_str().unwrap();
+        let did = circle_did(op["actor"].as_str().unwrap());
+        let flag = op["flag"].as_bool().unwrap();
+        let version = itf_u64(&op["version"]);
+        let device = if dev == "d2" { &mut tablet } else { &mut phone };
+        let accepted = seen.get(dev).cloned();
+        let accepted = accepted.as_ref();
+        let written = match kind {
+            "Approve" => {
+                let (next, plan) =
+                    block_on(device.approve_circle_member(circle, accepted, &did, flag)).unwrap();
+                assert_eq!(plan.history_from, version, "state {idx}");
+                assert_eq!(plan.needs_new_version, next.state.needs_new_version());
+                Some(next)
             }
-            "AddMember" => {
-                let target_slot = match dev {
-                    "d1" => &mut d1,
-                    "d2" => &mut d2,
-                    _ => panic!("unknown dev {dev}"),
-                };
-                let mut base = target_slot.merge(&merged_before).expect("base merge");
-                let cleared = base.cleared_acl_version(actor).unwrap_or(0);
-                let needs_rotation =
-                    !history_for_new_members || cleared >= base.current_key_version;
-                if needs_rotation {
-                    base.current_key_version += 1;
-                    base.joined_at_version_by_did
-                        .insert(actor.to_owned(), base.current_key_version);
-                } else {
-                    let join_ver = if cleared == 0 { 1 } else { cleared + 1 };
-                    base.joined_at_version_by_did
-                        .insert(actor.to_owned(), join_ver);
+            "Remove" => {
+                Some(block_on(device.remove_circle_member(circle, accepted, &did)).unwrap())
+            }
+            "Settle" => {
+                let seq = now.state.roster[&did].seq;
+                Some(block_on(device.settle_circle_member(circle, accepted, &did, seq)).unwrap())
+            }
+            "SetHistory" => {
+                Some(block_on(device.set_circle_history_policy(circle, accepted, flag)).unwrap())
+            }
+            "RequireVersion" => {
+                Some(block_on(device.require_circle_key_version(circle, accepted, 0)).unwrap())
+            }
+            "RecordVersion" => {
+                Some(block_on(device.record_circle_key_version(circle, accepted, version)).unwrap())
+            }
+            "CreateVersion" | "Rewrap" => {
+                let (read, standing) = block_on(device.read_circle_roster(circle, accepted))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(standing, RosterStanding::Current, "state {idx}");
+                if kind == "CreateVersion" {
+                    assert_eq!(read.state.next_key_version().unwrap(), version);
                 }
-                *target_slot = base;
+                let listed = itf_set_str(&state["server_listed"]);
+                let mut recipients = BTreeSet::from(["owner".to_owned()]);
+                for name in ["alice", "bob", "carol", "mallory"] {
+                    let decision =
+                        read.state
+                            .wrap_decision(&circle_did(name), version, listed.contains(name));
+                    if decision == WrapDecision::Include {
+                        recipients.insert(name.to_owned());
+                    }
+                }
+                let wraps = itf_map_entries(&state["key_wraps"]);
+                let (_, expected) = wraps
+                    .iter()
+                    .find(|(v, _)| itf_u64(v) == version)
+                    .expect("wrapped version in trace");
+                assert_eq!(recipients, itf_set_str(expected), "state {idx}: v{version}");
+                Some(read)
             }
-            "RemoveMemberStart" => {
-                let target_slot = match dev {
-                    "d1" => &mut d1,
-                    "d2" => &mut d2,
-                    _ => panic!("unknown dev {dev}"),
-                };
-                let mut base = target_slot.merge(&merged_before).expect("base merge");
-                base.current_key_version += 1;
-                base.mark_acl_remove_pending(actor, true);
-                *target_slot = base;
-            }
-            "CompleteAclRemoval" => {
-                let target_slot = match dev {
-                    "d1" => &mut d1,
-                    "d2" => &mut d2,
-                    _ => panic!("unknown dev {dev}"),
-                };
-                let mut base = target_slot.merge(&merged_before).expect("base merge");
-                assert!(
-                    base.record_acl_tombstone_cleared(actor),
-                    "state {idx}: expected active tombstone for {actor}"
-                );
-                *target_slot = base;
-            }
-            "SyncOwnerDevices" => {
-                let merged = d1.merge(&d2).expect("d1.merge(&d2)");
-                d1 = merged.clone();
-                d2 = merged;
-            }
-            "RotateManual" => {
-                let target_slot = match dev {
-                    "d1" => &mut d1,
-                    "d2" => &mut d2,
-                    _ => panic!("unknown dev {dev}"),
-                };
-                let mut base = target_slot.merge(&merged_before).expect("base merge");
-                base.current_key_version += 1;
-                *target_slot = base;
-            }
-            _ => {}
+            _ => None,
+        };
+        if let Some(next) = written {
+            assert!(next.state.covers(&now.state), "state {idx}");
+            seen.insert(if dev == "d2" { "d2" } else { "d1" }, next.state.clone());
+            now = next;
         }
-
-        let dev_states = itf_map_entries(&state["dev_states"]);
-        for (k, v) in dev_states {
-            match k.as_str().unwrap() {
-                "d1" => assert_circle_state_matches(&format!("state {idx} d1"), &d1, v),
-                "d2" => assert_circle_state_matches(&format!("state {idx} d2"), &d2, v),
-                _ => {}
-            }
-        }
-
-        // Verify CRDT laws directly on CircleOwnerState::merge.
-        let m12 = d1.merge(&d2).expect("d1.merge(d2)");
-        let m21 = d2.merge(&d1).expect("d2.merge(d1)");
-        assert_eq!(m12, m21, "state {idx}: merge commutativity");
+        assert_circle_record_matches(idx, &now.state, &state["record"]);
         assert_eq!(
-            m12.merge(&m12).unwrap(),
-            m12,
-            "state {idx}: merge idempotence"
+            seen["d1"].merge(&seen["d2"]).unwrap(),
+            seen["d2"].merge(&seen["d1"]).unwrap(),
+            "state {idx}"
         );
-        assert_eq!(
-            m12.merge(&d1).unwrap(),
-            m12,
-            "state {idx}: merge absorption d1"
-        );
-        assert_eq!(
-            m12.merge(&d2).unwrap(),
-            m12,
-            "state {idx}: merge absorption d2"
-        );
-
-        assert_circle_state_matches(
-            &format!("state {idx} merged"),
-            &m12,
-            &state["merged_owner_state"],
-        );
-
-        // Encrypted OwnerMailbox CAS round-trip.
-        let new_cid = block_on(alice.put_circle_owner_state(&m12, last_cid.as_deref()))
-            .expect("put_circle_owner_state");
-        let (loaded, loaded_cid) = block_on(alice.get_circle_owner_state(&m12.circle_id))
-            .expect("get_circle_owner_state")
-            .expect("circle owner state present");
-        assert_eq!(loaded.current_key_version, m12.current_key_version);
-        assert_eq!(
-            loaded.joined_at_version_by_did,
-            m12.joined_at_version_by_did
-        );
-        assert_eq!(loaded.pending_ops, m12.pending_ops);
-        last_cid = loaded_cid.or(Some(new_cid));
     }
-}
-
-// ---------------------------------------------------------------------------
-// Test 3: Negative check — stale pre-removal snapshot cannot resurrect cleared member
-// ---------------------------------------------------------------------------
-
-#[test]
-fn replay_rejects_corrupted_tombstone_resurrection() {
-    let mut stale = CircleOwnerState {
-        circle_id: "circle-neg".to_owned(),
-        space_uri: format!("at:space/{ALICE}/blue.catbird.circle.encrypted/circle-neg"),
-        current_key_version: 1,
-        joined_at_version_by_did: BTreeMap::from([(BOB.to_owned(), 1)]),
-        pending_ops: BTreeMap::new(),
-        updated_at: datetime_from_ms(1_791_000_000_000),
-    };
-
-    let mut removed = stale.clone();
-    removed.current_key_version = 2;
-    removed.mark_acl_remove_pending(BOB, true);
-    removed.record_acl_tombstone_cleared(BOB);
-
-    let merged = removed.merge(&stale).expect("merge");
-    assert!(
-        !merged.joined_at_version_by_did.contains_key(BOB),
-        "cleared removal at v2 must not be resurrected by stale v1 snapshot"
-    );
-
-    // Mutate stale to claim a higher key version without clearing the tombstone;
-    // verify the mismatch against the settled state is detected.
-    stale.current_key_version = 99;
-    assert_ne!(merged.current_key_version, stale.current_key_version);
+    for required in [
+        "Approve",
+        "Remove",
+        "Settle",
+        "SetHistory",
+        "RequireVersion",
+        "ServerList",
+        "CreateVersion",
+        "RecordVersion",
+        "Rewrap",
+    ] {
+        assert!(kinds.contains(required), "trace never reached {required}");
+    }
 }

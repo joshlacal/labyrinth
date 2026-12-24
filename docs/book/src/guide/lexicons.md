@@ -21,7 +21,7 @@ Following the Partridge clean-slate cutover (`partridge-cutover-20261214`, PR `#
 | `otcSession` | Personal mailbox | A `CPace + ML-KEM-768` one-time-code enrollment exchange in progress |
 | `ownerBatch` | Personal mailbox | Owner-mode archive copies and periodic checkpoints (`CB-45`) |
 | `readState` | Personal mailbox, record key = conversation ID | Encrypted `MAX(readThroughSeq)` CRDT read position |
-| `circleOwnerState` | Personal mailbox, record key = circle ID | Encrypted version-primary `(birth_ver, tombstone_rank, val)` CRDT owner state for Catbird Circles (`#28`) |
+| `circleOwnerState` | Personal mailbox, record key = circle ID | Encrypted owner-approved member list and key-version state of one Circle |
 | `mailboxKeys` | **Public** PDS repo (`self` + 12-digit epoch) | The account's current and historical `EpochPublic` heads, cross-checked with `#labyrinth_witness` |
 | `mek` | Conversation shard, sender's repo | A MEK Hawk-HPKE encrypted to each recipient's mailbox key |
 | `batch` | Conversation shard, sender's repo | v6 MLS-bound `AES-256-DNDK-GCM` sender/witness copies and encrypted control-seq markers (`#31`, `#32`) |
