@@ -301,18 +301,13 @@ impl EpochPublic {
         device_id: &str,
         caller_signing_key: &[u8; 32],
     ) -> Result<[u8; 64]> {
-        let secret = zeroize::Zeroizing::new(epoch_signing_secret.to_bytes());
-        labyrinth_protocol::epoch_chain::sign_promotion_sig(
-            &secret,
+        sign_promotion_sig_for(
+            epoch_signing_secret,
             did,
             device_id,
             caller_signing_key,
             &self.head,
         )
-        .map_err(|err| match err {
-            labyrinth_protocol::ProtocolError::RngFailure => Error::Rng,
-            _ => Error::Malformed("invalid promotionSig inputs"),
-        })
     }
 
     /// Verify a `PARTRIDGE-PROMOTE-V1:` `promotionSig` against `prev_signing_pubkey`
@@ -374,6 +369,29 @@ impl EpochPublic {
             },
         })
     }
+}
+
+/// Sign a `PARTRIDGE-PROMOTE-V1:` `promotionSig` over an explicit `head`, drawing
+/// the XEdDSA nonce from [`crate::encoding::random`] so seeded simulator runs replay.
+pub(crate) fn sign_promotion_sig_for(
+    epoch_signing_secret: &XSigningKey,
+    did: &str,
+    device_id: &str,
+    caller_signing_key: &[u8; 32],
+    head: &[u8; 32],
+) -> Result<[u8; 64]> {
+    let secret = zeroize::Zeroizing::new(epoch_signing_secret.to_bytes());
+    let mut z = zeroize::Zeroizing::new([0u8; 64]);
+    crate::encoding::random(z.as_mut())?;
+    labyrinth_protocol::epoch_chain::sign_promotion_sig_with_z(
+        &secret,
+        did,
+        device_id,
+        caller_signing_key,
+        head,
+        &z,
+    )
+    .map_err(|_| Error::Malformed("invalid promotionSig inputs"))
 }
 
 #[cfg(test)]
