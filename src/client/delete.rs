@@ -68,7 +68,7 @@ impl Labyrinth {
         author: Option<&str>,
         blob_ids: &[&str],
     ) -> Result<()> {
-        self.sync_epochs().await?;
+        self.sync_epochs_for_archive().await?;
         let e = self.epoch_secret(self.latest).await?;
         let t = seal_owner_tombstone(e.root(), e.seq, thread_id, message_id, timestamp, author)?;
         self.queue_owner(thread_id, t).await?;

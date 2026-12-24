@@ -74,6 +74,28 @@ pub struct RotationReport {
 /// How many times a rotation retries after losing the create race.
 const ROTATE_ATTEMPTS: usize = 3;
 
+type KeySet = BTreeSet<[u8; 32]>;
+
+/// The members of one reached epoch that decide whether a revocation is done.
+struct MemberView {
+    active: KeySet,
+    recovery: KeySet,
+}
+
+impl MemberView {
+    fn new(audit: &Audit) -> Self {
+        Self {
+            active: confirmed_epoch_member_keys(audit).map(|k| k.0).collect(),
+            recovery: audit
+                .valid
+                .iter()
+                .filter(|v| v.public.is_virtual && !v.revoked)
+                .map(|v| v.record.device_key_pub.0)
+                .collect(),
+        }
+    }
+}
+
 /// Keys with a cryptographically valid membership in `audit`. Physical
 /// devices whose member MAC is valid but whose chat binding is absent or no
 /// longer current still know this epoch's entropy, so revocation safety must
@@ -942,16 +964,51 @@ impl Labyrinth {
             .await
     }
 
-    /// Sync for archiving and roster resolution: permits uncommitted pending
-    /// revocations only up to the epoch at which each pending revocation was
-    /// decided locally, while refusing any epoch opened by a revoked/pending
-    /// device and any newer epoch that re-admits a pending or revoked device.
-    pub(super) async fn sync_epochs_for_archive(&mut self) -> Result<SyncReport> {
+    /// Sync for reopening a saved client, archiving and roster resolution:
+    /// permits uncommitted pending revocations only up to the epoch at which
+    /// each pending revocation was decided locally, while refusing any epoch
+    /// opened by a revoked/pending device and any newer epoch that re-admits a
+    /// pending or revoked device.
+    ///
+    /// A revocation interrupted before its rotation committed leaves the
+    /// current epoch still listing the revoked device. [`sync_epochs`](Self::sync_epochs)
+    /// refuses that state, so a client that must reopen in order to finish the
+    /// revocation ([`finish_pending_revocations`](Self::finish_pending_revocations))
+    /// uses this instead.
+    pub async fn sync_epochs_for_archive(&mut self) -> Result<SyncReport> {
         let _ = self.retry_pending_directory_publication().await;
         let allowed_pending = self.pending_revocations.clone();
         let opener_revoked = self.all_revoked_keys();
         self.sync_epochs_inner(&allowed_pending, &opener_revoked)
             .await
+    }
+
+    /// Catch up through epochs a sibling opened without knowing about a
+    /// revocation still pending here, so that the revocation can be finished
+    /// on top of them. Such an epoch still lists the revoked device; it is
+    /// accepted only when the directory anchors it and neither a revoked nor a
+    /// pending device opened it. Committed revocations stay refused. Each
+    /// pending decision then counts from the epoch reached.
+    pub async fn sync_epochs_to_finish_revocations(&mut self) -> Result<SyncReport> {
+        let opener_revoked = self.all_revoked_keys();
+        let published_seq = match self.b.directory.latest(&self.did).await {
+            Ok(Some(pub_e)) if pub_e.verify(&self.did, None).is_ok() => pub_e.seq,
+            _ => self.latest,
+        };
+        let max_allowed_seq = self.latest.max(published_seq);
+        let mut allowed_pending = self.pending_revocations.clone();
+        for val in allowed_pending.values_mut() {
+            *val = (*val).max(max_allowed_seq);
+        }
+        let report = self
+            .sync_epochs_inner(&allowed_pending, &opener_revoked)
+            .await?;
+        let cur = self.latest;
+        for val in self.pending_revocations.values_mut() {
+            *val = cur;
+        }
+        self.checkpoint_state()?;
+        Ok(report)
     }
 
     async fn sync_epochs_inner(
@@ -1010,6 +1067,7 @@ impl Labyrinth {
             verified_records.push(rec);
         }
         let mut latest_audit = None;
+        let mut views = Vec::with_capacity(reached.len());
         for (epoch, rec) in reached.iter().zip(verified_records.iter()) {
             let audit = self.audit_epoch(epoch).await?;
             let is_disallowed_revoked = |key: &[u8; 32]| {
@@ -1042,6 +1100,7 @@ impl Labyrinth {
             }
             self.check_not_tampered_with_revoked(epoch.seq, &audit, &discovered_revocations)?;
             audit.verify_members_hash(epoch.seq, &rec.public)?;
+            views.push(MemberView::new(&audit));
             latest_audit = Some(audit);
         }
         let audit = latest_audit.expect("chain contains its start");
@@ -1071,9 +1130,13 @@ impl Labyrinth {
             }
         }
 
+        let rekey_owed = self.revocations_owing_rekey(&views).await?;
         let to = latest.seq;
         let mut state_mutated = to != from;
         for k in discovered_revocations {
+            if rekey_owed.contains(&k) {
+                continue;
+            }
             self.pending_revocations.remove(&k);
             if self.revoked.insert(k) {
                 state_mutated = true;
@@ -1083,7 +1146,7 @@ impl Labyrinth {
             let promoted: Vec<[u8; 32]> = self
                 .pending_revocations
                 .keys()
-                .filter(|k| !active_in_latest.contains(*k))
+                .filter(|k| !active_in_latest.contains(*k) && !rekey_owed.contains(*k))
                 .copied()
                 .collect();
             for k in promoted {
@@ -1128,6 +1191,42 @@ impl Labyrinth {
             readmitted,
             invalid_members: audit.excluded,
         })
+    }
+
+    /// Pending revocations of physical devices that `views` (the epochs just
+    /// reached, oldest first) already rotated out while a recovery method from
+    /// the device's last epoch is still a member. The device could have known
+    /// that method, so the revocation is unfinished until it is replaced: a
+    /// sibling that only enrolls or rotates excludes the device but carries
+    /// the method over.
+    async fn revocations_owing_rekey(&self, views: &[MemberView]) -> Result<KeySet> {
+        let mut owed = BTreeSet::new();
+        let Some(latest) = views.last() else {
+            return Ok(owed);
+        };
+        for key in self.pending_revocations.keys() {
+            let last_seen = views.iter().rposition(|v| v.active.contains(key));
+            if last_seen != Some(views.len() - 1)
+                && !views[last_seen.unwrap_or(0)]
+                    .recovery
+                    .is_disjoint(&latest.recovery)
+                && !self.is_virtual_device(key).await?
+            {
+                owed.insert(*key);
+            }
+        }
+        Ok(owed)
+    }
+
+    /// A device whose record is missing counts as physical.
+    async fn is_virtual_device(&self, key: &[u8; 32]) -> Result<bool> {
+        Ok(self
+            .b
+            .mailbox
+            .get_device(&XVerifyingKey(*key))
+            .await?
+            .and_then(|d| d.to_public().ok())
+            .is_some_and(|p| p.is_virtual))
     }
 
     /// Safely clear an unanchored, unverified squatted epoch record at
@@ -1557,22 +1656,34 @@ impl Labyrinth {
         let mut rekey_virtual_methods = false;
         for key_bytes in &to_stamp {
             let key = XVerifyingKey(*key_bytes);
-            let is_virtual = self
-                .b
-                .mailbox
-                .get_device(&key)
-                .await?
+            let device = self.b.mailbox.get_device(&key).await?;
+            let missing = device.is_none();
+            let is_virtual = device
                 .and_then(|d| d.to_public().ok())
                 .is_some_and(|p| p.is_virtual);
             if !is_virtual {
                 rekey_virtual_methods = true;
             }
+            if missing && already_known {
+                // Nothing to stamp. The rotation below still excludes the key, and
+                // failing here would leave the saved decision impossible to finish.
+                continue;
+            }
             let rev = DeviceRevocation::sign(&self.did, &key, &now, &self.device.device_key)?;
             let rev_def = crate::records::DeviceRevocationDef::from_revocation(&rev);
-            self.b
-                .mailbox
-                .set_device_revocation(&key, &now, &rev_def)
-                .await?;
+            for attempt in 1.. {
+                match self
+                    .b
+                    .mailbox
+                    .set_device_revocation(&key, &now, &rev_def)
+                    .await
+                {
+                    // Another writer won this commit; the store re-reads the record.
+                    Err(Error::Conflict) if attempt < ROTATE_ATTEMPTS => {}
+                    Err(error) => return Err(error),
+                    Ok(()) => break,
+                }
+            }
         }
 
         for _ in 0..ROTATE_ATTEMPTS {
@@ -1582,29 +1693,70 @@ impl Labyrinth {
                 .await
             {
                 Err(Error::Conflict) => {
-                    let opener_revoked = self.all_revoked_keys();
-                    let published_seq = match self.b.directory.latest(&self.did).await {
-                        Ok(Some(pub_e)) if pub_e.verify(&self.did, None).is_ok() => pub_e.seq,
-                        _ => self.latest,
-                    };
-                    let max_allowed_seq = self.latest.max(published_seq);
-                    let mut allowed_pending = self.pending_revocations.clone();
-                    for val in allowed_pending.values_mut() {
-                        *val = (*val).max(max_allowed_seq);
-                    }
-                    self.sync_epochs_inner(&allowed_pending, &opener_revoked)
-                        .await?;
-                    let cur = self.latest;
-                    for val in self.pending_revocations.values_mut() {
-                        *val = cur;
-                    }
-                    self.checkpoint_state()?;
+                    self.sync_epochs_to_finish_revocations().await?;
                 }
                 Ok(outcome) => return Ok(outcome),
                 Err(e) => return Err(e),
             }
         }
         Err(Error::Conflict)
+    }
+
+    /// Finish every revocation this client decided but whose rotation never
+    /// committed (a failed request, or the process ended). Returns the rotation
+    /// that finished them, or `None` when nothing was pending or another device
+    /// already rotated the revoked devices out and replaced the recovery methods
+    /// they could have known.
+    ///
+    /// The report can carry a replacement recovery code
+    /// ([`RotationReport::rekeyed_recovery`]) that no one has seen yet.
+    /// Directory publication failure is reported as in
+    /// [`revoke_device`](Self::revoke_device).
+    pub async fn finish_pending_revocations(&mut self) -> Result<Option<RotationReport>> {
+        if self.pending_revocations.is_empty() {
+            return Ok(None);
+        }
+        self.sync_epochs_to_finish_revocations().await?;
+        let Some(target) = self.pending_revocations.keys().next().copied() else {
+            return Ok(None);
+        };
+        self.revoke_device(&XVerifyingKey(target)).await.map(Some)
+    }
+
+    /// Delete the erasable share, then the bundle, of every recovery method
+    /// this client knows a committed epoch revoked. A bundle outlives its
+    /// revocation only while its share could not be deleted, so the bundle
+    /// itself records the unfinished deletion and any enrolled device can
+    /// finish it. Returns how many methods were removed.
+    ///
+    /// Fails with [`Error::RecoveryShareUnavailable`], keeping the bundle, when
+    /// a method may have a share and no share store is configured
+    /// ([`set_recovery_shares`](Self::set_recovery_shares)).
+    pub async fn finish_revoked_recovery_deletions(&self) -> Result<usize> {
+        let mut removed = 0;
+        for entry in self.b.mailbox.list_virtual_device_records().await? {
+            let Ok(vdev) = entry else { continue };
+            let Ok((record, _)) = vdev.to_bundle_for_did(&self.did) else {
+                continue;
+            };
+            if self.revoked.contains(&record.public.device_key_pub.0) {
+                if self.shares.is_none() && record.mechanism != Mechanism::Keychain {
+                    return Err(Error::RecoveryShareUnavailable);
+                }
+                self.delete_recovery_material(&record.vdevice_id).await?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Share first: the bundle must survive a failed share deletion, or
+    /// nothing would record that the share is still there.
+    async fn delete_recovery_material(&self, vdevice_id: &[u8; 16]) -> Result<()> {
+        if let Some(shares) = &self.shares {
+            shares.store.delete_share(vdevice_id).await?;
+        }
+        self.b.mailbox.delete_virtual_device(vdevice_id).await
     }
 
     /// Report from the most recent rotation whose mailbox write committed while
@@ -1698,7 +1850,7 @@ impl Labyrinth {
         let saved_revoked = self.revoked.clone();
         let saved_pending_rev = self.pending_revocations.clone();
 
-        let adopt_res: Result<(Audit, BTreeSet<[u8; 32]>)> = async {
+        let adopt_res: Result<(Audit, KeySet, KeySet)> = async {
             self.epochs.retain(|&seq, _| seq <= base_seq);
             self.latest = base_seq;
             self.own_latest = Some(base_rec.public.clone());
@@ -1725,6 +1877,7 @@ impl Labyrinth {
             }
             let mut chain_revoked = BTreeSet::new();
             let mut latest_audit = None;
+            let mut views = Vec::with_capacity(reached.len());
             for ep in &reached {
                 let (_, rec) = epoch_record(self.b.mailbox.as_ref(), ep.seq).await?;
                 verify_public(ep, &rec.public)?;
@@ -1732,6 +1885,7 @@ impl Labyrinth {
                 chain_revoked.extend(rec.revocations.iter().map(|k| k.0));
                 let audit = self.audit_epoch(ep).await?;
                 audit.verify_members_hash(ep.seq, &rec.public)?;
+                views.push(MemberView::new(&audit));
                 latest_audit = Some(audit);
             }
             let tip_pub = verified_own(
@@ -1750,6 +1904,7 @@ impl Labyrinth {
             )
             .await?;
             let audit = latest_audit.expect("non-empty");
+            let rekey_owed = self.revocations_owing_rekey(&views).await?;
             let to = tip.seq;
             for e in reached {
                 self.epochs.insert(e.seq, e);
@@ -1757,11 +1912,11 @@ impl Labyrinth {
             self.latest = to;
             self.adopted(tip_pub);
             self.remember_verified(to, audit.valid.iter().map(|v| v.record.device_key_pub.0));
-            Ok((audit, chain_revoked))
+            Ok((audit, chain_revoked, rekey_owed))
         }
         .await;
 
-        let (audit, chain_revoked) = match adopt_res {
+        let (audit, chain_revoked, rekey_owed) = match adopt_res {
             Ok(v) => v,
             Err(err) => {
                 self.epochs = saved_epochs;
@@ -1777,6 +1932,9 @@ impl Labyrinth {
         };
 
         for k in chain_revoked {
+            if rekey_owed.contains(&k) {
+                continue;
+            }
             self.pending_revocations.remove(&k);
             self.revoked.insert(k);
         }
@@ -1791,6 +1949,9 @@ impl Labyrinth {
             .collect();
         if still_present.is_empty() {
             for k in must_evict {
+                if rekey_owed.contains(&k) {
+                    continue;
+                }
                 self.pending_revocations.remove(&k);
                 self.revoked.insert(k);
             }
@@ -1856,23 +2017,7 @@ impl Labyrinth {
             let exclude = self.all_revoked_keys();
             match self.rotate_inner(&exclude, None, false, None).await {
                 Err(Error::Conflict) => {
-                    let opener_revoked = self.all_revoked_keys();
-                    let published_seq = match self.b.directory.latest(&self.did).await {
-                        Ok(Some(pub_e)) if pub_e.verify(&self.did, None).is_ok() => pub_e.seq,
-                        _ => self.latest,
-                    };
-                    let max_allowed_seq = self.latest.max(published_seq);
-                    let mut allowed_pending = self.pending_revocations.clone();
-                    for val in allowed_pending.values_mut() {
-                        *val = (*val).max(max_allowed_seq);
-                    }
-                    self.sync_epochs_inner(&allowed_pending, &opener_revoked)
-                        .await?;
-                    let cur = self.latest;
-                    for val in self.pending_revocations.values_mut() {
-                        *val = cur;
-                    }
-                    self.checkpoint_state()?;
+                    self.sync_epochs_to_finish_revocations().await?;
                 }
                 Ok((report, None)) => return Ok(report),
                 Ok((report, Some(err))) => {
@@ -1932,23 +2077,7 @@ impl Labyrinth {
             let exclude = self.all_revoked_keys();
             match self.rotate_inner(&exclude, None, true, Some(table)).await {
                 Err(Error::Conflict) => {
-                    let opener_revoked = self.all_revoked_keys();
-                    let published_seq = match self.b.directory.latest(&self.did).await {
-                        Ok(Some(pub_e)) if pub_e.verify(&self.did, None).is_ok() => pub_e.seq,
-                        _ => self.latest,
-                    };
-                    let max_allowed_seq = self.latest.max(published_seq);
-                    let mut allowed_pending = self.pending_revocations.clone();
-                    for val in allowed_pending.values_mut() {
-                        *val = (*val).max(max_allowed_seq);
-                    }
-                    self.sync_epochs_inner(&allowed_pending, &opener_revoked)
-                        .await?;
-                    let cur = self.latest;
-                    for val in self.pending_revocations.values_mut() {
-                        *val = cur;
-                    }
-                    self.checkpoint_state()?;
+                    self.sync_epochs_to_finish_revocations().await?;
                 }
                 Ok(outcome) => return Ok(outcome),
                 Err(error) => return Err(error),
@@ -2019,6 +2148,11 @@ impl Labyrinth {
 
         let mut invalidated_recovery_methods = Vec::new();
         let mut invalidated_vkeys = BTreeSet::new();
+        // This commit completes every pending revocation, whoever asked for it.
+        let mut rekey_virtual_methods = rekey_virtual_methods;
+        for key in self.pending_revocations.keys() {
+            rekey_virtual_methods = rekey_virtual_methods || !self.is_virtual_device(key).await?;
+        }
         if rekey_virtual_methods {
             for v in &audit.valid {
                 let k = v.record.device_key_pub;
@@ -2041,14 +2175,9 @@ impl Labyrinth {
             }
         }
 
-        // The invalidated methods' codes must stop working: delete their
-        // erasable shares before the rotation commits. A failure aborts the
-        // rotation so it is retried rather than leaving a live share.
-        if let Some(shares) = &self.shares {
-            for inv in &invalidated_recovery_methods {
-                shares.store.delete_share(&inv.vdevice_id).await?;
-            }
-        }
+        // The invalidated methods keep working until the new epoch commits:
+        // deleting their shares first would leave the account without any
+        // recovery method whenever a later step fails.
         let mut replacement_vdev: Option<(
             RecoveryCode,
             Option<crate::recovery_share::RecoveryShare>,
@@ -2272,7 +2401,9 @@ impl Labyrinth {
                     .set_device_revocation(&inv.device_key, &now, &rev_def)
                     .await;
             }
-            let _ = self.b.mailbox.delete_virtual_device(&inv.vdevice_id).await;
+            // On failure the bundle stays, revoked, as the record of a share
+            // `finish_revoked_recovery_deletions` still has to delete.
+            let _ = self.delete_recovery_material(&inv.vdevice_id).await;
         }
 
         let rekeyed_recovery =
