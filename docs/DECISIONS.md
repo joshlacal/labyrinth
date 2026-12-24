@@ -391,3 +391,9 @@ The backup client added two binding tables to a layout already shipped as LBYS v
 ## 2026-12-16 · CB-30 · Keep immediate checkpoints compatible with the selected reader
 
 A device can stop between a key change and the final session save. The staged iOS writer must therefore persist both writes in the same format. A vault can now request binding-aware v4 for every export through its state sink. Each v4 write retains the proof tables and rejects ambiguous encodings. Other vaults continue to write v5. This choice is provisional until all readers sharing the vault understand v5. At that point the native client can drop its v4 opt-in.
+
+## 2026-12-24 · CB-11, CB-39 · Finish interrupted revocations and delete replaced shares last
+
+Replaced recovery shares are now deleted after the epoch commits instead of before it is written, so the account keeps a working code or passkey throughout. The cost is that a replaced share can outlive the rotation if its deletion fails; the replaced code is refused meanwhile. The revoked bundle is kept as the record of the unfinished deletion, so the client state format does not change. Reversible until release by moving the deletion back before `create_epoch`.
+
+A client can now finish a revocation that stopped before its epoch committed. The strict `sync_epochs` refuses an epoch that lists a revoked device, so `sync_epochs_for_archive` is public for reopening, and `finish_pending_revocations` completes the rotation. Epochs opened by a revoked or pending device, and committed revocations, are still refused.
