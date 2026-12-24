@@ -131,6 +131,56 @@ fn the_replaced_code_works_until_the_new_epoch_exists() {
     restore(&s.net, &s.clock, &s.store, &s.code, 3).unwrap();
 }
 
+/// A restore with the old code rotates the lost device out but keeps the code.
+/// The revocation is not done until the code is replaced too.
+#[test]
+fn a_restore_with_the_old_code_does_not_complete_the_revocation() {
+    for synced_first in [false, true] {
+        let mut s = setup();
+        let lost = s.lost.device_public().device_key_pub;
+        s.store.fail_put(true);
+        assert!(block_on(s.phone.revoke_device(&lost)).is_err());
+        s.store.fail_put(false);
+        let mut other = restore(&s.net, &s.clock, &s.store, &s.code, 3).unwrap();
+
+        if synced_first {
+            // Neither syncing nor restarting forgets the obligation.
+            block_on(s.phone.sync_epochs_for_archive()).unwrap();
+            block_on(s.phone.sync_epochs()).unwrap();
+        }
+        let mut phone = reopen(&s);
+        let report = block_on(phone.finish_pending_revocations())
+            .unwrap()
+            .expect("the old code still has to be replaced");
+        let code = report.rekeyed_recovery.expect("replacement code");
+        assert_eq!(phone.pending_revocation_devices().count(), 0);
+        assert!(!s.store.contains(&s.vdevice_id));
+        assert!(restore(&s.net, &s.clock, &s.store, &s.code, 4).is_err());
+        block_on(other.sync_epochs()).unwrap();
+        restore(&s.net, &s.clock, &s.store, code.code.as_str(), 5).unwrap();
+        block_on(phone.sync_epochs()).unwrap();
+        assert!(
+            block_on(phone.finish_pending_revocations())
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn a_plain_rotation_replaces_the_code_while_a_revocation_is_pending() {
+    let mut s = setup();
+    let lost = s.lost.device_public().device_key_pub;
+    s.store.fail_put(true);
+    assert!(block_on(s.phone.revoke_device(&lost)).is_err());
+    s.store.fail_put(false);
+    restore(&s.net, &s.clock, &s.store, &s.code, 3).unwrap();
+    block_on(s.phone.sync_epochs_for_archive()).unwrap();
+    let report = block_on(s.phone.rotate_epoch()).unwrap();
+    assert!(report.rekeyed_recovery.is_some());
+    assert!(restore(&s.net, &s.clock, &s.store, &s.code, 4).is_err());
+}
+
 #[test]
 fn a_share_that_outlives_the_rotation_is_deleted_later() {
     let mut s = setup();
@@ -145,6 +195,15 @@ fn a_share_that_outlives_the_rotation_is_deleted_later() {
     let bundle = |id: &[u8; 16]| block_on(s.net.mailbox(A).get_virtual_device(id)).unwrap();
     assert!(bundle(&s.vdevice_id).is_some());
     assert!(restore(&s.net, &s.clock, &s.store, &s.code, 3).is_err());
+
+    // Without a share store the bundle must stay: it is the only reminder.
+    let mut phone = reopen(&s);
+    phone.set_recovery_shares(None);
+    assert_eq!(
+        block_on(phone.finish_revoked_recovery_deletions()),
+        Err(Error::RecoveryShareUnavailable)
+    );
+    assert!(bundle(&s.vdevice_id).is_some());
 
     // After a restart, only the replaced method goes.
     let phone = reopen(&s);
