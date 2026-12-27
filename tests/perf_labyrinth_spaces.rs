@@ -151,7 +151,7 @@ fn perf_labyrinth_spaces_suite() {
     let sender_transport = transport(1);
     let seq_sk = SigningKey::from_bytes((&[0x42u8; 32]).into()).expect("p256 sk");
     let seq_vk = *seq_sk.verifying_key();
-    let seq_pk_sec1 = seq_vk.to_encoded_point(true).as_bytes().to_vec();
+    let seq_pk_sec1 = seq_vk.to_sec1_point(true).as_bytes().to_vec();
     let key_id = expected_receipt_key_id(SEQUENCER_DID);
 
     let payload_256 = vec![0xa5u8; 256];

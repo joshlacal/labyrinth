@@ -31,11 +31,7 @@ fn transport(seed: u8) -> Ed25519Transport {
 
 fn sequencer_keys() -> (SigningKey, SequencerReceiptKey) {
     let sk = SigningKey::from_bytes((&[0x55u8; 32]).into()).expect("valid p256 sk");
-    let pk_sec1 = sk
-        .verifying_key()
-        .to_encoded_point(true)
-        .as_bytes()
-        .to_vec();
+    let pk_sec1 = sk.verifying_key().to_sec1_point(true).as_bytes().to_vec();
     (
         sk,
         SequencerReceiptKey {

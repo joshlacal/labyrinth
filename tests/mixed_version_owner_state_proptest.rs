@@ -230,7 +230,7 @@ proptest! {
     ) {
         let host = MemorySpaceHost::new();
         let net = MemoryBackend::new();
-        let owner_space = SpaceRef::parse_hedged(&format!(
+        let owner_space = SpaceRef::parse(&format!(
             "at:space/{ALICE}/blue.catbird.partridge.mailbox/self"
         ))
         .expect("owner space");

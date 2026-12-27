@@ -83,25 +83,6 @@ impl ReadState {
     }
 }
 
-/// Lenient read of a Space URI stored during the alpha: old-form `at://{did}/space/{rest}` ->
-/// `at:space/{did}/{rest}`; `None` for anything else. Never for request input.
-/// TODO: remove before beta.
-pub fn from_legacy_space_uri(raw: &str) -> Option<String> {
-    let rest = raw.strip_prefix("at://")?;
-    let (authority, tail) = rest.split_once('/')?;
-    let tail = tail.strip_prefix("space/")?;
-    if !authority.starts_with("did:") || tail.is_empty() {
-        return None;
-    }
-    Some(format!("at:space/{authority}/{tail}"))
-}
-
-/// A stored `spaceUri` in the current form (old-form Space URIs rewritten, others unchanged).
-/// TODO: remove before beta.
-pub(super) fn normalize_space_uri(raw: &str) -> String {
-    from_legacy_space_uri(raw).unwrap_or_else(|| raw.to_owned())
-}
-
 pub(super) fn newer_datetime(a: &str, b: &str) -> Result<String> {
     let a_ms = ms_from_datetime(a)?;
     let b_ms = ms_from_datetime(b)?;

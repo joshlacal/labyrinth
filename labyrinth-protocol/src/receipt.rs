@@ -9,12 +9,7 @@ use hmac::{Hmac, Mac as _};
 use p256::{
     AffinePoint, ProjectivePoint, Scalar, U256,
     ecdsa::{Signature, SigningKey, VerifyingKey, signature::Signer as _},
-    elliptic_curve::{
-        Group as _,
-        group::Curve as _,
-        ops::{Invert as _, Reduce},
-        point::AffineCoordinates as _,
-    },
+    elliptic_curve::{Group as _, group::Curve as _, ops::Reduce, point::AffineCoordinates as _},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -143,7 +138,8 @@ impl SequencerReceiptPayload {
         h.update(self.archive_commitment);
         h.update(self.seq.to_be_bytes());
         h.update(self.issued_at_ms.to_be_bytes());
-        h.finalize()
+        let bytes: [u8; 32] = h.finalize().into();
+        bytes.into()
     }
 }
 
@@ -223,7 +219,7 @@ pub fn sign_sequencer_receipt(
     receipt_key_generation(&payload.sequencer_did, key_id)?;
     let transcript = payload.canonical_signing_bytes(key_id);
     let raw_sig: Signature = sk.sign(&transcript);
-    let normalized = raw_sig.normalize_s().unwrap_or(raw_sig);
+    let normalized = raw_sig.normalize_s();
     let sig_bytes: [u8; ES256_SIG_LEN] = normalized.to_bytes().into();
     Ok(SignedSequencerReceipt {
         payload: payload.clone(),
@@ -332,11 +328,11 @@ fn verify_es256_prehashed_comb(
     sig_bytes: &[u8; ES256_SIG_LEN],
 ) -> Result<()> {
     let sig = Signature::from_slice(sig_bytes).map_err(|_| ProtocolError::BadReceiptSignature)?;
-    let normalized = sig.normalize_s().unwrap_or(sig);
+    let normalized = sig.normalize_s();
     let (r, s) = normalized.split_scalars();
     let s_inv: Scalar =
         Option::from(s.as_ref().invert_vartime()).ok_or(ProtocolError::BadReceiptSignature)?;
-    let z = <Scalar as Reduce<U256>>::reduce_bytes(digest);
+    let z = <Scalar as Reduce<U256>>::reduce(&U256::from_be_slice(digest.as_slice()));
     let u1 = z * s_inv;
     let u2 = (*r.as_ref()) * s_inv;
     let u1_bytes: [u8; 32] = u1.to_bytes().into();
@@ -373,7 +369,8 @@ fn verify_es256_prehashed_comb(
     if !started || bool::from(acc.to_affine().is_identity()) {
         return Err(ProtocolError::BadReceiptSignature);
     }
-    let x_reduced = <Scalar as Reduce<U256>>::reduce_bytes(&acc.to_affine().x());
+    let x_reduced =
+        <Scalar as Reduce<U256>>::reduce(&U256::from_be_slice(acc.to_affine().x().as_slice()));
     if x_reduced == *r.as_ref() {
         Ok(())
     } else {
@@ -404,7 +401,7 @@ pub fn verify_sequencer_receipt(
     receipt: &SignedSequencerReceipt,
 ) -> Result<()> {
     validate_receipt_envelope(expected_sequencer_did, receipt)?;
-    let encoded = pk.to_encoded_point(true);
+    let encoded = pk.to_sec1_point(true);
     let sec1: &[u8; 33] = encoded
         .as_bytes()
         .try_into()

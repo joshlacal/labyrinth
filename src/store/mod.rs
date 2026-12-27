@@ -72,7 +72,7 @@ pub fn is_valid_atproto_tid(s: &str) -> bool {
 pub fn validate_writer_rev_floor(space: &str, author: &str, offered_rev: &str) -> Result<()> {
     if space.is_empty()
         || space.len() > MAX_WRITER_FLOOR_SPACE_LEN
-        || space::SpaceRef::parse_hedged(space).is_err()
+        || space::SpaceRef::parse(space).is_err()
     {
         return Err(Error::Malformed("invalid writer revision space"));
     }
@@ -95,7 +95,7 @@ pub fn validate_writer_rev_floor(space: &str, author: &str, offered_rev: &str) -
 /// key is normalized before it is stored or looked up. A value that does not
 /// parse is returned unchanged (validation rejects it separately).
 pub fn canonical_writer_floor_space(space: &str) -> String {
-    space::SpaceRef::parse_hedged(space)
+    space::SpaceRef::parse(space)
         .map(|uri| uri.to_string())
         .unwrap_or_else(|_| space.to_owned())
 }

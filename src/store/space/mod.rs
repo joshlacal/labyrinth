@@ -2,9 +2,11 @@
 //! conversation history (`SPEC §9`, Gates 1, 3, and 5).
 
 pub mod host;
+pub(crate) mod star;
 pub mod thread;
 
 pub use petrel_spaces;
+pub use star::{ParsedStarRepo, VerifiedStarRecord};
 pub use thread::{SequencedSpaceThreadStore, SpaceThreadStore, batch_cid};
 
 use std::collections::{BTreeMap, HashMap};
@@ -594,14 +596,6 @@ impl SpaceRef {
         petrel_spaces::SpaceRef::parse(s)
             .map(Self::from)
             .map_err(|_| Error::Malformed("space ref"))
-    }
-
-    /// Parses canonical `at:space/{did}/{type}/{skey}` or, leniently for values read back from
-    /// storage, the alpha `at://{did}/space/{type}/{skey}` form via
-    /// [`petrel_spaces::AtUri::from_legacy_space_uri`] (TODO: remove before beta).
-    pub fn parse_hedged(s: &str) -> Result<Self> {
-        let canonical = petrel_spaces::AtUri::from_legacy_space_uri(s);
-        Self::parse(canonical.as_deref().unwrap_or(s))
     }
 
     /// Converts to a validated [`petrel_spaces::SpaceRef`].
@@ -2337,96 +2331,5 @@ mod bounded_tests {
             .err(),
             Some(Error::Malformed("mailbox Space owner"))
         );
-    }
-}
-
-#[cfg(test)]
-mod writer_floor_migration_tests {
-    use super::*;
-
-    const AUTHOR: &str = "did:plc:abcdefghijklmnopqrstuvwx";
-    const OLD_REV: &str = "3kaaaaaaaaaaa";
-    const MID_REV: &str = "3kbbbbbbbbbbb";
-    const NEW_REV: &str = "3kccccccccccc";
-
-    fn spellings() -> (String, String) {
-        let space = SpaceRef::conversation("did:plc:zyxwvutsrqponmlkjihgfedc", "3kzzzzzzzzzzz");
-        let canonical = space.to_string();
-        assert!(canonical.starts_with("at:space/"));
-        let legacy = format!(
-            "at://{}/space/{}/{}",
-            space.space_did, space.space_type, space.skey
-        );
-        (canonical, legacy)
-    }
-
-    fn floors(entries: &[(&str, &str)]) -> BTreeMap<(String, String), String> {
-        entries
-            .iter()
-            .map(|(space, rev)| (((*space).to_owned(), AUTHOR.to_owned()), (*rev).to_owned()))
-            .collect()
-    }
-
-    #[test]
-    fn legacy_persisted_floor_blocks_rollback_under_canonical_key() {
-        let (canonical, legacy) = spellings();
-        let persisted = floors(&[(legacy.as_str(), MID_REV)]);
-        for restored in [WriterRevFloors::from_map(persisted.clone()), {
-            let f = WriterRevFloors::new();
-            f.seed(&persisted);
-            f
-        }] {
-            let err = restored
-                .check_not_rolled_back(&canonical, AUTHOR, OLD_REV)
-                .unwrap_err();
-            assert!(matches!(err, Error::WriterRollback { .. }), "{err:?}");
-            assert!(matches!(
-                restored.observe(&canonical, AUTHOR, OLD_REV),
-                Err(Error::WriterRollback { .. })
-            ));
-            restored
-                .check_not_rolled_back(&canonical, AUTHOR, MID_REV)
-                .unwrap();
-            assert_eq!(restored.get(&canonical, AUTHOR).as_deref(), Some(MID_REV));
-            assert_eq!(restored.authors_in(&canonical), vec![AUTHOR.to_owned()]);
-            let snapshot = restored.snapshot();
-            assert_eq!(snapshot.len(), 1);
-            assert!(snapshot.contains_key(&(canonical.clone(), AUTHOR.to_owned())));
-        }
-    }
-
-    #[test]
-    fn both_spellings_merge_to_the_maximum_revision() {
-        let (canonical, legacy) = spellings();
-        for (legacy_rev, canonical_rev) in [(NEW_REV, MID_REV), (MID_REV, NEW_REV)] {
-            let persisted = floors(&[
-                (legacy.as_str(), legacy_rev),
-                (canonical.as_str(), canonical_rev),
-            ]);
-            assert_eq!(persisted.len(), 2);
-
-            let normalized = crate::store::normalize_writer_floors(&persisted);
-            assert_eq!(normalized.len(), 1);
-            assert_eq!(
-                normalized.get(&(canonical.clone(), AUTHOR.to_owned())),
-                Some(&NEW_REV.to_owned())
-            );
-
-            let replaced = WriterRevFloors::from_map(persisted.clone());
-            let seeded = WriterRevFloors::new();
-            seeded.seed(&persisted);
-            for restored in [replaced, seeded] {
-                assert_eq!(restored.snapshot(), normalized);
-                for lookup in [&canonical, &legacy] {
-                    assert!(matches!(
-                        restored.check_not_rolled_back(lookup, AUTHOR, MID_REV),
-                        Err(Error::WriterRollback { .. })
-                    ));
-                    restored
-                        .check_not_rolled_back(lookup, AUTHOR, NEW_REV)
-                        .unwrap();
-                }
-            }
-        }
     }
 }

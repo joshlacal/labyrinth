@@ -18,21 +18,17 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   PETREL_REV: bda23aaafbfed16454bc1f70c389302b42d8d1ae
-  CATBIRD_ATPROTO_REV: a6ab4f711d22f492602930ec107bb8936f7fd9ab
 
 jobs:
   rust:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Check out Petrel and the Spaces compatibility crate
+      - name: Check out Petrel
         run: |
           git init -q ../Petrel
           git -C ../Petrel fetch -q --depth 1 https://github.com/joshlacal/Petrel "${PETREL_REV}"
           git -C ../Petrel checkout -q FETCH_HEAD
-          git init -q ../catbird-atproto
-          git -C ../catbird-atproto fetch -q --depth 1 https://github.com/joshlacal/catbird-atproto "${CATBIRD_ATPROTO_REV}"
-          git -C ../catbird-atproto checkout -q FETCH_HEAD
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
@@ -64,16 +60,13 @@ jobs:
             echo "changed=false" >> "${GITHUB_OUTPUT}"
             echo "No changes to src/client/owner_state.rs; skipping mutants-pr-diff."
           fi
-      - name: Check out Petrel and the Spaces compatibility crate
+      - name: Check out Petrel
         if: steps.diff.outputs.changed == 'true'
         run: |
           set -euo pipefail
           git init -q ../Petrel
           git -C ../Petrel fetch -q --depth 1 https://github.com/joshlacal/Petrel "${PETREL_REV}"
           git -C ../Petrel checkout -q FETCH_HEAD
-          git init -q ../catbird-atproto
-          git -C ../catbird-atproto fetch -q --depth 1 https://github.com/joshlacal/catbird-atproto "${CATBIRD_ATPROTO_REV}"
-          git -C ../catbird-atproto checkout -q FETCH_HEAD
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         if: steps.diff.outputs.changed == 'true'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

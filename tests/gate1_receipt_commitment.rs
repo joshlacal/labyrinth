@@ -34,11 +34,7 @@ fn transport(seed: u8) -> Ed25519Transport {
 
 fn sequencer_keys() -> (SigningKey, SequencerReceiptKey) {
     let sk = SigningKey::from_bytes((&[0x42u8; 32]).into()).expect("valid p256 sk");
-    let pk_sec1 = sk
-        .verifying_key()
-        .to_encoded_point(true)
-        .as_bytes()
-        .to_vec();
+    let pk_sec1 = sk.verifying_key().to_sec1_point(true).as_bytes().to_vec();
     (
         sk,
         SequencerReceiptKey {
@@ -692,11 +688,7 @@ fn receipt_rotation_retains_exact_keys_across_directory_removal_and_restart() {
     let key2_id = format!("{SEQUENCER_DID}#mls-receipt-2");
     let public2 = SequencerReceiptKey {
         did: SEQUENCER_DID.to_owned(),
-        public_key_sec1: key2
-            .verifying_key()
-            .to_encoded_point(true)
-            .as_bytes()
-            .to_vec(),
+        public_key_sec1: key2.verifying_key().to_sec1_point(true).as_bytes().to_vec(),
     };
     net.set_sequencer_receipt_key_with_id(CONVO_ID, &key2_id, public2);
     let nonce2 = [0x52; 32];
@@ -735,7 +727,7 @@ fn receipt_rotation_retains_exact_keys_across_directory_removal_and_restart() {
                 did: SEQUENCER_DID.to_owned(),
                 public_key_sec1: replacement
                     .verifying_key()
-                    .to_encoded_point(true)
+                    .to_sec1_point(true)
                     .as_bytes()
                     .to_vec(),
             },
