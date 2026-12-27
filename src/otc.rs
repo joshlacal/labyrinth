@@ -80,27 +80,25 @@ impl OneTimeCode {
         }
     }
 
-    /// Parse exactly 6 ASCII digits; surrounding whitespace and inner spaces
-    /// or `-` are ignored.
+    /// Parse exactly 6 ASCII digits; Unicode whitespace, ASCII/Unicode dashes,
+    /// and zero-width format characters are ignored.
     pub fn parse(input: &str) -> Result<Self> {
-        let mut digits = [0u8; CODE_DIGITS];
+        let mut digits = Zeroizing::new([0u8; CODE_DIGITS]);
         let mut n = 0;
-        for &b in input.as_bytes() {
-            if b == b'-' || b.is_ascii_whitespace() {
+        for ch in input.chars() {
+            if crate::recovery_code::is_code_separator(ch) {
                 continue;
             }
-            if !b.is_ascii_digit() || n == CODE_DIGITS {
-                digits.zeroize();
-                return Err(Error::Malformed("one-time code must be 6 digits"));
+            if !ch.is_ascii_digit() || n == CODE_DIGITS {
+                return Err(Error::OtcInvalidFormat);
             }
-            digits[n] = b;
+            digits[n] = ch as u8;
             n += 1;
         }
         if n != CODE_DIGITS {
-            digits.zeroize();
-            return Err(Error::Malformed("one-time code must be 6 digits"));
+            return Err(Error::OtcInvalidFormat);
         }
-        Ok(Self(digits))
+        Ok(Self(*digits))
     }
 
     pub fn as_str(&self) -> &str {
@@ -400,8 +398,9 @@ impl Responder {
         MAX_ATTEMPTS - self.attempts
     }
 
-    /// Answer one initiator session. Consumes an attempt even if the initiator's
-    /// share or `ek_otc` is invalid.
+    /// Answer one initiator session. Malformed `ek_otc` or `ad` inputs are
+    /// rejected before consuming an attempt; valid-structure messages consume
+    /// an attempt before any code-dependent CPace operation.
     pub fn respond(&mut self, msg: &InitiatorMessage) -> Result<(ResponderMessage, OtcSessionKey)> {
         let y = cpace::sample_scalar()?;
         self.respond_deterministic(msg, y)
@@ -414,9 +413,8 @@ impl Responder {
     ) -> Result<(ResponderMessage, OtcSessionKey)> {
         if self.attempts >= MAX_ATTEMPTS {
             scalar.zeroize();
-            return Err(Error::Malformed("one-time code attempts exhausted"));
+            return Err(Error::OtcAttemptsExhausted);
         }
-        self.attempts += 1;
 
         if msg.ek_otc.len() != MLKEM768_EK_LEN {
             scalar.zeroize();
@@ -435,6 +433,8 @@ impl Responder {
             scalar.zeroize();
             return Err(Error::Malformed("otc initiator ad mismatch"));
         }
+
+        self.attempts += 1;
 
         let mut m = Zeroizing::new([0u8; 32]);
         if let Err(e) = random(&mut *m) {
@@ -638,7 +638,76 @@ mod tests {
             assert_eq!(resp.remaining_attempts(), left);
         }
         let (_, m1) = Initiator::start(&wrong, DID).unwrap();
-        assert!(resp.respond(&m1).is_err());
+        assert_eq!(resp.respond(&m1).unwrap_err(), Error::OtcAttemptsExhausted);
+    }
+
+    #[test]
+    fn parse_accepts_unicode_separators_and_rejects_bad_format() {
+        let expected = OneTimeCode::parse("123456").unwrap();
+        for formatted in [
+            " 123 456 ",
+            "123-456",
+            "123\u{2013}456",         // en dash
+            "123\u{2014}456",         // em dash
+            "123\u{2012}456",         // figure dash
+            "123\u{2212}456",         // minus sign
+            "123\u{2011}456",         // non-breaking hyphen
+            "123\u{00A0}456",         // non-breaking space
+            "\u{FEFF}12\u{200B}3456", // BOM + zero-width space
+        ] {
+            assert_eq!(
+                OneTimeCode::parse(formatted).unwrap(),
+                expected,
+                "failed for {formatted:?}"
+            );
+        }
+
+        for invalid in ["12345", "1234567", "12345a", "12345é", ""] {
+            assert_eq!(
+                OneTimeCode::parse(invalid).unwrap_err(),
+                Error::OtcInvalidFormat,
+                "expected OtcInvalidFormat for {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_initiator_inputs_do_not_consume_attempts() {
+        let code = OneTimeCode::parse("424242").unwrap();
+        let mut resp = Responder::new(code.clone(), DID);
+        assert_eq!(resp.remaining_attempts(), MAX_ATTEMPTS);
+
+        // 1. Invalid ek_otc length.
+        let (_, mut bad_len) = Initiator::start(&code, DID).unwrap();
+        bad_len.ek_otc.truncate(100);
+        assert_eq!(resp.respond(&bad_len).unwrap_err(), Error::BadPublicKey);
+        assert_eq!(resp.remaining_attempts(), MAX_ATTEMPTS);
+
+        // 2. Invalid ML-KEM-768 encapsulation key bytes (out-of-range coefficients >= q=3329).
+        let (_, mut bad_ek) = Initiator::start(&code, DID).unwrap();
+        bad_ek.ek_otc.fill(0xff);
+        bad_ek.ad = sha256(&bad_ek.ek_otc).to_vec();
+        assert_eq!(resp.respond(&bad_ek).unwrap_err(), Error::BadPublicKey);
+        assert_eq!(resp.remaining_attempts(), MAX_ATTEMPTS);
+
+        // 3. Invalid msg.ad digest.
+        let (_, mut bad_ad) = Initiator::start(&code, DID).unwrap();
+        bad_ad.ad[0] ^= 0xff;
+        assert_eq!(
+            resp.respond(&bad_ad).unwrap_err(),
+            Error::Malformed("otc initiator ad mismatch")
+        );
+        assert_eq!(resp.remaining_attempts(), MAX_ATTEMPTS);
+
+        // 3 valid-structure attempts still succeed and exhaust the responder.
+        let wrong = OneTimeCode::parse("000000").unwrap();
+        for expected_left in (0..MAX_ATTEMPTS).rev() {
+            let (_, m1) = Initiator::start(&wrong, DID).unwrap();
+            resp.respond(&m1).unwrap();
+            assert_eq!(resp.remaining_attempts(), expected_left);
+        }
+        let (_, m1) = Initiator::start(&code, DID).unwrap();
+        assert_eq!(resp.respond(&m1).unwrap_err(), Error::OtcAttemptsExhausted);
     }
 
     #[test]
