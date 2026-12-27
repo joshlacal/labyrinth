@@ -50,7 +50,7 @@ Every crate in the workspace enforces `#![forbid(unsafe_code)]`. The protocol la
 | `store` | Async storage traits, `MemoryBackend`, `PdsDirectory`/`PdsPublisher`, and `SpaceMailboxStore` / `SpaceThreadStore` |
 | `client` | `Labyrinth` client, `CompositeDirectory`, multi-shard + `ownerBatch` gap rescue, and `CircleOwnerState` / `ReadState` CRDTs |
 | `deletion`, `attachment`, `fingerprint` | Signed unsends, attachment ciphertext checks, safety numbers |
-| `labyrinth-protocol` (workspace crate) | Shared zero-secrets verifiers & transit primitives: `I13` receipts, `EpochPublicHeader` + `promotionSig`, `0xFF02` leaf extension codec, `SequencerReceiptKeyBinding`, `MemberDeviceKeyBinding`, `RecoveryCustodianBinding`, `derive_space_read_capability`, V3 hybrid-PQ share transit |
+| `labyrinth-protocol` (workspace crate) | Shared zero-secrets verifiers & transit primitives: `I13` receipts, `EpochPublicHeader` + `promotionSig`, `0xFF02` leaf extension codec, `SequencerReceiptKeyBinding`, `MemberDeviceKeyBinding`, `RecoveryCustodianBinding`, V3 hybrid-PQ share transit |
 | `labyrinth-witness` (workspace crate) | Standalone HTTP + SQLite epoch-head & `RecoveryCustodianBinding` witness service (`#labyrinth_witness`) |
 | `labyrinth-recovery` (workspace crate) | Standalone HTTP + SQLite + external-tombstone V3 hybrid-PQ recovery-share custodian (`#labyrinth_recovery`) |
 
