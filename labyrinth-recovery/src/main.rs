@@ -5,8 +5,9 @@
 use std::path::PathBuf;
 
 use labyrinth_recovery::{
-    DEFAULT_LOCKOUT_SECS, MAX_BAD_ATTEMPTS, RecoveryConfig, RecoveryCrypto, RecoveryError,
-    RecoveryServer, RecoveryState, load_key_file,
+    DEFAULT_LOCKOUT_SECS, DEFAULT_MAX_TOMBSTONES_PER_DID, DEFAULT_MAX_TOMBSTONES_TOTAL,
+    DEFAULT_RATE_LIMITER_MAX_ENTRIES, MAX_BAD_ATTEMPTS, RecoveryConfig, RecoveryCrypto,
+    RecoveryError, RecoveryServer, RecoveryState, load_key_file, parse_trusted_proxies,
 };
 use labyrinth_service_auth::network_key_resolver;
 
@@ -14,6 +15,17 @@ fn parse_bool_env(name: &str) -> bool {
     std::env::var(name)
         .ok()
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+fn parse_env_usize(name: &str, default: usize) -> Result<usize, Box<dyn std::error::Error>> {
+    match std::env::var(name) {
+        Ok(raw) => Ok(raw
+            .trim()
+            .parse::<usize>()
+            .map_err(|e| format!("invalid {name}='{raw}': {e}"))?),
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        Err(err) => Err(err.into()),
+    }
 }
 
 #[tokio::main]
@@ -38,6 +50,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or_else(|_| "./labyrinth-recovery-tombstones.log".to_owned()),
     );
     let scrub_legacy_keys = parse_bool_env("LABYRINTH_RECOVERY_SCRUB_LEGACY_KEYS");
+    let trusted_proxies = match std::env::var("LABYRINTH_RECOVERY_TRUSTED_PROXIES") {
+        Ok(raw) => parse_trusted_proxies(&raw)?,
+        Err(std::env::VarError::NotPresent) => Vec::new(),
+        Err(err) => return Err(err.into()),
+    };
+    let rate_limiter_max_entries = parse_env_usize(
+        "LABYRINTH_RECOVERY_RATE_LIMITER_MAX_ENTRIES",
+        DEFAULT_RATE_LIMITER_MAX_ENTRIES,
+    )?;
+    let max_tombstones_per_did = parse_env_usize(
+        "LABYRINTH_RECOVERY_MAX_TOMBSTONES_PER_DID",
+        DEFAULT_MAX_TOMBSTONES_PER_DID,
+    )?;
+    let max_tombstones_total = parse_env_usize(
+        "LABYRINTH_RECOVERY_MAX_TOMBSTONES_TOTAL",
+        DEFAULT_MAX_TOMBSTONES_TOTAL,
+    )?;
 
     let (kek_id, kek_bytes) = RecoveryCrypto::load_env_kek()?;
     let ed_key_file = std::env::var("LABYRINTH_RECOVERY_SIGNING_KEY_FILE")
@@ -59,6 +88,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         kek_bytes,
         max_bad_attempts: MAX_BAD_ATTEMPTS,
         lockout_secs: DEFAULT_LOCKOUT_SECS,
+        rate_limiter_max_entries,
+        trusted_proxies,
+        max_tombstones_per_did,
+        max_tombstones_total,
         key_resolver: network_key_resolver()?,
     })?;
 

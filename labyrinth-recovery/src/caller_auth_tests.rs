@@ -70,6 +70,10 @@ impl Fixture {
             kek_bytes: Zeroizing::new(vec![0x5a; 32]),
             max_bad_attempts: MAX_BAD_ATTEMPTS,
             lockout_secs: DEFAULT_LOCKOUT_SECS,
+            rate_limiter_max_entries: DEFAULT_RATE_LIMITER_MAX_ENTRIES,
+            trusted_proxies: Vec::new(),
+            max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
+            max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
             key_resolver: TestCaller::key_resolver(&[&victim, &attacker]),
         })
         .unwrap();
