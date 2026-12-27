@@ -1,10 +1,12 @@
 //! Owner-mode archiving into this account's mailbox (SPEC §7.1, [CB-22],
 //! [CB-37]).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::Labyrinth;
-use super::read::{ThreadHistory, finish};
+use super::read::{
+    DecodedOwnerBatch, DecodedSenderBatch, OwnerReadMode, ReadDirectoryCache, ThreadHistory, finish,
+};
 use crate::epoch::EpochKeys as _;
 use crate::message::{
     ArchivedReceipt, ControlSeqMarker, seal_owner, seal_owner_attributed, seal_owner_committed,
@@ -313,28 +315,49 @@ impl Labyrinth {
             .list_owner_batches(thread_id, TimeRange::ALL)
             .await?;
         self.sync_store_writer_floors()?;
+        let mut decoded_batches: Vec<DecodedSenderBatch> = batches
+            .into_iter()
+            .map(DecodedSenderBatch::from_stored)
+            .collect();
+        let mut decoded_owner: Vec<DecodedOwnerBatch> = owner_batches
+            .into_iter()
+            .map(DecodedOwnerBatch::from_stored)
+            .collect();
+        let mut dir_cache =
+            ReadDirectoryCache::for_thread(self.member_device_bindings.get(thread_id));
+        let mut roster_membership = HashMap::new();
         let receipts_required = self
-            .compute_receipts_required(thread_id, &batches, &owner_batches)
+            .compute_receipts_required(
+                thread_id,
+                &mut decoded_batches,
+                &mut decoded_owner,
+                &mut dir_cache,
+                &mut roster_membership,
+            )
             .await?;
         self.open_batches(
             thread_id,
-            batches,
+            decoded_batches,
             &|_, _| true,
             None,
             &mut h,
             false,
             receipts_required,
+            &mut dir_cache,
+            &mut roster_membership,
         )
         .await?;
         let mut owner = ThreadHistory::default();
         let tombstones = self
             .open_owner_batches(
                 thread_id,
-                owner_batches,
+                decoded_owner,
                 &|_, _| true,
                 None,
                 &mut owner,
                 receipts_required,
+                &mut dir_cache,
+                OwnerReadMode::Full,
             )
             .await?;
 
@@ -501,28 +524,49 @@ impl Labyrinth {
             .list_owner_batches(thread_id, TimeRange::ALL)
             .await?;
         self.sync_store_writer_floors()?;
+        let mut decoded_batches: Vec<DecodedSenderBatch> = batches
+            .into_iter()
+            .map(DecodedSenderBatch::from_stored)
+            .collect();
+        let mut decoded_owner: Vec<DecodedOwnerBatch> = owner_batches
+            .into_iter()
+            .map(DecodedOwnerBatch::from_stored)
+            .collect();
+        let mut dir_cache =
+            ReadDirectoryCache::for_thread(self.member_device_bindings.get(thread_id));
+        let mut roster_membership = HashMap::new();
         let receipts_required = self
-            .compute_receipts_required(thread_id, &batches, &owner_batches)
+            .compute_receipts_required(
+                thread_id,
+                &mut decoded_batches,
+                &mut decoded_owner,
+                &mut dir_cache,
+                &mut roster_membership,
+            )
             .await?;
         self.open_batches(
             thread_id,
-            batches,
+            decoded_batches,
             &|_, _| true,
             None,
             &mut h,
             false,
             receipts_required,
+            &mut dir_cache,
+            &mut roster_membership,
         )
         .await?;
         let mut owner = ThreadHistory::default();
         let tombstones = self
             .open_owner_batches(
                 thread_id,
-                owner_batches,
+                decoded_owner,
                 &|_, _| true,
                 None,
                 &mut owner,
                 receipts_required,
+                &mut dir_cache,
+                OwnerReadMode::Full,
             )
             .await?;
         // A verified author redaction in the Space hides my earlier owner

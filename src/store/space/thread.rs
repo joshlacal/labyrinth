@@ -216,31 +216,48 @@ impl StarCache {
     }
 }
 
-fn overlay_author_redactions(
-    thread_id: &str,
-    author: &str,
-    batches: &mut Vec<Stored<Batch>>,
-    redactions: Vec<(String, AuthorRedaction)>,
-) -> Result<()> {
-    for (rkey, record) in redactions {
+struct BatchItemIndex {
+    positions: HashMap<String, Vec<(usize, usize)>>,
+}
+
+impl BatchItemIndex {
+    fn build(batches: &[Stored<Batch>]) -> Self {
+        let mut positions: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+        for (batch_idx, batch) in batches.iter().enumerate() {
+            for (item_idx, item) in batch.value.items.iter().enumerate() {
+                positions
+                    .entry(item.message_id.clone())
+                    .or_default()
+                    .push((batch_idx, item_idx));
+            }
+        }
+        Self { positions }
+    }
+
+    fn apply_one(
+        &mut self,
+        thread_id: &str,
+        author: &str,
+        batches: &mut Vec<Stored<Batch>>,
+        rkey: String,
+        record: AuthorRedaction,
+    ) -> Result<()> {
         if record.thread_id != thread_id || record.rkey() != rkey {
             return Err(Error::Malformed("authorRedaction coordinates or rkey"));
         }
         let redaction = record.to_redaction()?;
         redaction.verify(author, thread_id, &record.message_id)?;
-        let mut found = false;
-        for batch in batches.iter_mut() {
-            for item in batch
-                .value
-                .items
-                .iter_mut()
-                .filter(|item| item.message_id == record.message_id)
-            {
-                item.redaction = Some(record.redaction.clone());
-                found = true;
+        if let Some(locs) = self.positions.get(&record.message_id) {
+            for &(batch_idx, item_idx) in locs {
+                batches[batch_idx].value.items[item_idx].redaction = Some(record.redaction.clone());
             }
-        }
-        if !found {
+        } else {
+            let batch_idx = batches.len();
+            let message_id = record.message_id;
+            self.positions
+                .entry(message_id.clone())
+                .or_default()
+                .push((batch_idx, 0));
             batches.push(Stored {
                 author: author.to_owned(),
                 rkey: format!("redaction-{rkey}"),
@@ -249,7 +266,7 @@ fn overlay_author_redactions(
                     type_: nsid::BATCH.into(),
                     thread_id: thread_id.to_owned(),
                     items: vec![SealedMessageDef {
-                        message_id: record.message_id,
+                        message_id,
                         seq: None,
                         timestamp: ms_from_datetime(&record.created_at).unwrap_or(0),
                         mek_id: Bytes::default(),
@@ -262,6 +279,22 @@ fn overlay_author_redactions(
                 },
             });
         }
+        Ok(())
+    }
+}
+
+fn overlay_author_redactions(
+    thread_id: &str,
+    author: &str,
+    batches: &mut Vec<Stored<Batch>>,
+    redactions: Vec<(String, AuthorRedaction)>,
+) -> Result<()> {
+    if redactions.is_empty() {
+        return Ok(());
+    }
+    let mut index = BatchItemIndex::build(batches);
+    for (rkey, record) in redactions {
+        index.apply_one(thread_id, author, batches, rkey, record)?;
     }
     Ok(())
 }
@@ -1722,29 +1755,33 @@ impl ThreadStore for SpaceThreadStore {
                             raw_redactions.push((rkey.to_owned(), entry.record_dagcbor.as_slice()));
                         }
                     }
-                    for (rkey, raw_cbor) in raw_redactions {
-                        match serde_ipld_dagcbor::from_slice::<AuthorRedaction>(raw_cbor) {
-                            Ok(record) => {
-                                if let Err(e) = overlay_author_redactions(
-                                    thread_id,
-                                    &did,
-                                    &mut batches,
-                                    vec![(rkey.clone(), record)],
-                                ) {
-                                    push_quarantine(
-                                        &mut writer_quarantined,
-                                        did.clone(),
-                                        QuarantineReason::InvalidRedaction,
-                                        format!("authorRedaction {rkey}: {e}"),
-                                    );
+                    if !raw_redactions.is_empty() {
+                        let mut index = BatchItemIndex::build(&batches);
+                        for (rkey, raw_cbor) in raw_redactions {
+                            match serde_ipld_dagcbor::from_slice::<AuthorRedaction>(raw_cbor) {
+                                Ok(record) => {
+                                    if let Err(e) = index.apply_one(
+                                        thread_id,
+                                        &did,
+                                        &mut batches,
+                                        rkey.clone(),
+                                        record,
+                                    ) {
+                                        push_quarantine(
+                                            &mut writer_quarantined,
+                                            did.clone(),
+                                            QuarantineReason::InvalidRedaction,
+                                            format!("authorRedaction {rkey}: {e}"),
+                                        );
+                                    }
                                 }
+                                Err(e) => push_quarantine(
+                                    &mut writer_quarantined,
+                                    did.clone(),
+                                    QuarantineReason::MalformedRecord,
+                                    format!("authorRedaction {rkey}: {e}"),
+                                ),
                             }
-                            Err(e) => push_quarantine(
-                                &mut writer_quarantined,
-                                did.clone(),
-                                QuarantineReason::MalformedRecord,
-                                format!("authorRedaction {rkey}: {e}"),
-                            ),
                         }
                     }
                     let filtered = batches
@@ -1796,29 +1833,33 @@ impl ThreadStore for SpaceThreadStore {
                     .await
                 {
                     Ok(raw_redactions) => {
-                        for (rkey, raw) in raw_redactions {
-                            match decode::<AuthorRedaction>(raw) {
-                                Ok(record) => {
-                                    if let Err(e) = overlay_author_redactions(
-                                        thread_id,
-                                        &did,
-                                        &mut batches,
-                                        vec![(rkey.clone(), record)],
-                                    ) {
-                                        push_quarantine(
-                                            &mut writer_quarantined,
-                                            did.clone(),
-                                            QuarantineReason::InvalidRedaction,
-                                            format!("authorRedaction {rkey}: {e}"),
-                                        );
+                        if !raw_redactions.is_empty() {
+                            let mut index = BatchItemIndex::build(&batches);
+                            for (rkey, raw) in raw_redactions {
+                                match decode::<AuthorRedaction>(raw) {
+                                    Ok(record) => {
+                                        if let Err(e) = index.apply_one(
+                                            thread_id,
+                                            &did,
+                                            &mut batches,
+                                            rkey.clone(),
+                                            record,
+                                        ) {
+                                            push_quarantine(
+                                                &mut writer_quarantined,
+                                                did.clone(),
+                                                QuarantineReason::InvalidRedaction,
+                                                format!("authorRedaction {rkey}: {e}"),
+                                            );
+                                        }
                                     }
+                                    Err(e) => push_quarantine(
+                                        &mut writer_quarantined,
+                                        did.clone(),
+                                        QuarantineReason::MalformedRecord,
+                                        format!("authorRedaction {rkey}: {e}"),
+                                    ),
                                 }
-                                Err(e) => push_quarantine(
-                                    &mut writer_quarantined,
-                                    did.clone(),
-                                    QuarantineReason::MalformedRecord,
-                                    format!("authorRedaction {rkey}: {e}"),
-                                ),
                             }
                         }
                     }
