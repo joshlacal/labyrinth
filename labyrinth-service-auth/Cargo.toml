@@ -2,7 +2,7 @@
 name = "labyrinth-service-auth"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 description = "AT Protocol service-token caller authentication for the standalone labyrinth-recovery and labyrinth-witness services"
 
