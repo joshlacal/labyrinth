@@ -6,6 +6,7 @@ use super::Labyrinth;
 use crate::deletion::Redaction;
 use crate::epoch::EpochKeys as _;
 use crate::message::seal_owner_tombstone;
+use crate::recovery_share::ShareStore;
 use crate::store::{KeyPublisher, MailboxStore, TimeRange};
 use crate::{Error, Result};
 
@@ -22,6 +23,9 @@ pub struct PurgeReport {
     /// Extra key publishers that cannot retract yet
     /// ([`Error::NotSupported`]); their published epochs remain.
     pub publishers_not_retracted: usize,
+    /// Version-3 recovery shares whose deletion from [`ShareStore`] failed,
+    /// recorded as `(vdevice_id, error)`.
+    pub shares_not_deleted: Vec<([u8; 16], Error)>,
     /// The server did the redaction and purge (mls-ds
     /// `deleteAccountData`); `threads` and `redacted` are then unknown and
     /// left at zero.
@@ -33,20 +37,52 @@ pub struct PurgeReport {
     pub remote_pending: Option<Error>,
 }
 
+/// Collects every 16-byte virtual device ID currently stored in `mailbox`.
+///
+/// Must be called before `delete_account_data` or `purge_mailbox` removes the
+/// virtual device records from the mailbox.
+async fn collect_virtual_device_ids(mailbox: &dyn MailboxStore) -> Result<Vec<[u8; 16]>> {
+    let bundles = mailbox.list_virtual_devices().await?;
+    Ok(bundles
+        .into_iter()
+        .filter_map(|bundle| <[u8; 16]>::try_from(bundle.vdevice_id.0.as_slice()).ok())
+        .collect())
+}
+
+/// Deletes every version-3 recovery share in `vids` from `shares`, returning
+/// any `(vdevice_id, error)` pairs that failed instead of ignoring them.
+async fn delete_v3_shares(shares: &dyn ShareStore, vids: &[[u8; 16]]) -> Vec<([u8; 16], Error)> {
+    let mut failed = Vec::new();
+    for vid in vids {
+        if let Err(err) = shares.delete_share(vid).await {
+            failed.push((*vid, err));
+        }
+    }
+    failed
+}
+
 /// The remote half of an account deletion, without any client state (a
 /// retry after [`Labyrinth::purge_account`] reported
-/// [`PurgeReport::remote_pending`]): retract every publisher, then the
-/// server-side `deleteAccountData`. Idempotent. A mailbox without
-/// `deleteAccountData` fails with [`Error::NotSupported`] (only a client
-/// with state can redact item by item).
+/// [`PurgeReport::remote_pending`]): retract every publisher, delete any
+/// version-3 recovery shares when `shares` is supplied (listing virtual device
+/// IDs before wiping the mailbox), then call server-side `deleteAccountData`
+/// (falling back to `purgeMailbox`). Idempotent.
 pub async fn delete_account_remote(
     mailbox: &dyn MailboxStore,
     publishers: &[&dyn KeyPublisher],
+    shares: Option<&dyn ShareStore>,
 ) -> Result<()> {
     for p in publishers {
         match p.retract().await {
             Ok(()) | Err(Error::NotSupported(_)) => {}
             Err(e) => return Err(e),
+        }
+    }
+    if let Some(shares) = shares {
+        let vids = collect_virtual_device_ids(mailbox).await?;
+        let failed = delete_v3_shares(shares, &vids).await;
+        if let Some((_, err)) = failed.into_iter().next() {
+            return Err(err);
         }
     }
     match mailbox.delete_account_data().await {
@@ -60,20 +96,21 @@ impl Labyrinth {
     /// Delete for me: hide `message_id` (sent at `timestamp`) of
     /// `thread_id` on every device of this account, through an encrypted
     /// owner-mode tombstone.
+    ///
+    /// Writes an owner tombstone only and does not delete any media or
+    /// attachment blobs.
     pub async fn delete_for_me(
         &mut self,
         thread_id: &str,
         message_id: &str,
         timestamp: u64,
         author: Option<&str>,
-        blob_ids: &[&str],
     ) -> Result<()> {
         self.sync_epochs_for_archive().await?;
         let e = self.epoch_secret(self.latest).await?;
         let t = seal_owner_tombstone(e.root(), e.seq, thread_id, message_id, timestamp, author)?;
         self.queue_owner(thread_id, t).await?;
         self.flush_owner(thread_id).await?;
-        let _ = blob_ids;
         Ok(())
     }
 
@@ -123,12 +160,24 @@ impl Labyrinth {
         }))
     }
 
+    /// Lists virtual device IDs before mailbox deletion and deletes each
+    /// version-3 recovery share from `self.shares`, returning any failures.
+    async fn purge_v3_shares(&self) -> Result<Vec<([u8; 16], Error)>> {
+        let Some(shares) = &self.shares else {
+            return Ok(Vec::new());
+        };
+        let vids = collect_virtual_device_ids(self.b.mailbox.as_ref()).await?;
+        Ok(delete_v3_shares(shares.store.as_ref(), &vids).await)
+    }
+
     async fn purge_remote(&mut self) -> Result<PurgeReport> {
         let not_retracted = self.retract_publishers().await?;
+        let shares_not_deleted = self.purge_v3_shares().await?;
         match self.b.mailbox.delete_account_data().await {
             Ok(()) => {
                 return Ok(PurgeReport {
                     publishers_not_retracted: not_retracted,
+                    shares_not_deleted,
                     server_side: true,
                     ..PurgeReport::default()
                 });
@@ -167,15 +216,7 @@ impl Labyrinth {
             }
         }
         report.publishers_not_retracted = not_retracted;
-        if let Some(shares) = &self.shares
-            && let Ok(bundles) = self.b.mailbox.list_virtual_devices().await
-        {
-            for bundle in bundles {
-                if let Ok(vid) = <[u8; 16]>::try_from(bundle.vdevice_id.0.as_slice()) {
-                    let _ = shares.store.delete_share(&vid).await;
-                }
-            }
-        }
+        report.shares_not_deleted = shares_not_deleted;
         self.b.mailbox.purge_mailbox().await?;
         Ok(report)
     }

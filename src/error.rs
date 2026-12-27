@@ -114,6 +114,10 @@ pub enum Error {
     /// owner confirms the list.
     #[error("circle member list is not confirmed by its owner")]
     RosterUnconfirmed,
+    /// Cryptographic key material for this item or epoch was intentionally
+    /// erased (a punctured GGM slot or a Hard Shred Compaction Cut boundary).
+    #[error("key material was cryptographically shredded")]
+    Shredded,
 }
 
 pub type Result<T> = core::result::Result<T, Error>;

@@ -37,6 +37,9 @@ enum MekMiss {
     /// Every record with this id is authentic and sealed to other accounts,
     /// as expected for history outside this account's membership interval.
     NotRecipient,
+    /// Every record with this id was sealed to a pre-cut epoch whose root was
+    /// intentionally erased by a Hard Shred Compaction Cut.
+    Shredded,
 }
 
 impl MekMiss {
@@ -44,6 +47,7 @@ impl MekMiss {
         match self {
             Self::NotFound => Error::NotFound("mek"),
             Self::NotRecipient => Error::NotRecipient,
+            Self::Shredded => Error::Shredded,
         }
     }
 }
@@ -157,6 +161,15 @@ pub struct RedactedMessage {
     pub sender: String,
 }
 
+/// An owner-archived message whose cryptographic key material was intentionally
+/// erased (via a punctured GGM slot or a Hard Shred Compaction Cut boundary).
+/// Contains no plaintext or key material.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShreddedMessage {
+    pub message_id: String,
+    pub timestamp: u64,
+}
+
 /// Per-writer shard read outcome reported on [`ThreadHistory`] (`CB-45`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShardReadStatus {
@@ -188,6 +201,9 @@ pub struct ThreadHistory {
     /// Verified non-application control-entry sequence markers (`P2-6`, `I13`).
     pub control_markers: Vec<LoadedControlMarker>,
     pub undecryptable: Vec<Undecryptable>,
+    /// Owner-archived items whose cryptographic key material was intentionally
+    /// erased (punctured GGM slot or pre-cut evicted epoch).
+    pub shredded: Vec<ShreddedMessage>,
     /// Items unsent by their author ([CB-38]).
     pub redacted: Vec<RedactedMessage>,
     /// Message ids hidden by this account's delete-for-me tombstones
@@ -1383,6 +1399,10 @@ impl Labyrinth {
                         }
                     }
                     Ok(_) => {}
+                    Err(Error::Shredded) if selected => h.shredded.push(ShreddedMessage {
+                        message_id: m.message_id,
+                        timestamp: m.timestamp,
+                    }),
                     Err(error) if selected => h.undecryptable.push(Undecryptable {
                         message_id: m.message_id,
                         timestamp: m.timestamp,
@@ -1786,6 +1806,7 @@ impl Labyrinth {
         }
         let mut candidate_seen = false;
         let mut all_unaddressed = true;
+        let mut all_shredded = true;
         let mut err = Error::NotFound("mek");
         if self.b.threads.supports_author_mek_fast_path() {
             if let Some(c) = self
@@ -1806,7 +1827,8 @@ impl Labyrinth {
                         return Ok(m);
                     }
                     Err(e) => {
-                        all_unaddressed &= e == Error::NotRecipient;
+                        all_unaddressed &= matches!(e, Error::NotRecipient | Error::Shredded);
+                        all_shredded &= e == Error::Shredded;
                         err = e;
                     }
                 }
@@ -1829,7 +1851,8 @@ impl Labyrinth {
                         return Ok(m);
                     }
                     Err(e) => {
-                        all_unaddressed &= e == Error::NotRecipient;
+                        all_unaddressed &= matches!(e, Error::NotRecipient | Error::Shredded);
+                        all_shredded &= e == Error::Shredded;
                         err = e;
                     }
                 }
@@ -1853,7 +1876,8 @@ impl Labyrinth {
                         return Ok(m);
                     }
                     Err(e) => {
-                        all_unaddressed &= e == Error::NotRecipient;
+                        all_unaddressed &= matches!(e, Error::NotRecipient | Error::Shredded);
+                        all_shredded &= e == Error::Shredded;
                         err = e;
                     }
                 }
@@ -1862,6 +1886,9 @@ impl Labyrinth {
         let budget = if !candidate_seen {
             mek_lookups.unavailable.insert(*mek_id, MekMiss::NotFound);
             &mut mek_lookups.misses
+        } else if all_shredded {
+            mek_lookups.unavailable.insert(*mek_id, MekMiss::Shredded);
+            &mut mek_lookups.unaddressed
         } else if all_unaddressed {
             // Ordinary history from before this account joined. The answer
             // holds for every item under this MEK, so it is asked for once and
@@ -1987,6 +2014,7 @@ pub(super) fn finish(h: &mut ThreadHistory, tombstones: &[Tombstone]) {
     });
     h.undecryptable
         .retain(|u| !hidden(&u.message_id, u.sender.as_ref()));
+    h.shredded.retain(|s| !hidden(&s.message_id, None));
     h.redacted
         .retain(|r| !hidden(&r.message_id, Some(&r.sender)));
     deleted.sort();
@@ -2000,6 +2028,11 @@ pub(super) fn finish(h: &mut ThreadHistory, tombstones: &[Tombstone]) {
     });
     h.undecryptable
         .sort_by(|a, b| (a.timestamp, &a.message_id).cmp(&(b.timestamp, &b.message_id)));
+    h.shredded
+        .sort_by(|a, b| (a.timestamp, &a.message_id).cmp(&(b.timestamp, &b.message_id)));
+    h.shredded.dedup_by(|later, kept| {
+        later.message_id == kept.message_id && later.timestamp == kept.timestamp
+    });
     h.redacted
         .sort_by(|a, b| (a.timestamp, &a.message_id).cmp(&(b.timestamp, &b.message_id)));
     h.rejected
@@ -2115,6 +2148,8 @@ fn dedupe(h: &mut ThreadHistory) {
             .iter()
             .any(|m| m.message_id == u.message_id && (u.sender.is_none() || m.sender == u.sender))
     });
+    h.shredded
+        .retain(|s| !messages.iter().any(|m| m.message_id == s.message_id));
     // Reconcile control-seq markers: a control marker may never override or reuse
     // the receipt/seq of an accepted application message, and duplicate verified
     // markers archived by multiple peers merge into one canonical entry per seq.

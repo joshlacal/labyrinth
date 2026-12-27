@@ -2,6 +2,9 @@
 //! `deleteAccountData` still clears the client and reports the error; the
 //! remote half is retried later without any client state.
 
+#[path = "support/shares.rs"]
+mod shares;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -11,11 +14,14 @@ use labyrinth::client::{Backends, Labyrinth, SystemClock, delete_account_remote}
 use labyrinth::records::{
     Device, Epoch, EpochMember, MailboxKeysRecord, OwnerBatch, VirtualDevice,
 };
+use labyrinth::recovery_share::RecoveryShares;
 use labyrinth::sign::{Ed25519Transport, XVerifyingKey};
 use labyrinth::store::memory::{MemoryBackend, MemoryMailbox};
 use labyrinth::store::{
     AtomicEnrollBundle, MailboxDirectory as _, MailboxStore, Stored, TimeRange,
 };
+use labyrinth::virtual_device::Mechanism;
+use shares::MemoryShares;
 
 const A: &str = "did:plc:alice";
 const B: &str = "did:plc:bob";
@@ -170,12 +176,368 @@ fn remote_failure_still_purges_locally_and_the_retry_finishes_the_job() {
     assert!(block_on(dir.latest(A)).unwrap().is_some());
 
     // Still down: the retry fails, and says so.
-    assert!(block_on(delete_account_remote(&flaky, &[])).is_err());
+    assert!(block_on(delete_account_remote(&flaky, &[], None)).is_err());
     // Back up: the retry (no client state needed) deletes the account.
     down.store(false, Ordering::SeqCst);
-    block_on(delete_account_remote(&flaky, &[])).unwrap();
+    block_on(delete_account_remote(&flaky, &[], None)).unwrap();
     assert!(block_on(dir.latest(A)).unwrap().is_none());
     assert!(block_on(flaky.list_devices()).unwrap().is_empty());
     // Idempotent.
-    block_on(delete_account_remote(&flaky, &[])).unwrap();
+    block_on(delete_account_remote(&flaky, &[], None)).unwrap();
+}
+
+/// Mailbox wrapper whose `delete_account_data` returns `Error::NotSupported`,
+/// exercising the client-side fallback purge path.
+#[derive(Clone)]
+struct FallbackMailbox {
+    inner: Arc<MemoryMailbox>,
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl MailboxStore for FallbackMailbox {
+    fn owner(&self) -> &str {
+        self.inner.owner()
+    }
+    async fn create_device(&self, d: &Device) -> labyrinth::Result<()> {
+        self.inner.create_device(d).await
+    }
+    async fn set_device_revoked(&self, k: &XVerifyingKey, at: &str) -> labyrinth::Result<()> {
+        self.inner.set_device_revoked(k, at).await
+    }
+    async fn set_device_revocation(
+        &self,
+        k: &XVerifyingKey,
+        at: &str,
+        rev: &labyrinth::records::DeviceRevocationDef,
+    ) -> labyrinth::Result<()> {
+        self.inner.set_device_revocation(k, at, rev).await
+    }
+    async fn get_device(&self, k: &XVerifyingKey) -> labyrinth::Result<Option<Device>> {
+        self.inner.get_device(k).await
+    }
+    async fn list_devices(&self) -> labyrinth::Result<Vec<Device>> {
+        self.inner.list_devices().await
+    }
+    async fn create_epoch(&self, e: &Epoch, m: &[EpochMember]) -> labyrinth::Result<String> {
+        self.inner.create_epoch(e, m).await
+    }
+    async fn atomic_enroll(&self, bundle: &AtomicEnrollBundle) -> labyrinth::Result<String> {
+        self.inner.atomic_enroll(bundle).await
+    }
+    async fn get_epoch(&self, s: u64) -> labyrinth::Result<Option<Stored<Epoch>>> {
+        self.inner.get_epoch(s).await
+    }
+    async fn list_epochs(&self) -> labyrinth::Result<Vec<Stored<Epoch>>> {
+        self.inner.list_epochs().await
+    }
+    async fn create_epoch_member(&self, m: &EpochMember) -> labyrinth::Result<()> {
+        self.inner.create_epoch_member(m).await
+    }
+    async fn list_epoch_members(&self, s: u64) -> labyrinth::Result<Vec<EpochMember>> {
+        self.inner.list_epoch_members(s).await
+    }
+    async fn create_virtual_device(&self, v: &VirtualDevice) -> labyrinth::Result<()> {
+        self.inner.create_virtual_device(v).await
+    }
+    async fn get_virtual_device(&self, id: &[u8; 16]) -> labyrinth::Result<Option<VirtualDevice>> {
+        self.inner.get_virtual_device(id).await
+    }
+    async fn list_virtual_devices(&self) -> labyrinth::Result<Vec<VirtualDevice>> {
+        self.inner.list_virtual_devices().await
+    }
+    async fn list_virtual_device_records(
+        &self,
+    ) -> labyrinth::Result<Vec<labyrinth::Result<VirtualDevice>>> {
+        self.inner.list_virtual_device_records().await
+    }
+    async fn touch_virtual_device(&self, id: &[u8; 16]) -> labyrinth::Result<()> {
+        self.inner.touch_virtual_device(id).await
+    }
+    async fn delete_virtual_device(&self, id: &[u8; 16]) -> labyrinth::Result<()> {
+        self.inner.delete_virtual_device(id).await
+    }
+    async fn append_owner_batch(&self, b: &OwnerBatch) -> labyrinth::Result<String> {
+        self.inner.append_owner_batch(b).await
+    }
+    async fn list_owner_batches(
+        &self,
+        t: &str,
+        r: TimeRange,
+    ) -> labyrinth::Result<Vec<Stored<OwnerBatch>>> {
+        self.inner.list_owner_batches(t, r).await
+    }
+    async fn publish_mailbox_keys(&self, r: &MailboxKeysRecord) -> labyrinth::Result<()> {
+        self.inner.publish_mailbox_keys(r).await
+    }
+    async fn purge_mailbox(&self) -> labyrinth::Result<()> {
+        self.inner.purge_mailbox().await
+    }
+    async fn delete_account_data(&self) -> labyrinth::Result<()> {
+        Err(Error::NotSupported("delete_account_data"))
+    }
+}
+
+/// Mailbox wrapper whose `delete_account_data` succeeds server-side (purging
+/// the mailbox directly), exercising the server-side purge path.
+#[derive(Clone)]
+struct ServerSideMailbox {
+    inner: Arc<MemoryMailbox>,
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl MailboxStore for ServerSideMailbox {
+    fn owner(&self) -> &str {
+        self.inner.owner()
+    }
+    async fn create_device(&self, d: &Device) -> labyrinth::Result<()> {
+        self.inner.create_device(d).await
+    }
+    async fn set_device_revoked(&self, k: &XVerifyingKey, at: &str) -> labyrinth::Result<()> {
+        self.inner.set_device_revoked(k, at).await
+    }
+    async fn set_device_revocation(
+        &self,
+        k: &XVerifyingKey,
+        at: &str,
+        rev: &labyrinth::records::DeviceRevocationDef,
+    ) -> labyrinth::Result<()> {
+        self.inner.set_device_revocation(k, at, rev).await
+    }
+    async fn get_device(&self, k: &XVerifyingKey) -> labyrinth::Result<Option<Device>> {
+        self.inner.get_device(k).await
+    }
+    async fn list_devices(&self) -> labyrinth::Result<Vec<Device>> {
+        self.inner.list_devices().await
+    }
+    async fn create_epoch(&self, e: &Epoch, m: &[EpochMember]) -> labyrinth::Result<String> {
+        self.inner.create_epoch(e, m).await
+    }
+    async fn atomic_enroll(&self, bundle: &AtomicEnrollBundle) -> labyrinth::Result<String> {
+        self.inner.atomic_enroll(bundle).await
+    }
+    async fn get_epoch(&self, s: u64) -> labyrinth::Result<Option<Stored<Epoch>>> {
+        self.inner.get_epoch(s).await
+    }
+    async fn list_epochs(&self) -> labyrinth::Result<Vec<Stored<Epoch>>> {
+        self.inner.list_epochs().await
+    }
+    async fn create_epoch_member(&self, m: &EpochMember) -> labyrinth::Result<()> {
+        self.inner.create_epoch_member(m).await
+    }
+    async fn list_epoch_members(&self, s: u64) -> labyrinth::Result<Vec<EpochMember>> {
+        self.inner.list_epoch_members(s).await
+    }
+    async fn create_virtual_device(&self, v: &VirtualDevice) -> labyrinth::Result<()> {
+        self.inner.create_virtual_device(v).await
+    }
+    async fn get_virtual_device(&self, id: &[u8; 16]) -> labyrinth::Result<Option<VirtualDevice>> {
+        self.inner.get_virtual_device(id).await
+    }
+    async fn list_virtual_devices(&self) -> labyrinth::Result<Vec<VirtualDevice>> {
+        self.inner.list_virtual_devices().await
+    }
+    async fn list_virtual_device_records(
+        &self,
+    ) -> labyrinth::Result<Vec<labyrinth::Result<VirtualDevice>>> {
+        self.inner.list_virtual_device_records().await
+    }
+    async fn touch_virtual_device(&self, id: &[u8; 16]) -> labyrinth::Result<()> {
+        self.inner.touch_virtual_device(id).await
+    }
+    async fn delete_virtual_device(&self, id: &[u8; 16]) -> labyrinth::Result<()> {
+        self.inner.delete_virtual_device(id).await
+    }
+    async fn append_owner_batch(&self, b: &OwnerBatch) -> labyrinth::Result<String> {
+        self.inner.append_owner_batch(b).await
+    }
+    async fn list_owner_batches(
+        &self,
+        t: &str,
+        r: TimeRange,
+    ) -> labyrinth::Result<Vec<Stored<OwnerBatch>>> {
+        self.inner.list_owner_batches(t, r).await
+    }
+    async fn publish_mailbox_keys(&self, r: &MailboxKeysRecord) -> labyrinth::Result<()> {
+        self.inner.publish_mailbox_keys(r).await
+    }
+    async fn purge_mailbox(&self) -> labyrinth::Result<()> {
+        self.inner.purge_mailbox().await
+    }
+    async fn delete_account_data(&self) -> labyrinth::Result<()> {
+        self.inner.purge_mailbox().await
+    }
+}
+
+#[test]
+fn purge_account_server_side_deletes_v3_recovery_shares() {
+    let net = MemoryBackend::new();
+    net.register_chat_device(A, signer(1).0.verifying_key().to_bytes());
+    let shares = MemoryShares::new(A);
+    let server_mailbox = ServerSideMailbox {
+        inner: Arc::new(net.mailbox(A)),
+    };
+    let mut alice = block_on(Labyrinth::initialize(
+        A,
+        Box::new(signer(1)),
+        backends(&net, Box::new(server_mailbox.clone()), A),
+    ))
+    .unwrap();
+    alice.set_recovery_shares(Some(RecoveryShares::new(shares.boxed())));
+
+    let r1 = block_on(alice.create_recovery_code(Mechanism::Code)).unwrap();
+    let r2 = block_on(alice.create_recovery_code(Mechanism::Code)).unwrap();
+    assert!(shares.contains(&r1.vdevice_id));
+    assert!(shares.contains(&r2.vdevice_id));
+    assert_eq!(shares.ids().len(), 2);
+
+    let report = block_on(alice.purge_account()).unwrap();
+    assert!(report.server_side);
+    assert!(report.remote_pending.is_none());
+    assert!(report.shares_not_deleted.is_empty());
+    assert!(shares.ids().is_empty(), "all V3 shares must be deleted");
+    assert!(
+        block_on(server_mailbox.list_virtual_devices())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn purge_account_server_side_reports_share_deletion_errors_and_clears_local_state() {
+    let net = MemoryBackend::new();
+    net.register_chat_device(A, signer(1).0.verifying_key().to_bytes());
+    net.register_chat_device(B, signer(2).0.verifying_key().to_bytes());
+    let shares = MemoryShares::new(A);
+    let server_mailbox = ServerSideMailbox {
+        inner: Arc::new(net.mailbox(A)),
+    };
+    let mut alice = block_on(Labyrinth::initialize(
+        A,
+        Box::new(signer(1)),
+        backends(&net, Box::new(server_mailbox), A),
+    ))
+    .unwrap();
+    alice.set_recovery_shares(Some(RecoveryShares::new(shares.boxed())));
+    let _bob = block_on(Labyrinth::initialize(
+        B,
+        Box::new(signer(2)),
+        backends(&net, Box::new(net.mailbox(B)), B),
+    ))
+    .unwrap();
+    block_on(alice.resolve_roster(&[A, B])).unwrap();
+    assert!(alice.peer_pin(B).is_some());
+
+    let r1 = block_on(alice.create_recovery_code(Mechanism::Code)).unwrap();
+    assert!(shares.contains(&r1.vdevice_id));
+
+    shares.fail_delete(true);
+    let report = block_on(alice.purge_account()).unwrap();
+    assert!(report.server_side);
+    assert!(report.remote_pending.is_none());
+    assert_eq!(report.shares_not_deleted.len(), 1);
+    assert_eq!(report.shares_not_deleted[0].0, r1.vdevice_id);
+    assert!(matches!(report.shares_not_deleted[0].1, Error::Backend(_)));
+    // Local state was still cleared even though remote share deletion failed.
+    assert!(alice.peer_pin(B).is_none());
+}
+
+#[test]
+fn purge_account_fallback_deletes_v3_shares_and_reports_share_deletion_errors() {
+    let net = MemoryBackend::new();
+    net.register_chat_device(A, signer(1).0.verifying_key().to_bytes());
+    let shares = MemoryShares::new(A);
+    let fallback = FallbackMailbox {
+        inner: Arc::new(net.mailbox(A)),
+    };
+    let mut alice = block_on(Labyrinth::initialize(
+        A,
+        Box::new(signer(1)),
+        backends(&net, Box::new(fallback.clone()), A),
+    ))
+    .unwrap();
+    alice.set_recovery_shares(Some(RecoveryShares::new(shares.boxed())));
+
+    let r1 = block_on(alice.create_recovery_code(Mechanism::Code)).unwrap();
+    assert!(shares.contains(&r1.vdevice_id));
+
+    // When delete_share fails, the fallback path still completes and surfaces the error.
+    shares.fail_delete(true);
+    let report = block_on(alice.purge_account()).unwrap();
+    assert!(!report.server_side);
+    assert!(report.remote_pending.is_none());
+    assert_eq!(report.shares_not_deleted.len(), 1);
+    assert_eq!(report.shares_not_deleted[0].0, r1.vdevice_id);
+    assert!(matches!(report.shares_not_deleted[0].1, Error::Backend(_)));
+    assert!(block_on(fallback.list_devices()).unwrap().is_empty());
+
+    // Now test happy-path fallback share deletion.
+    let net2 = MemoryBackend::new();
+    net2.register_chat_device(A, signer(3).0.verifying_key().to_bytes());
+    let shares2 = MemoryShares::new(A);
+    let fallback2 = FallbackMailbox {
+        inner: Arc::new(net2.mailbox(A)),
+    };
+    let mut alice2 = block_on(Labyrinth::initialize(
+        A,
+        Box::new(signer(3)),
+        backends(&net2, Box::new(fallback2.clone()), A),
+    ))
+    .unwrap();
+    alice2.set_recovery_shares(Some(RecoveryShares::new(shares2.boxed())));
+    let r2 = block_on(alice2.create_recovery_code(Mechanism::Code)).unwrap();
+    assert!(shares2.contains(&r2.vdevice_id));
+
+    let report2 = block_on(alice2.purge_account()).unwrap();
+    assert!(!report2.server_side);
+    assert!(report2.remote_pending.is_none());
+    assert!(report2.shares_not_deleted.is_empty());
+    assert!(shares2.ids().is_empty());
+}
+
+#[test]
+fn delete_account_remote_deletes_v3_shares_retries_on_failure_and_is_idempotent() {
+    let net = MemoryBackend::new();
+    let down = Arc::new(AtomicBool::new(true));
+    net.register_chat_device(A, signer(1).0.verifying_key().to_bytes());
+    let shares = MemoryShares::new(A);
+    let flaky = FlakyMailbox {
+        inner: Arc::new(net.mailbox(A)),
+        down: down.clone(),
+    };
+    let mut alice = block_on(Labyrinth::initialize(
+        A,
+        Box::new(signer(1)),
+        backends(&net, Box::new(flaky.clone()), A),
+    ))
+    .unwrap();
+    alice.set_recovery_shares(Some(RecoveryShares::new(shares.boxed())));
+    let r1 = block_on(alice.create_recovery_code(Mechanism::Code)).unwrap();
+    assert!(shares.contains(&r1.vdevice_id));
+
+    // Mailbox is down during purge_account; local state clears and remote_pending is set.
+    shares.fail_delete(true);
+    let report = block_on(alice.purge_account()).unwrap();
+    assert!(report.remote_pending.is_some());
+    assert!(shares.contains(&r1.vdevice_id));
+
+    // Mailbox recovers, but ShareStore still fails: delete_account_remote must fail
+    // BEFORE wiping the mailbox so the virtual device record stays available for retry.
+    down.store(false, Ordering::SeqCst);
+    assert!(block_on(delete_account_remote(&flaky, &[], Some(&shares))).is_err());
+    assert!(shares.contains(&r1.vdevice_id));
+    assert!(
+        !block_on(flaky.list_virtual_devices()).unwrap().is_empty(),
+        "virtual devices must remain until V3 share deletion succeeds"
+    );
+
+    // ShareStore recovers: retry deletes both the V3 share and the mailbox.
+    shares.fail_delete(false);
+    block_on(delete_account_remote(&flaky, &[], Some(&shares))).unwrap();
+    assert!(shares.ids().is_empty());
+    assert!(block_on(flaky.list_devices()).unwrap().is_empty());
+
+    // Repeated calls remain idempotent.
+    block_on(delete_account_remote(&flaky, &[], Some(&shares))).unwrap();
 }

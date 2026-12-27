@@ -62,7 +62,7 @@ pub use owner_state::ReadState;
 pub use pins::{PeerPin, RepinProposal};
 pub use read::{
     LoadedControlMarker, LoadedMessage, MessageSource, RedactedMessage, RejectedCopy, Rejection,
-    ShardReadStatus, ThreadHistory, Undecryptable,
+    ShardReadStatus, ShreddedMessage, ThreadHistory, Undecryptable,
 };
 pub use recovery::{AUTO_RECOVERY_TTL_MS, RecoveryMethod, recovery_stale_at};
 pub use send::{ArchiveOutcome, FlushedBatch, ResolvedRoster, RosterExclusion};
