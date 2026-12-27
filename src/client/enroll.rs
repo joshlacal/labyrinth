@@ -408,9 +408,15 @@ impl Labyrinth {
         if let Some(share) = &share {
             let d = code.derive_v3(&self.did)?;
             let verifier = d.fetch_verifier(&self.did);
-            // Codes join the current epoch. A failed setup must be
-            // cleanable without requiring another device rotation first.
-            let shares = self.stage_recovery_share(d.vdevice_id, current.seq())?;
+            // Codes join the current epoch, so until a later one opens without
+            // this method, another handle cannot tell a setup still running
+            // from an abandoned one and must keep the share. A setup known to
+            // have failed is rolled back at once.
+            let settled = current
+                .seq()
+                .checked_add(1)
+                .ok_or(Error::Malformed("epoch sequence overflow"))?;
+            let shares = self.stage_recovery_share(d.vdevice_id, settled)?;
             let upload = async {
                 shares
                     .store
@@ -483,7 +489,49 @@ impl Labyrinth {
             Ok(())
         }
         .await;
-        if let Err(err) = verify_persisted {
+        // Hand out a share-backed code only while it can still recover: its
+        // method is in the latest epoch and the share is still held. Once an
+        // epoch opens without the method, cleanup may delete the share.
+        let verify_usable: Result<()> = async {
+            verify_persisted?;
+            let Some(share) = &share else {
+                return Ok(());
+            };
+            // Read the mailbox without syncing: a sync would remember the new
+            // recovery device, and a rollback after it would read as tampering.
+            let mut latest = current.seq();
+            while let Some(next) = latest.checked_add(1) {
+                if self.b.mailbox.get_epoch(next).await?.is_none() {
+                    break;
+                }
+                latest = next;
+            }
+            if latest != current.seq()
+                && self
+                    .b
+                    .mailbox
+                    .get_epoch_member(latest, &rec.public.device_key_pub)
+                    .await?
+                    .is_none()
+            {
+                return Err(Error::Conflict);
+            }
+            let d = code.derive_v3(&self.did)?;
+            let shares = self
+                .shares
+                .as_ref()
+                .ok_or(Error::RecoveryShareUnavailable)?;
+            match shares
+                .store
+                .get_share(&d.vdevice_id, &d.fetch_token)
+                .await?
+            {
+                Some(got) if got == *share => Ok(()),
+                _ => Err(Error::RecoveryShareUnavailable),
+            }
+        }
+        .await;
+        if let Err(err) = verify_usable {
             let ids = [rec.vdevice_id];
             self.rollback_staged_recovery(&ids, if share.is_some() { &ids } else { &[] })
                 .await;

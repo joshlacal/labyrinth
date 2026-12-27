@@ -41,7 +41,12 @@ fn v3_minting_requires_share_store_and_verifies_readback() {
     assert!(store.contains(&v3_setup.vdevice_id));
     assert_eq!(
         store.log(),
-        vec![Op::Put(v3_setup.vdevice_id), Op::Get(v3_setup.vdevice_id)]
+        // Read back after the upload, and again once the bundle is committed.
+        vec![
+            Op::Put(v3_setup.vdevice_id),
+            Op::Get(v3_setup.vdevice_id),
+            Op::Get(v3_setup.vdevice_id)
+        ]
     );
 
     // A lying server that acknowledges put_share without storing it fails closed.

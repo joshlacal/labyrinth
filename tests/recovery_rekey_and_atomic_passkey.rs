@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use futures::FutureExt as _;
 use futures::executor::block_on;
 use labyrinth::Error;
 use labyrinth::client::{
@@ -912,4 +913,304 @@ fn code_rollback_retries_without_a_rotation_and_deletes_the_share_first() {
             .is_some()
     );
     assert_eq!(phone.latest_epoch(), epoch);
+}
+
+/// What a [`HookShares`] does when its chosen share read happens.
+enum Interrupt {
+    /// Another handle on this device reconciles, optionally after moving to a
+    /// new epoch first.
+    Reconcile(Box<Labyrinth>, bool),
+    /// The process stops: the read never returns.
+    Die,
+    /// The read fails.
+    Fail,
+}
+
+/// A share store that runs an [`Interrupt`] after the `at`-th share read, to
+/// place work from another handle at an exact point inside a setup.
+#[derive(Clone)]
+struct HookShares {
+    inner: CappedShareStore,
+    at: usize,
+    reads: Arc<Mutex<usize>>,
+    interrupt: Arc<Mutex<Option<Interrupt>>>,
+}
+
+impl HookShares {
+    fn new(inner: CappedShareStore, at: usize, interrupt: Interrupt) -> Self {
+        Self {
+            inner,
+            at,
+            reads: Arc::default(),
+            interrupt: Arc::new(Mutex::new(Some(interrupt))),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ShareStore for HookShares {
+    async fn put_share(
+        &self,
+        vdevice_id: &[u8; 16],
+        share: &RecoveryShare,
+        fetch_verifier: &[u8; 32],
+        mechanism: Mechanism,
+    ) -> labyrinth::Result<()> {
+        self.inner
+            .put_share(vdevice_id, share, fetch_verifier, mechanism)
+            .await
+    }
+
+    async fn get_share(
+        &self,
+        vdevice_id: &[u8; 16],
+        fetch_token: &[u8; 32],
+    ) -> labyrinth::Result<Option<RecoveryShare>> {
+        let got = self.inner.get_share(vdevice_id, fetch_token).await;
+        let due = {
+            let mut reads = self.reads.lock().unwrap();
+            *reads += 1;
+            *reads == self.at
+        };
+        if due {
+            let interrupt = self.interrupt.lock().unwrap().take();
+            match interrupt {
+                Some(Interrupt::Reconcile(mut other, rotate_first)) => {
+                    if rotate_first {
+                        other.rotate_epoch().await?;
+                    }
+                    other.reconcile_recovery_shares().await?;
+                }
+                Some(Interrupt::Die) => futures::future::pending::<()>().await,
+                Some(Interrupt::Fail) => return Err(Error::Backend("share read failed".into())),
+                None => {}
+            }
+        }
+        got
+    }
+
+    async fn delete_share(&self, vdevice_id: &[u8; 16]) -> labyrinth::Result<()> {
+        self.inner.delete_share(vdevice_id).await
+    }
+}
+
+/// One device with two handles sharing its journal and share store.
+struct TwoHandles {
+    net: MemoryBackend,
+    clock: TestClock,
+    shares: CappedShareStore,
+    journal: Journal,
+    phone: Labyrinth,
+    other: Option<Box<Labyrinth>>,
+}
+
+impl TwoHandles {
+    fn other(&mut self) -> &mut Labyrinth {
+        self.other.as_mut().unwrap()
+    }
+
+    /// Have the other handle reconcile at the first share read of the next setup.
+    fn interrupt_with_reconcile(&mut self, rotate_first: bool) {
+        let other = self.other.take().unwrap();
+        self.hook(1, Interrupt::Reconcile(other, rotate_first));
+    }
+
+    fn hook(&mut self, at: usize, interrupt: Interrupt) {
+        let hooked = HookShares::new(self.shares.clone(), at, interrupt);
+        self.phone
+            .set_recovery_shares(Some(RecoveryShares::read_write(Box::new(hooked))));
+    }
+
+    fn restores(&self, code: &str) -> bool {
+        self.net.register_chat_device(A, tpub(7));
+        block_on(Labyrinth::restore_with_recovery_code_shared(
+            A,
+            code,
+            Box::new(signer(7)),
+            backends(&self.net, &self.clock, A),
+            Some(RecoveryShares::read_write(Box::new(self.shares.clone()))),
+        ))
+        .is_ok()
+    }
+}
+
+fn two_handles() -> TwoHandles {
+    let net = MemoryBackend::new();
+    let clock = TestClock::default();
+    let shares = CappedShareStore::new(A, false);
+    let journal = Journal::default();
+    let mut phone = init(&net, &clock, A, 1);
+    block_on(phone.rotate_epoch()).unwrap();
+    let saved = phone.export_state().unwrap();
+    let mut other = block_on(Labyrinth::from_state(
+        &saved,
+        A,
+        Box::new(signer(1)),
+        backends(&net, &clock, A),
+    ))
+    .unwrap();
+    other.set_state_sink(Box::new(journal.clone()));
+    other.set_recovery_shares(Some(RecoveryShares::read_write(Box::new(shares.clone()))));
+    phone.set_state_sink(Box::new(journal.clone()));
+    TwoHandles {
+        net,
+        clock,
+        shares,
+        journal,
+        phone,
+        other: Some(Box::new(other)),
+    }
+}
+
+#[test]
+fn reconcile_between_a_code_share_upload_and_its_commit_keeps_the_share() {
+    let mut t = two_handles();
+    t.interrupt_with_reconcile(false);
+
+    let setup = block_on(t.phone.create_recovery_code(Mechanism::Code)).unwrap();
+
+    assert!(t.shares.has_share(&setup.vdevice_id));
+    assert!(t.restores(setup.code.as_str()));
+}
+
+#[test]
+fn a_code_setup_left_behind_by_a_new_epoch_returns_no_code() {
+    let mut t = two_handles();
+    t.interrupt_with_reconcile(true);
+
+    assert!(block_on(t.phone.create_recovery_code(Mechanism::Code)).is_err());
+
+    assert_eq!(t.shares.count(), 0);
+    assert!(
+        block_on(t.net.mailbox(A).list_virtual_devices())
+            .unwrap()
+            .is_empty()
+    );
+    assert!(t.journal.staged_recovery_shares().unwrap().is_empty());
+}
+
+#[test]
+fn a_code_setup_that_dies_before_commit_is_cleared_after_the_next_epoch() {
+    let mut t = two_handles();
+    t.hook(1, Interrupt::Die);
+    assert!(
+        t.phone
+            .create_recovery_code(Mechanism::Code)
+            .now_or_never()
+            .is_none()
+    );
+    assert_eq!(t.shares.count(), 1);
+
+    assert_eq!(block_on(t.other().reconcile_recovery_shares()).unwrap(), 0);
+    assert_eq!(t.shares.count(), 1);
+    block_on(t.other().rotate_epoch()).unwrap();
+    assert_eq!(block_on(t.other().reconcile_recovery_shares()).unwrap(), 1);
+    assert_eq!(t.shares.count(), 0);
+    assert!(t.journal.staged_recovery_shares().unwrap().is_empty());
+}
+
+#[test]
+fn a_code_setup_that_dies_after_commit_keeps_its_share() {
+    let mut t = two_handles();
+    // The second share read is the check made after the bundle is committed.
+    t.hook(2, Interrupt::Die);
+    assert!(
+        t.phone
+            .create_recovery_code(Mechanism::Code)
+            .now_or_never()
+            .is_none()
+    );
+
+    assert_eq!(block_on(t.other().reconcile_recovery_shares()).unwrap(), 0);
+    block_on(t.other().rotate_epoch()).unwrap();
+    assert_eq!(block_on(t.other().reconcile_recovery_shares()).unwrap(), 0);
+    assert_eq!(t.shares.count(), 1);
+    assert!(t.journal.staged_recovery_shares().unwrap().is_empty());
+}
+
+#[test]
+fn reconcile_between_a_passkey_share_upload_and_its_commit_keeps_the_share() {
+    let mut t = two_handles();
+    t.interrupt_with_reconcile(false);
+
+    let setup = block_on(t.phone.create_passkey_recovery(&[41; 32], b"interleaved")).unwrap();
+
+    assert!(t.shares.has_share(&setup.vdevice_id));
+}
+
+#[test]
+fn a_passkey_setup_that_dies_before_commit_is_cleared_after_the_next_epoch() {
+    let mut t = two_handles();
+    t.hook(1, Interrupt::Die);
+    assert!(
+        t.phone
+            .create_passkey_recovery(&[43; 32], b"before-commit")
+            .now_or_never()
+            .is_none()
+    );
+    assert_eq!(t.shares.count(), 1);
+
+    assert_eq!(block_on(t.other().reconcile_recovery_shares()).unwrap(), 0);
+    assert_eq!(t.shares.count(), 1);
+    block_on(t.other().rotate_epoch()).unwrap();
+    assert_eq!(block_on(t.other().reconcile_recovery_shares()).unwrap(), 1);
+    assert_eq!(t.shares.count(), 0);
+}
+
+/// A directory publisher that never answers, so the process stops after the
+/// mailbox epoch commit.
+struct HangingPublisher;
+
+#[async_trait::async_trait]
+impl KeyPublisher for HangingPublisher {
+    async fn publish(&self, _rec: &MailboxKeysRecord) -> labyrinth::Result<()> {
+        futures::future::pending().await
+    }
+}
+
+#[test]
+fn a_passkey_setup_that_dies_after_commit_keeps_its_share() {
+    let mut t = two_handles();
+    let saved = t.phone.export_state().unwrap();
+    let mut dying = block_on(Labyrinth::from_state(
+        &saved,
+        A,
+        Box::new(signer(1)),
+        backends_with(
+            &t.net,
+            &t.clock,
+            A,
+            Box::new(t.net.mailbox(A)),
+            vec![Box::new(HangingPublisher)],
+        ),
+    ))
+    .unwrap();
+    dying.set_state_sink(Box::new(t.journal.clone()));
+    dying.set_recovery_shares(Some(RecoveryShares::read_write(Box::new(t.shares.clone()))));
+    assert!(
+        dying
+            .create_passkey_recovery(&[47; 32], b"after-commit")
+            .now_or_never()
+            .is_none()
+    );
+
+    assert_eq!(block_on(t.other().reconcile_recovery_shares()).unwrap(), 0);
+    assert_eq!(t.shares.count(), 1);
+    assert!(t.journal.staged_recovery_shares().unwrap().is_empty());
+}
+
+#[test]
+fn a_failed_read_after_commit_rolls_back_and_leaves_the_client_usable() {
+    let mut t = two_handles();
+    t.hook(2, Interrupt::Fail);
+
+    assert!(block_on(t.phone.create_recovery_code(Mechanism::Code)).is_err());
+
+    assert_eq!(t.shares.count(), 0);
+    let epoch = t.phone.latest_epoch();
+    block_on(t.phone.sync_epochs()).unwrap();
+    block_on(t.phone.rotate_epoch()).unwrap();
+    assert_eq!(t.phone.latest_epoch(), epoch + 1);
+    let setup = block_on(t.phone.create_recovery_code(Mechanism::Code)).unwrap();
+    assert!(t.restores(setup.code.as_str()));
 }
