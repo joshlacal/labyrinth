@@ -717,7 +717,11 @@ pub fn open_owner_content(epoch_root: &[u8; 32], msg: &OwnerMessage) -> Result<O
         msg.timestamp,
         msg.sequencer_receipt.as_ref(),
     )?;
-    let decrypted = aead::decrypt(&key, &aad, &msg.encrypted)?;
+    let decrypted = if msg.version >= 5 {
+        aead::decrypt_suite(Suite::DndkGcm, &key, &aad, &msg.encrypted)?
+    } else {
+        aead::decrypt(&key, &aad, &msg.encrypted)?
+    };
     let content = unpad_vec(decrypted)?;
     if msg.version < 5 {
         return Ok(OwnerContent::Frame(content));
@@ -1606,23 +1610,68 @@ mod tests {
     #[test]
     fn legacy_owner_messages_still_accept_the_v10_suite() {
         let root = [5u8; 32];
-        let key = owner_message_key(&root, 2, "th");
+        for version in [0u8, 2, 3, 4] {
+            let key = owner_message_key_versioned(version, &root, 2, "th").unwrap();
+            let m = OwnerMessage {
+                thread_id: "th".into(),
+                message_id: "m".into(),
+                seq: None,
+                timestamp: 1,
+                epoch_seq: 2,
+                version,
+                encrypted: aead::encrypt(
+                    Suite::GcmExtended,
+                    &key,
+                    &owner_aad(version, "th", "m", 1, None).unwrap(),
+                    &pad(b"old"),
+                )
+                .unwrap(),
+                sequencer_receipt: None,
+            };
+            assert_eq!(open_owner(&root, &m).unwrap(), b"old");
+        }
+    }
+
+    #[test]
+    fn v5_owner_messages_refuse_the_v10_suite() {
+        let root = [5u8; 32];
+        let key = owner_message_key_versioned(OWNER_VERSION, &root, 2, "th").unwrap();
+        let aad = owner_aad(OWNER_VERSION, "th", "m", 1, None).unwrap();
+        let plaintext = pad_slices(&[&[KIND_FRAME], b"tampered"]);
         let m = OwnerMessage {
             thread_id: "th".into(),
             message_id: "m".into(),
             seq: None,
             timestamp: 1,
             epoch_seq: 2,
-            version: 3,
-            encrypted: aead::encrypt(
-                Suite::GcmExtended,
-                &key,
-                &owner_aad(3, "th", "m", 1, None).unwrap(),
-                &pad(b"old"),
-            )
-            .unwrap(),
+            version: OWNER_VERSION,
+            encrypted: aead::encrypt(Suite::GcmExtended, &key, &aad, &plaintext).unwrap(),
             sequencer_receipt: None,
         };
-        assert_eq!(open_owner(&root, &m).unwrap(), b"old");
+        assert_eq!(open_owner(&root, &m), Err(Error::Unsupported(0x01)));
+        assert_eq!(open_owner_content(&root, &m), Err(Error::Unsupported(0x01)));
+    }
+
+    #[test]
+    fn v5_owner_messages_reject_empty_ciphertext() {
+        let root = [5u8; 32];
+        let m = OwnerMessage {
+            thread_id: "th".into(),
+            message_id: "m".into(),
+            seq: None,
+            timestamp: 1,
+            epoch_seq: 2,
+            version: OWNER_VERSION,
+            encrypted: Vec::new(),
+            sequencer_receipt: None,
+        };
+        assert_eq!(
+            open_owner(&root, &m),
+            Err(Error::Malformed("empty ciphertext"))
+        );
+        assert_eq!(
+            open_owner_content(&root, &m),
+            Err(Error::Malformed("empty ciphertext"))
+        );
     }
 }

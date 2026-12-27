@@ -1766,24 +1766,6 @@ impl MailboxStore for SpaceMailboxStore {
             if &read_cid != cid_str || &read_batch != batch {
                 return Err(Error::BadSignature);
             }
-            let star = SpaceThreadStore::fetch_repo_star_authenticated_with_err_map(
-                self.t.as_ref(),
-                &self.floors,
-                &space_str,
-                &self.did,
-                &kem_key,
-                map_space_error,
-            )
-            .await?;
-            let expected_path = format!("{}/{rkey}", nsid::OWNER_BATCH);
-            let entry = star
-                .records
-                .iter()
-                .find(|e| e.path == expected_path)
-                .ok_or(Error::NotFound("record"))?;
-            if petrel_spaces::Cid::for_dag_cbor(&entry.record_dagcbor) != parsed_cid {
-                return Err(Error::BadSignature);
-            }
         } else {
             let (read_batch, read_cid, raw_json): (OwnerBatch, Option<String>, Value) = self
                 .get_with_cid_raw(nsid::OWNER_BATCH, &rkey)
