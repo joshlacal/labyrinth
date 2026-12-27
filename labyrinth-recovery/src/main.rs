@@ -7,10 +7,15 @@ use std::path::PathBuf;
 use labyrinth_recovery::{
     DEFAULT_LOCKOUT_SECS, DEFAULT_MAX_TOMBSTONES_PER_DID, DEFAULT_MAX_TOMBSTONES_TOTAL,
     DEFAULT_RATE_LIMITER_MAX_ENTRIES, MAX_BAD_ATTEMPTS, RecoveryConfig, RecoveryCrypto,
-    RecoveryServer, RecoveryState, parse_trusted_proxies,
+    RecoveryError, RecoveryServer, RecoveryState, load_key_file, parse_trusted_proxies,
 };
 use labyrinth_service_auth::network_key_resolver;
-use zeroize::Zeroizing;
+
+fn parse_bool_env(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
 
 fn parse_env_usize(name: &str, default: usize) -> Result<usize, Box<dyn std::error::Error>> {
     match std::env::var(name) {
@@ -36,6 +41,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::var("LABYRINTH_RECOVERY_BIND").unwrap_or_else(|_| "127.0.0.1:8082".to_owned());
     let service_did = std::env::var("LABYRINTH_RECOVERY_DID")
         .unwrap_or_else(|_| "did:web:recovery.catbird.blue".to_owned());
+    let service_endpoint = std::env::var("LABYRINTH_RECOVERY_PUBLIC_ENDPOINT").ok();
     let db_path = std::env::var("LABYRINTH_RECOVERY_DB")
         .ok()
         .map(PathBuf::from);
@@ -43,6 +49,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::var("LABYRINTH_RECOVERY_TOMBSTONE_FILE")
             .unwrap_or_else(|_| "./labyrinth-recovery-tombstones.log".to_owned()),
     );
+    let scrub_legacy_keys = parse_bool_env("LABYRINTH_RECOVERY_SCRUB_LEGACY_KEYS");
     let trusted_proxies = match std::env::var("LABYRINTH_RECOVERY_TRUSTED_PROXIES") {
         Ok(raw) => parse_trusted_proxies(&raw)?,
         Err(std::env::VarError::NotPresent) => Vec::new(),
@@ -61,16 +68,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         DEFAULT_MAX_TOMBSTONES_TOTAL,
     )?;
 
-    let kek = RecoveryCrypto::from_env()?;
-    let kek_id = kek.key_id().to_owned();
-    drop(kek);
-    let kek_file = std::env::var("LABYRINTH_RECOVERY_SHARE_KEK_FILE")?;
-    let kek_bytes = Zeroizing::new(std::fs::read(kek_file)?);
+    let (kek_id, kek_bytes) = RecoveryCrypto::load_env_kek()?;
+    let ed_key_file = std::env::var("LABYRINTH_RECOVERY_SIGNING_KEY_FILE")
+        .map_err(|_| RecoveryError::Config("missing LABYRINTH_RECOVERY_SIGNING_KEY_FILE".into()))?;
+    let kem_key_file = std::env::var("LABYRINTH_RECOVERY_KEM_KEY_FILE")
+        .map_err(|_| RecoveryError::Config("missing LABYRINTH_RECOVERY_KEM_KEY_FILE".into()))?;
+    let ed_signing_seed = load_key_file(&PathBuf::from(ed_key_file), "signing key file")?;
+    let kem_secret = load_key_file(&PathBuf::from(kem_key_file), "KEM key file")?;
 
     let state = RecoveryState::open(RecoveryConfig {
         service_did,
+        service_endpoint,
         db_path,
         tombstone_path,
+        ed_signing_seed,
+        kem_secret,
+        scrub_legacy_keys,
         kek_id,
         kek_bytes,
         max_bad_attempts: MAX_BAD_ATTEMPTS,

@@ -25,7 +25,15 @@ impl Fixture {
         let victim = TestCaller::new(VICTIM_DID);
         let attacker = TestCaller::new(ATTACKER_DID);
         let keys = TestCaller::key_resolver(&[&victim, &attacker]);
-        let state = WitnessState::open(SERVICE_DID, None, None, keys).unwrap();
+        let state = WitnessState::open(WitnessConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: None,
+            signing_seed: Zeroizing::new([0x33; 32]),
+            scrub_legacy_keys: false,
+            key_resolver: keys,
+        })
+        .unwrap();
         Self {
             state,
             victim,
