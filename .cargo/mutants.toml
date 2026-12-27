@@ -19,7 +19,7 @@ exclude_re = [
     "replace match guard attempt \\+ 1 < CAS_MAX_ATTEMPTS with true",
     "replace < with <= in Labyrinth::advance_read_state",
     # Only gates CAS backoff jitter sleep scheduling on failed attempts; semantically non-functional.
-    "src/client/owner_state\\.rs:458:36: replace < with (==|>) in Labyrinth::advance_read_state",
+    "src/client/owner_state\\.rs:439:36: replace < with (==|>) in Labyrinth::advance_read_state",
     "replace \\+ with \\* in Labyrinth::advance_read_state",
     # The mailbox rejects a stale expected CID itself, so skipping this early check still ends in Err(Conflict).
     "replace match guard cid == expected with true in Labyrinth::write_circle_owner_state",
@@ -28,5 +28,5 @@ exclude_re = [
     # Equal values produce identical outputs on >= vs >.
     "replace > with >= in (newer_datetime|merge_roster_decision)",
     # Redundant early guard immediately repeated identically by ReadState::new with zero intervening side effects.
-    "src/client/owner_state\\.rs:392:39: replace \\|\\| with && in Labyrinth::advance_read_state",
+    "src/client/owner_state\\.rs:373:39: replace \\|\\| with && in Labyrinth::advance_read_state",
 ]

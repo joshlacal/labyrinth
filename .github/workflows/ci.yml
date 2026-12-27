@@ -82,6 +82,10 @@ jobs:
           OUT_DIR="${RUNNER_TEMP}/mutants-pr-diff"
           mkdir -p "${OUT_DIR}"
           cargo mutants --manifest-path "${PWD}/Cargo.toml" --in-diff "${RUNNER_TEMP}/mutants.diff" --in-place --output "${OUT_DIR}" --no-times
+          if [ ! -f "${OUT_DIR}/mutants.out/outcomes.json" ]; then
+            echo "No mutants generated for PR diff; nothing to verify."
+            exit 0
+          fi
           python3 - "${OUT_DIR}/mutants.out/outcomes.json" <<'PY'
           import json, sys
           with open(sys.argv[1], "r", encoding="utf-8") as fh:
