@@ -60,8 +60,12 @@ impl Fixture {
         let attacker = TestCaller::new(ATTACKER_DID);
         let state = RecoveryState::open(RecoveryConfig {
             service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
             db_path: db_path.map(Path::to_path_buf),
             tombstone_path: dir.path().join("tombstones.log"),
+            ed_signing_seed: Zeroizing::new([0x22; 32]),
+            kem_secret: Zeroizing::new([0x33; 32]),
+            scrub_legacy_keys: false,
             kek_id: "test-kek".to_owned(),
             kek_bytes: Zeroizing::new(vec![0x5a; 32]),
             max_bad_attempts: MAX_BAD_ATTEMPTS,
@@ -169,7 +173,7 @@ impl Fixture {
     }
 
     pub(super) fn snapshot(&self) -> Snapshot {
-        let conn = self.state.db.lock().unwrap();
+        let conn = self.state.db.writer_lock();
         let mut stmt = conn
             .prepare("SELECT did, vdevice_id, fetch_count FROM recovery_shares ORDER BY 1, 2")
             .unwrap();

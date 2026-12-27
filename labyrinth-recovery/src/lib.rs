@@ -3,10 +3,12 @@
 
 #![forbid(unsafe_code)]
 
+mod db;
+
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::{BufRead as _, BufReader, ErrorKind, Write as _};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -429,33 +431,143 @@ impl core::fmt::Debug for RecoveryCrypto {
     }
 }
 
+fn validate_private_file_permissions(path: &Path, label: &str) -> Result<()> {
+    let metadata = std::fs::metadata(path)
+        .map_err(|e| RecoveryError::Config(format!("read {label} metadata: {e}")))?;
+    if !metadata.is_file() {
+        return Err(RecoveryError::Config(format!(
+            "{label} path is not a regular file"
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(RecoveryError::Config(format!(
+                "{label} permits group/other access"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn prepare_sqlite_file(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(path) {
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            validate_private_file_permissions(path, "SQLite database file")
+        }
+        Err(err) => Err(RecoveryError::Io(err)),
+    }
+}
+
+/// Load a 32-byte private key from an operator-managed `0600` file (raw 32 bytes or 64-char hex).
+pub fn load_key_file(path: &Path, label: &str) -> Result<Zeroizing<[u8; 32]>> {
+    validate_private_file_permissions(path, label)?;
+    let raw = Zeroizing::new(
+        std::fs::read(path).map_err(|e| RecoveryError::Config(format!("read {label}: {e}")))?,
+    );
+    if raw.len() == 32 {
+        let mut out = Zeroizing::new([0u8; 32]);
+        out.copy_from_slice(&raw);
+        return Ok(out);
+    }
+    let as_str = std::str::from_utf8(&raw).map_err(|_| {
+        RecoveryError::Config(format!("{label} must contain 32 raw bytes or 64 hex chars"))
+    })?;
+    let decoded = Zeroizing::new(hex::decode(as_str.trim()).map_err(|_| {
+        RecoveryError::Config(format!("{label} must be 32 raw bytes or valid hex"))
+    })?);
+    if decoded.len() != 32 {
+        return Err(RecoveryError::Config(format!("{label} must be 32 bytes")));
+    }
+    let mut out = Zeroizing::new([0u8; 32]);
+    out.copy_from_slice(&decoded);
+    Ok(out)
+}
+
+fn validate_https_endpoint(url: &str) -> Result<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(RecoveryError::Config(
+            "public service endpoint must be a valid https:// URL without whitespace".into(),
+        ));
+    }
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return Err(RecoveryError::Config(
+            "public service endpoint must use the https:// scheme".into(),
+        ));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(RecoveryError::Config(
+            "public service endpoint must include a valid host".into(),
+        ));
+    }
+    if let Some((host, port)) = authority.rsplit_once(':')
+        && !authority.ends_with(']')
+        && (host.is_empty() || port.parse::<u16>().is_err())
+    {
+        return Err(RecoveryError::Config(
+            "public service endpoint has an invalid host or port".into(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn resolve_service_endpoint(service_did: &str, explicit: Option<&str>) -> Result<String> {
+    if let Some(override_url) = explicit {
+        return validate_https_endpoint(override_url);
+    }
+    let derived = service_did
+        .strip_prefix("did:web:")
+        .map(|h| {
+            format!(
+                "https://{}",
+                h.replace(':', "/").replace("%3A", ":").replace("%3a", ":")
+            )
+        })
+        .ok_or_else(|| {
+            RecoveryError::Config(
+                "non-did:web service_did requires an explicit https:// service_endpoint".into(),
+            )
+        })?;
+    validate_https_endpoint(&derived)
+}
+
 impl RecoveryCrypto {
     pub fn from_env() -> Result<Self> {
+        let (key_id, key) = Self::load_env_kek()?;
+        Self::new(key_id, key.to_vec())
+    }
+
+    /// Validate and load `(kek_id, kek_bytes)` from `LABYRINTH_RECOVERY_SHARE_KEK_FILE`
+    /// and `LABYRINTH_RECOVERY_SHARE_KEK_ID`, enforcing regular-file and `0600` Unix permissions.
+    pub fn load_env_kek() -> Result<(String, Zeroizing<Vec<u8>>)> {
         let path = std::env::var("LABYRINTH_RECOVERY_SHARE_KEK_FILE").map_err(|_| {
             RecoveryError::Config("missing LABYRINTH_RECOVERY_SHARE_KEK_FILE".into())
         })?;
         let key_id = std::env::var("LABYRINTH_RECOVERY_SHARE_KEK_ID")
             .map_err(|_| RecoveryError::Config("missing LABYRINTH_RECOVERY_SHARE_KEK_ID".into()))?;
         let path = Path::new(&path);
-        let metadata = std::fs::metadata(path)
-            .map_err(|e| RecoveryError::Config(format!("read KEK metadata: {e}")))?;
-        if !metadata.is_file() {
-            return Err(RecoveryError::Config(
-                "KEK path is not a regular file".into(),
-            ));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if metadata.permissions().mode() & 0o077 != 0 {
-                return Err(RecoveryError::Config(
-                    "KEK file permits group/other access".into(),
-                ));
-            }
-        }
-        let key = std::fs::read(path)
-            .map_err(|e| RecoveryError::Config(format!("read KEK file: {e}")))?;
-        Self::new(key_id, key)
+        validate_private_file_permissions(path, "KEK file")?;
+        let key = Zeroizing::new(
+            std::fs::read(path)
+                .map_err(|e| RecoveryError::Config(format!("read KEK file: {e}")))?,
+        );
+        Ok((key_id, key))
     }
 
     pub fn new(key_id: String, key: Vec<u8>) -> Result<Self> {
@@ -470,14 +582,12 @@ impl RecoveryCrypto {
             ));
         }
         let key = Zeroizing::new(key);
-        let key: [u8; 32] = key
-            .as_slice()
-            .try_into()
-            .map_err(|_| RecoveryError::Config("KEK must be 32 bytes".into()))?;
-        let this = Self {
-            key_id,
-            key: Zeroizing::new(key),
-        };
+        if key.len() != 32 {
+            return Err(RecoveryError::Config("KEK must be 32 bytes".into()));
+        }
+        let mut arr = Zeroizing::new([0u8; 32]);
+        arr.copy_from_slice(&key);
+        let this = Self { key_id, key: arr };
         let mut nonce = [0u8; 12];
         rand::rngs::OsRng.fill_bytes(&mut nonce);
         let ct = this
@@ -709,10 +819,11 @@ impl TombstoneJournal {
     }
 
     /// Append and `fsync` the tombstone BEFORE wiping SQLite ciphertext.
-    fn record_and_fsync(&mut self, did: &str, vid: &[u8; 16], deleted_at: &str) -> Result<()> {
+    /// Returns the recorded `deleted_at` timestamp (existing if already tombstoned).
+    fn record_and_fsync(&mut self, did: &str, vid: &[u8; 16], deleted_at: &str) -> Result<String> {
         let key = (did.to_owned(), *vid);
-        if self.entries.contains_key(&key) {
-            return Ok(());
+        if let Some(existing) = self.entries.get(&key) {
+            return Ok(existing.clone());
         }
         let body = format!(
             "del|{}|{}|{}",
@@ -726,7 +837,7 @@ impl TombstoneJournal {
         self.file.sync_all()?;
         self.entries.insert(key, deleted_at.to_owned());
         *self.counts_by_did.entry(did.to_owned()).or_insert(0) += 1;
-        Ok(())
+        Ok(deleted_at.to_owned())
     }
 }
 
@@ -894,8 +1005,16 @@ impl RateLimiter {
 
 pub struct RecoveryConfig {
     pub service_did: String,
+    /// Optional explicit `https://` public endpoint override when different from the `did:web` origin.
+    pub service_endpoint: Option<String>,
     pub db_path: Option<PathBuf>,
     pub tombstone_path: PathBuf,
+    /// 32-byte Ed25519 signing seed, zeroized in memory after constructing the signing key.
+    pub ed_signing_seed: Zeroizing<[u8; 32]>,
+    /// 32-byte X25519 KEM static secret, zeroized in memory after constructing the KEM secret.
+    pub kem_secret: Zeroizing<[u8; 32]>,
+    /// When `true`, scrubs and drops any legacy `recovery_config` plaintext key rows and vacuums the DB.
+    pub scrub_legacy_keys: bool,
     pub kek_id: String,
     pub kek_bytes: Zeroizing<Vec<u8>>,
     pub max_bad_attempts: u32,
@@ -923,7 +1042,7 @@ pub struct RecoveryState {
     tombstones: Mutex<TombstoneJournal>,
     max_tombstones_per_did: usize,
     max_tombstones_total: usize,
-    db: Mutex<Connection>,
+    db: db::DbPool,
     limiter: Mutex<RateLimiter>,
     trusted_proxies: Vec<IpCidr>,
     caller_auth: CallerAuth,
@@ -931,139 +1050,158 @@ pub struct RecoveryState {
 
 impl RecoveryState {
     pub fn open(config: RecoveryConfig) -> Result<Arc<Self>> {
-        validate_did(&config.service_did, "service_did")?;
-        let crypto = RecoveryCrypto::new(config.kek_id, config.kek_bytes.to_vec())?;
-        let mut journal = TombstoneJournal::open(&config.tombstone_path, crypto.journal_key())?;
+        let RecoveryConfig {
+            service_did,
+            service_endpoint,
+            db_path,
+            tombstone_path,
+            ed_signing_seed,
+            kem_secret: kem_secret_bytes,
+            scrub_legacy_keys,
+            kek_id,
+            kek_bytes,
+            max_bad_attempts,
+            lockout_secs,
+            rate_limiter_max_entries,
+            trusted_proxies,
+            max_tombstones_per_did,
+            max_tombstones_total,
+            key_resolver,
+        } = config;
+        validate_did(&service_did, "service_did")?;
+        let resolved_endpoint =
+            resolve_service_endpoint(&service_did, service_endpoint.as_deref())?;
+        let crypto = RecoveryCrypto::new(kek_id, kek_bytes.to_vec())?;
+        drop(kek_bytes);
+        let journal = TombstoneJournal::open(&tombstone_path, crypto.journal_key())?;
 
-        let conn = match config.db_path.as_deref() {
-            Some(path) if path != Path::new(":memory:") => {
-                if let Some(parent) = path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    std::fs::create_dir_all(parent)?;
-                }
-                Connection::open(path)?
-            }
-            _ => Connection::open_in_memory()?,
-        };
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "FULL")?;
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS recovery_config (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                ed_seed BLOB NOT NULL,
-                kem_secret BLOB NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS recovery_shares (
-                did TEXT NOT NULL,
-                vdevice_id BLOB NOT NULL,
-                mechanism TEXT NOT NULL,
-                fetch_verifier BLOB NOT NULL,
-                kek_key_id TEXT NOT NULL,
-                nonce BLOB NOT NULL,
-                encrypted_share BLOB NOT NULL,
-                created_at TEXT NOT NULL,
-                last_fetched_at TEXT,
-                fetch_count INTEGER NOT NULL DEFAULT 0,
-                verify_count INTEGER NOT NULL DEFAULT 0,
-                last_verified_at TEXT,
-                PRIMARY KEY (did, vdevice_id)
-            );",
-        )?;
-
-        // `CREATE TABLE IF NOT EXISTS` leaves an older table as it was, so add what it lacks.
-        for (column, definition) in [
-            ("verify_count", "INTEGER NOT NULL DEFAULT 0"),
-            ("last_verified_at", "TEXT"),
-        ] {
-            let exists: bool = conn.query_row(
-                "SELECT EXISTS (SELECT 1 FROM pragma_table_info('recovery_shares') WHERE name = ?1)",
-                params![column],
-                |row| row.get(0),
-            )?;
-            if !exists {
-                conn.execute_batch(&format!(
-                    "ALTER TABLE recovery_shares ADD COLUMN {column} {definition}"
-                ))?;
-            }
+        if let Some(path) = db_path.as_deref()
+            && path != Path::new(":memory:")
+        {
+            prepare_sqlite_file(path)?;
         }
 
-        // Replay every external tombstone onto SQLite BEFORE serving any route.
-        for (did, vid) in journal.entries.keys() {
-            conn.execute(
-                "DELETE FROM recovery_shares WHERE did = ?1 AND vdevice_id = ?2",
-                params![did, vid.as_slice()],
-            )?;
-        }
-        // Fail startup if SQLite contains shares encrypted under a different KEK key_id.
-        let bad_kek: Option<String> = conn
-            .query_row(
-                "SELECT kek_key_id FROM recovery_shares WHERE kek_key_id <> ?1 LIMIT 1",
-                params![crypto.key_id()],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(other_id) = bad_kek {
-            return Err(RecoveryError::Config(format!(
-                "database contains shares encrypted with mismatched kek_key_id '{other_id}'"
-            )));
-        }
-        let _ = &mut journal;
-
-        let keys_row: Option<(Vec<u8>, Vec<u8>)> = conn
-            .query_row(
-                "SELECT ed_seed, kem_secret FROM recovery_config WHERE id = 1",
+        let db = db::DbPool::open(db_path.as_deref(), |conn| {
+            let legacy_table_exists: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'recovery_config')",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        let (ed_seed, kem_bytes): ([u8; 32], [u8; 32]) = if let Some((ed, kem)) = keys_row {
-            (
-                ed.try_into().map_err(|_| RecoveryError::internal())?,
-                kem.try_into().map_err(|_| RecoveryError::internal())?,
-            )
-        } else {
-            let mut ed = [0u8; 32];
-            let mut kem = [0u8; 32];
-            rand::rngs::OsRng.fill_bytes(&mut ed);
-            rand::rngs::OsRng.fill_bytes(&mut kem);
-            conn.execute(
-                "INSERT INTO recovery_config (id, ed_seed, kem_secret) VALUES (1, ?1, ?2)",
-                params![ed.as_slice(), kem.as_slice()],
+                |row| row.get(0),
             )?;
-            (ed, kem)
-        };
+            if legacy_table_exists {
+                let legacy_rows: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM recovery_config", [], |row| row.get(0))?;
+                if legacy_rows > 0 {
+                    if !scrub_legacy_keys {
+                        return Err(RecoveryError::Config(
+                            "legacy plaintext private keys found in recovery_config table; migrate keys to 0600 key files and restart with LABYRINTH_RECOVERY_SCRUB_LEGACY_KEYS=1 (or scrub_legacy_keys = true) to scrub legacy rows".into(),
+                        ));
+                    }
+                    conn.execute_batch(
+                        "PRAGMA secure_delete = ON;
+                         DELETE FROM recovery_config;
+                         DROP TABLE recovery_config;
+                         VACUUM;
+                         PRAGMA wal_checkpoint(TRUNCATE);",
+                    )?;
+                } else {
+                    conn.execute_batch("DROP TABLE recovery_config;")?;
+                }
+            }
 
-        let ed_signing_key = SigningKey::from_bytes(&ed_seed);
-        let kem_secret = X25519StaticSecret::from(kem_bytes);
-        let default_endpoint = config
-            .service_did
-            .strip_prefix("did:web:")
-            .map(|h| format!("https://{}", h.replace(':', "/")))
-            .unwrap_or_else(|| "http://127.0.0.1".to_owned());
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS recovery_shares (
+                    did TEXT NOT NULL,
+                    vdevice_id BLOB NOT NULL,
+                    mechanism TEXT NOT NULL,
+                    fetch_verifier BLOB NOT NULL,
+                    kek_key_id TEXT NOT NULL,
+                    nonce BLOB NOT NULL,
+                    encrypted_share BLOB NOT NULL,
+                    created_at TEXT NOT NULL,
+                    last_fetched_at TEXT,
+                    fetch_count INTEGER NOT NULL DEFAULT 0,
+                    verify_count INTEGER NOT NULL DEFAULT 0,
+                    last_verified_at TEXT,
+                    PRIMARY KEY (did, vdevice_id)
+                );",
+            )?;
 
-        let ed_key_id = format!("{}#labyrinth-recovery-1", config.service_did);
-        let kem_key_id = format!("{}#labyrinth_recovery_kem", config.service_did);
+            // `CREATE TABLE IF NOT EXISTS` leaves an older table as it was, so add what it lacks.
+            for (column, definition) in [
+                ("verify_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("last_verified_at", "TEXT"),
+            ] {
+                let exists: bool = conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM pragma_table_info('recovery_shares') WHERE name = ?1)",
+                    params![column],
+                    |row| row.get(0),
+                )?;
+                if !exists {
+                    conn.execute_batch(&format!(
+                        "ALTER TABLE recovery_shares ADD COLUMN {column} {definition}"
+                    ))?;
+                }
+            }
+
+            // Replay every external tombstone onto SQLite in a single transaction BEFORE serving
+            // any route.
+            if !journal.entries.is_empty() {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                {
+                    let mut stmt = tx.prepare_cached(
+                        "DELETE FROM recovery_shares WHERE did = ?1 AND vdevice_id = ?2",
+                    )?;
+                    for (did, vid) in journal.entries.keys() {
+                        stmt.execute(params![did, vid.as_slice()])?;
+                    }
+                }
+                tx.commit()?;
+            }
+
+            // Fail startup if SQLite contains shares encrypted under a different KEK key_id.
+            let bad_kek: Option<String> = conn
+                .query_row(
+                    "SELECT kek_key_id FROM recovery_shares WHERE kek_key_id <> ?1 LIMIT 1",
+                    params![crypto.key_id()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(other_id) = bad_kek {
+                return Err(RecoveryError::Config(format!(
+                    "database contains shares encrypted with mismatched kek_key_id '{other_id}'"
+                )));
+            }
+
+            Ok(())
+        })?;
+
+        let ed_signing_key = SigningKey::from_bytes(&ed_signing_seed);
+        let kem_secret = X25519StaticSecret::from(*kem_secret_bytes);
+        drop(ed_signing_seed);
+        drop(kem_secret_bytes);
+
+        let ed_key_id = format!("{service_did}#labyrinth-recovery-1");
+        let kem_key_id = format!("{service_did}#labyrinth_recovery_kem");
 
         Ok(Arc::new(Self {
-            caller_auth: CallerAuth::new(&config.service_did, SERVICE_ID, config.key_resolver),
-            service_did: config.service_did,
+            caller_auth: CallerAuth::new(&service_did, SERVICE_ID, key_resolver),
+            service_did,
             ed_key_id,
             kem_key_id,
             ed_signing_key,
             kem_secret,
-            service_endpoint: Mutex::new(default_endpoint),
+            service_endpoint: Mutex::new(resolved_endpoint),
             crypto,
             tombstones: Mutex::new(journal),
-            max_tombstones_per_did: config.max_tombstones_per_did,
-            max_tombstones_total: config.max_tombstones_total,
-            db: Mutex::new(conn),
+            max_tombstones_per_did,
+            max_tombstones_total,
+            db,
             limiter: Mutex::new(RateLimiter::new(
-                config.max_bad_attempts,
-                Duration::from_secs(config.lockout_secs.max(1)),
-                config.rate_limiter_max_entries,
+                max_bad_attempts,
+                Duration::from_secs(lockout_secs.max(1)),
+                rate_limiter_max_entries,
             )),
-            trusted_proxies: config.trusted_proxies,
+            trusted_proxies,
         }))
     }
 
@@ -1079,8 +1217,14 @@ impl RecoveryState {
         self.ed_signing_key.verifying_key()
     }
 
-    pub fn set_service_endpoint(&self, url: impl Into<String>) {
-        *self.service_endpoint.lock().expect("endpoint lock") = url.into();
+    pub fn set_service_endpoint(&self, url: impl Into<String>) -> Result<()> {
+        let validated = validate_https_endpoint(&url.into())?;
+        *self.service_endpoint.lock().expect("endpoint lock") = validated;
+        Ok(())
+    }
+
+    fn set_ephemeral_service_endpoint(&self, url: String) {
+        *self.service_endpoint.lock().expect("endpoint lock") = url;
     }
 }
 
@@ -1130,10 +1274,18 @@ impl RecoveryServer {
         kek_bytes: Vec<u8>,
         key_resolver: Arc<dyn ServiceAuthKeyResolver>,
     ) -> Result<Self> {
+        let mut ed_signing_seed = Zeroizing::new([0u8; 32]);
+        let mut kem_secret = Zeroizing::new([0u8; 32]);
+        rand::rngs::OsRng.fill_bytes(&mut *ed_signing_seed);
+        rand::rngs::OsRng.fill_bytes(&mut *kem_secret);
         let config = RecoveryConfig {
             service_did: service_did.into(),
+            service_endpoint: None,
             db_path: db_path_or_mem.map(Path::to_path_buf),
             tombstone_path: tombstone_path.as_ref().to_path_buf(),
+            ed_signing_seed,
+            kem_secret,
+            scrub_legacy_keys: false,
             kek_id: kek_id.into(),
             kek_bytes: Zeroizing::new(kek_bytes),
             max_bad_attempts: MAX_BAD_ATTEMPTS,
@@ -1145,14 +1297,32 @@ impl RecoveryServer {
             key_resolver,
         };
         let state = RecoveryState::open(config)?;
-        Self::serve_on("127.0.0.1:0", state).await
+        Self::serve_on_inner("127.0.0.1:0", state, true).await
     }
 
+    /// Start a server bound to `bind_addr` with an already-initialized [`RecoveryState`].
+    /// Preserves the configured HTTPS `service_endpoint` on `state`.
     pub async fn serve_on(bind_addr: &str, state: Arc<RecoveryState>) -> Result<Self> {
+        let current_endpoint = state
+            .service_endpoint
+            .lock()
+            .expect("endpoint lock")
+            .clone();
+        validate_https_endpoint(&current_endpoint)?;
+        Self::serve_on_inner(bind_addr, state, false).await
+    }
+
+    async fn serve_on_inner(
+        bind_addr: &str,
+        state: Arc<RecoveryState>,
+        advertise_loopback_endpoint: bool,
+    ) -> Result<Self> {
         let listener = tokio::net::TcpListener::bind(bind_addr).await?;
         let addr = listener.local_addr()?;
         let base_url = format!("http://{addr}");
-        state.set_service_endpoint(base_url.clone());
+        if advertise_loopback_endpoint {
+            state.set_ephemeral_service_endpoint(base_url.clone());
+        }
         let app = router(Arc::clone(&state));
         let (tx, rx) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
@@ -1390,7 +1560,22 @@ async fn put_recovery_share(
 
     refuse_tombstoned(&state, &did, &vid)?;
 
-    let created_at = store_share(&state, &did, &vid, &share, &verifier, &input.mechanism)?;
+    let state_for_write = Arc::clone(&state);
+    let mechanism = input.mechanism;
+    let created_at = state
+        .db
+        .write(move |conn| {
+            store_share_with_conn(
+                &state_for_write,
+                conn,
+                &did,
+                &vid,
+                &share,
+                &verifier,
+                &mechanism,
+            )
+        })
+        .await?;
     Ok(Json(json!({
         "vdeviceId": AtBytes(vid.to_vec()),
         "createdAt": created_at,
@@ -1434,10 +1619,11 @@ fn refuse_tombstoned(state: &RecoveryState, did: &str, vid: &[u8; 16]) -> Result
     Ok(())
 }
 
-/// Encrypts and inserts one share, returning its creation time. Storing the same share again
-/// returns the original time.
-fn store_share(
+/// Encrypts and inserts one share on the supplied writer connection, returning its creation time.
+/// Storing the same share again returns the original time.
+fn store_share_with_conn(
     state: &RecoveryState,
+    conn: &mut Connection,
     did: &str,
     vid: &[u8; 16],
     share: &[u8; 32],
@@ -1447,10 +1633,10 @@ fn store_share(
     let (kek_id, nonce, ciphertext) = state.crypto.encrypt_share(did, vid, share)?;
     let now = now_rfc3339();
 
-    let mut conn = state.db.lock().map_err(|_| RecoveryError::internal())?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    // A delete may have finished since the caller's early check. Deletes write their tombstone
-    // while holding the database lock, so none can appear between this check and the insert.
+    // A delete may have finished since the caller's early check. Because deletes write and fsync
+    // their tombstone before executing SQLite DELETE, checking tombstones inside the immediate
+    // transaction prevents resurrecting a deleted share.
     refuse_tombstoned(state, did, vid)?;
     struct ExistingShareRow {
         verifier: Vec<u8>,
@@ -1539,6 +1725,19 @@ fn store_share(
     Ok(now)
 }
 
+#[cfg(test)]
+fn store_share(
+    state: &RecoveryState,
+    did: &str,
+    vid: &[u8; 16],
+    share: &[u8; 32],
+    verifier: &[u8; 32],
+    mechanism: &str,
+) -> Result<String> {
+    let mut conn = state.db.writer_lock();
+    store_share_with_conn(state, &mut conn, did, vid, share, verifier, mechanism)
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct GetShareIn {
@@ -1568,7 +1767,7 @@ async fn get_recovery_share(
     let token = Zeroizing::new(fixed::<32>(&input.fetch_token.0, "fetchToken")?);
     validate_recovery_recipient_public_key(&input.recipient_public_key.0)
         .map_err(|e| RecoveryError::invalid(format!("invalid recipientPublicKey: {e}")))?;
-    let recipient_key = input.recipient_public_key.0.as_slice();
+    let recipient_key = input.recipient_public_key.0;
     if input
         .purpose
         .as_deref()
@@ -1598,35 +1797,38 @@ async fn get_recovery_share(
         }
     }
 
-    let mut conn = state.db.lock().map_err(|_| RecoveryError::internal())?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     struct StoredShareRow {
         verifier: Vec<u8>,
         kek_key_id: String,
         nonce: Vec<u8>,
         ciphertext: Vec<u8>,
     }
-    let row: Option<StoredShareRow> = tx
-        .query_row(
-            "SELECT fetch_verifier, kek_key_id, nonce, encrypted_share
-             FROM recovery_shares WHERE did = ?1 AND vdevice_id = ?2",
-            params![&did, vid.as_slice()],
-            |row| {
-                Ok(StoredShareRow {
-                    verifier: row.get(0)?,
-                    kek_key_id: row.get(1)?,
-                    nonce: row.get(2)?,
-                    ciphertext: row.get(3)?,
-                })
-            },
-        )
-        .optional()?;
+    let did_for_read = did.clone();
+    let row: Option<StoredShareRow> = state
+        .db
+        .read(move |conn| {
+            conn.query_row(
+                "SELECT fetch_verifier, kek_key_id, nonce, encrypted_share
+                 FROM recovery_shares WHERE did = ?1 AND vdevice_id = ?2",
+                params![&did_for_read, vid.as_slice()],
+                |row| {
+                    Ok(StoredShareRow {
+                        verifier: row.get(0)?,
+                        kek_key_id: row.get(1)?,
+                        nonce: row.get(2)?,
+                        ciphertext: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+        .await?;
     let supplied = fetch_verifier(&did, &vid, &token);
     let matched = row
         .as_ref()
         .is_some_and(|r| verifier_matches(&r.verifier, &supplied));
     if !matched {
-        tx.commit()?;
         let mut limiter = state
             .limiter
             .lock()
@@ -1635,27 +1837,58 @@ async fn get_recovery_share(
         return Err(RecoveryError::unavailable());
     }
 
+    // Run AES-GCM decryption and hybrid PQ HPKE sealing off the SQLite lock in spawn_blocking.
     let matched_row = row.expect("matched row");
-    let share = state.crypto.decrypt_share(
-        &did,
-        &vid,
-        &matched_row.kek_key_id,
-        &matched_row.nonce,
-        &matched_row.ciphertext,
-    )?;
-    let (enc, sealed) = seal_to_ephemeral_key(&did, &vid, recipient_key, &share)?;
+    let state_for_crypto = Arc::clone(&state);
+    let did_for_crypto = did.clone();
+    let (enc, sealed) = tokio::task::spawn_blocking(move || {
+        let share = state_for_crypto.crypto.decrypt_share(
+            &did_for_crypto,
+            &vid,
+            &matched_row.kek_key_id,
+            &matched_row.nonce,
+            &matched_row.ciphertext,
+        )?;
+        seal_to_ephemeral_key(&did_for_crypto, &vid, &recipient_key, &share)
+    })
+    .await
+    .map_err(|_| RecoveryError::internal())??;
 
+    // Update fetch/verify counters under a short immediate write transaction, re-checking
+    // tombstones and row presence so a concurrent delete cannot be bypassed.
     let now = now_rfc3339();
-    // Both purposes release the share, so both must show in the owner's list.
-    let count_fetch = if input.purpose.as_deref() == Some("verify") {
-        "UPDATE recovery_shares SET verify_count = verify_count + 1, last_verified_at = ?3
-         WHERE did = ?1 AND vdevice_id = ?2"
-    } else {
-        "UPDATE recovery_shares SET fetch_count = fetch_count + 1, last_fetched_at = ?3
-         WHERE did = ?1 AND vdevice_id = ?2"
-    };
-    tx.execute(count_fetch, params![&did, vid.as_slice(), &now])?;
-    tx.commit()?;
+    let is_verify = input.purpose.as_deref() == Some("verify");
+    let state_for_write = Arc::clone(&state);
+    let did_for_write = did.clone();
+    state
+        .db
+        .write(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            {
+                let tombstones = state_for_write
+                    .tombstones
+                    .lock()
+                    .map_err(|_| RecoveryError::internal())?;
+                if tombstones.contains(&did_for_write, &vid) {
+                    return Err(RecoveryError::unavailable());
+                }
+            }
+            // Both purposes release the share, so both must show in the owner's list.
+            let count_fetch = if is_verify {
+                "UPDATE recovery_shares SET verify_count = verify_count + 1, last_verified_at = ?3
+                 WHERE did = ?1 AND vdevice_id = ?2"
+            } else {
+                "UPDATE recovery_shares SET fetch_count = fetch_count + 1, last_fetched_at = ?3
+                 WHERE did = ?1 AND vdevice_id = ?2"
+            };
+            let updated = tx.execute(count_fetch, params![&did_for_write, vid.as_slice(), &now])?;
+            if updated == 0 {
+                return Err(RecoveryError::unavailable());
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await?;
 
     // Re-check tombstone under lock before returning decrypted/sealed share.
     {
@@ -1718,46 +1951,72 @@ async fn delete_recovery_share(
         }
     }
 
-    let conn = state.db.lock().map_err(|_| RecoveryError::internal())?;
-    let exists: Option<i64> = conn
-        .query_row(
-            "SELECT 1 FROM recovery_shares WHERE did = ?1 AND vdevice_id = ?2",
-            params![&did, vid.as_slice()],
-            |row| row.get(0),
-        )
-        .optional()?;
+    let did_for_read = did.clone();
+    let exists: Option<i64> = state
+        .db
+        .read(move |conn| {
+            conn.query_row(
+                "SELECT 1 FROM recovery_shares WHERE did = ?1 AND vdevice_id = ?2",
+                params![&did_for_read, vid.as_slice()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+        .await?;
     if exists.is_none() {
+        // Re-check tombstone in case a concurrent delete just completed.
+        let tombstones = state
+            .tombstones
+            .lock()
+            .map_err(|_| RecoveryError::internal())?;
+        if let Some(deleted_at) = tombstones.get(&did, &vid) {
+            return Ok(Json(json!({
+                "vdeviceId": AtBytes(vid.to_vec()),
+                "deletedAt": deleted_at,
+            })));
+        }
         return Err(RecoveryError::not_found(
             "RecoveryShareNotFound",
             "recovery share not found",
         ));
     }
 
+    // Critical ordering: fsync external tombstone file inside spawn_blocking outside any SQLite
+    // lock strictly BEFORE wiping SQLite ciphertext!
     let deleted_at = now_rfc3339();
-    // Critical ordering: fsync external tombstone file BEFORE wiping SQLite ciphertext!
-    {
-        let mut tombstones = state
+    let state_for_fsync = Arc::clone(&state);
+    let did_for_fsync = did.clone();
+    let deleted_at = tokio::task::spawn_blocking(move || {
+        let mut tombstones = state_for_fsync
             .tombstones
             .lock()
             .map_err(|_| RecoveryError::internal())?;
-        if let Some(existing_deleted_at) = tombstones.get(&did, &vid) {
-            return Ok(Json(json!({
-                "vdeviceId": AtBytes(vid.to_vec()),
-                "deletedAt": existing_deleted_at,
-            })));
+        if let Some(existing_deleted_at) = tombstones.get(&did_for_fsync, &vid) {
+            return Ok(existing_deleted_at.to_owned());
         }
         check_tombstone_quota(
             &tombstones,
-            &did,
-            state.max_tombstones_per_did,
-            state.max_tombstones_total,
+            &did_for_fsync,
+            state_for_fsync.max_tombstones_per_did,
+            state_for_fsync.max_tombstones_total,
         )?;
-        tombstones.record_and_fsync(&did, &vid, &deleted_at)?;
-    }
-    conn.execute(
-        "DELETE FROM recovery_shares WHERE did = ?1 AND vdevice_id = ?2",
-        params![&did, vid.as_slice()],
-    )?;
+        tombstones.record_and_fsync(&did_for_fsync, &vid, &deleted_at)
+    })
+    .await
+    .map_err(|_| RecoveryError::internal())??;
+
+    let did_for_delete = did.clone();
+    state
+        .db
+        .write(move |conn| {
+            conn.execute(
+                "DELETE FROM recovery_shares WHERE did = ?1 AND vdevice_id = ?2",
+                params![&did_for_delete, vid.as_slice()],
+            )?;
+            Ok(())
+        })
+        .await?;
 
     Ok(Json(json!({
         "vdeviceId": AtBytes(vid.to_vec()),
@@ -1835,20 +2094,6 @@ async fn list_recovery_shares(
         .map(|c| hex::decode(c.trim()).map_err(|_| RecoveryError::invalid("invalid cursor")))
         .transpose()?;
 
-    // Database before tombstones, as in every other route: the opposite order can deadlock.
-    let conn = state.db.lock().map_err(|_| RecoveryError::internal())?;
-    let tombstones = state
-        .tombstones
-        .lock()
-        .map_err(|_| RecoveryError::internal())?;
-    let mut stmt = conn.prepare(
-        "SELECT vdevice_id, mechanism, created_at, fetch_count, last_fetched_at,
-                verify_count, last_verified_at
-         FROM recovery_shares
-         WHERE did = ?1 AND (?2 IS NULL OR vdevice_id > ?2)
-         ORDER BY vdevice_id ASC
-         LIMIT ?3",
-    )?;
     struct ListShareRow {
         vid: Vec<u8>,
         mechanism: String,
@@ -1858,22 +2103,44 @@ async fn list_recovery_shares(
         verify_count: i64,
         last_verified_at: Option<String>,
     }
-    let rows: Vec<ListShareRow> = stmt
-        .query_map(
-            params![&did, cursor_vid.as_deref(), (limit + 1) as i64],
-            |row| {
-                Ok(ListShareRow {
-                    vid: row.get(0)?,
-                    mechanism: row.get(1)?,
-                    created_at: row.get(2)?,
-                    fetch_count: row.get(3)?,
-                    last_fetched_at: row.get(4)?,
-                    verify_count: row.get(5)?,
-                    last_verified_at: row.get(6)?,
-                })
-            },
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let did_for_read = did.clone();
+    let rows: Vec<ListShareRow> = state
+        .db
+        .read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT vdevice_id, mechanism, created_at, fetch_count, last_fetched_at,
+                        verify_count, last_verified_at
+                 FROM recovery_shares
+                 WHERE did = ?1 AND (?2 IS NULL OR vdevice_id > ?2)
+                 ORDER BY vdevice_id ASC
+                 LIMIT ?3",
+            )?;
+            let rows = stmt
+                .query_map(
+                    params![&did_for_read, cursor_vid.as_deref(), (limit + 1) as i64],
+                    |row| {
+                        Ok(ListShareRow {
+                            vid: row.get(0)?,
+                            mechanism: row.get(1)?,
+                            created_at: row.get(2)?,
+                            fetch_count: row.get(3)?,
+                            last_fetched_at: row.get(4)?,
+                            verify_count: row.get(5)?,
+                            last_verified_at: row.get(6)?,
+                        })
+                    },
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await?;
+
+    // Acquire tombstones only AFTER releasing the database connection so list never holds
+    // tombstones while waiting for SQLite.
+    let tombstones = state
+        .tombstones
+        .lock()
+        .map_err(|_| RecoveryError::internal())?;
 
     let mut shares = Vec::new();
     let mut next_cursor: Option<String> = None;
@@ -2011,7 +2278,7 @@ mod tests {
         assert_eq!(list_res["shares"].as_array().unwrap().len(), 1);
 
         // Snapshot DB BEFORE deletion to simulate restoring an old SQL backup!
-        drop(server.state().db.lock().unwrap());
+        drop(server.state().db.writer_lock());
         std::fs::copy(&db_path, &backup_db_path).unwrap();
 
         // getRecoveryShare & hybrid-PQ unseal
@@ -2222,7 +2489,7 @@ mod tests {
     async fn list_does_not_hold_tombstones_while_waiting_for_the_database() {
         let fixture = Arc::new(Fixture::new().await);
         let headers = fixture.token(&fixture.victim, LIST_RECOVERY_SHARES);
-        let database = fixture.state.db.lock().unwrap();
+        let database = fixture.state.db.writer_lock();
         let listing = std::thread::spawn({
             let fixture = Arc::clone(&fixture);
             move || {
@@ -2268,8 +2535,7 @@ mod tests {
         let old = Fixture::with_database(Some(&db_path), dir).await;
         old.state
             .db
-            .lock()
-            .unwrap()
+            .writer_lock()
             .execute_batch(
                 "ALTER TABLE recovery_shares DROP COLUMN verify_count;
                  ALTER TABLE recovery_shares DROP COLUMN last_verified_at;",
@@ -2280,6 +2546,585 @@ mod tests {
         let reopened = old.reopen(&db_path).reopen(&db_path);
         reopened.fetch_for("verify").await;
         assert_eq!(reopened.listed_share().await["verifyCount"], 1);
+    }
+
+    #[tokio::test]
+    async fn recovery_pool_configures_wal_full_sync_busy_timeout_and_query_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("recovery-pragmas.db");
+        let fixture = Fixture::with_database(Some(&db_path), dir).await;
+
+        assert!(fixture.state.db.reader_count() >= 4);
+
+        let (writer_mode, writer_sync, writer_timeout): (String, i64, i64) = {
+            let conn = fixture.state.db.writer_lock();
+            (
+                conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                    .unwrap(),
+                conn.query_row("PRAGMA synchronous", [], |r| r.get(0))
+                    .unwrap(),
+                conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+                    .unwrap(),
+            )
+        };
+        assert_eq!(writer_mode.to_ascii_lowercase(), "wal");
+        assert_eq!(writer_sync, 2); // FULL
+        assert_eq!(writer_timeout, 5000);
+
+        let (reader_mode, reader_timeout, query_only, write_rejected) = fixture
+            .state
+            .db
+            .read(|conn| {
+                let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+                let timeout: i64 = conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
+                let qo: i64 = conn.query_row("PRAGMA query_only", [], |r| r.get(0))?;
+                let write_err = conn
+                    .execute(
+                        "DELETE FROM recovery_shares WHERE did = 'did:plc:nobody'",
+                        [],
+                    )
+                    .is_err();
+                Ok((mode, timeout, qo, write_err))
+            })
+            .await
+            .unwrap();
+        assert_eq!(reader_mode.to_ascii_lowercase(), "wal");
+        assert_eq!(reader_timeout, 5000);
+        assert_eq!(query_only, 1);
+        assert!(write_rejected, "reader connection must enforce query_only");
+
+        let mem_fixture = Fixture::new().await;
+        assert_eq!(mem_fixture.state.db.reader_count(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn recovery_parallel_reads_complete_while_write_transaction_is_held_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("recovery-concurrent.db");
+        let fixture = Arc::new(Fixture::with_database(Some(&db_path), dir).await);
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let state_for_writer = Arc::clone(&fixture.state);
+        let writer_thread = std::thread::spawn(move || {
+            let conn = state_for_writer.db.writer_lock();
+            conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            conn.execute_batch("ROLLBACK").unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let fixture = Arc::clone(&fixture);
+            handles.push(tokio::spawn(async move {
+                let headers = fixture.token(&fixture.victim, LIST_RECOVERY_SHARES);
+                let (status, body) = fixture
+                    .send(LIST_RECOVERY_SHARES, None, STORED_VID, &headers)
+                    .await;
+                assert_eq!(status, 200, "{body}");
+                assert_eq!(body["shares"].as_array().unwrap().len(), 1);
+            }));
+        }
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            for handle in handles {
+                handle.await.unwrap();
+            }
+        })
+        .await
+        .expect("parallel reads should not block behind an open write transaction");
+
+        release_tx.send(()).unwrap();
+        writer_thread.join().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn delete_fsyncs_tombstone_before_acquiring_sqlite_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("recovery-tombstone-order.db");
+        let tombstone_path = dir.path().join("tombstones.log");
+        let fixture = Arc::new(Fixture::with_database(Some(&db_path), dir).await);
+        let initial_tombstone_len = std::fs::read_to_string(&tombstone_path).unwrap().len();
+
+        // Hold the SQLite writer connection inside an open BEGIN IMMEDIATE transaction on a
+        // dedicated thread.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let state_for_writer = Arc::clone(&fixture.state);
+        let writer_thread = std::thread::spawn(move || {
+            let conn = state_for_writer.db.writer_lock();
+            conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            conn.execute_batch("ROLLBACK").unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        // Trigger delete_recovery_share while the SQLite writer lock is held.
+        let delete_headers = fixture.token(&fixture.victim, DELETE_RECOVERY_SHARE);
+        let delete_task = tokio::spawn({
+            let fixture = Arc::clone(&fixture);
+            async move {
+                fixture
+                    .send(DELETE_RECOVERY_SHARE, None, STORED_VID, &delete_headers)
+                    .await
+            }
+        });
+
+        // The tombstone MUST be appended and fsynced to disk BEFORE delete_recovery_share can
+        // acquire the SQLite write lock to execute DELETE.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let contents = std::fs::read_to_string(&tombstone_path).unwrap();
+            if contents.len() > initial_tombstone_len && contents.contains(&hex::encode(STORED_VID))
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "tombstone was not fsynced before SQLite write lock release"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // While the write lock is still held:
+        // 1. The SQLite row has NOT been deleted yet (proving DELETE waited for the write lock).
+        let row_still_in_sqlite: i64 = fixture
+            .state
+            .db
+            .read(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM recovery_shares WHERE did = ?1 AND vdevice_id = ?2",
+                    params![VICTIM_DID, STORED_VID.as_slice()],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .await
+            .unwrap();
+        assert_eq!(row_still_in_sqlite, 1);
+
+        // 2. Concurrent getRecoveryShare already sees the tombstone and returns 404.
+        let get_headers = fixture.token(&fixture.victim, GET_RECOVERY_SHARE);
+        let (get_status, _) = fixture
+            .send(GET_RECOVERY_SHARE, None, STORED_VID, &get_headers)
+            .await;
+        assert_eq!(get_status, 404);
+
+        // Release the SQLite writer lock; delete_recovery_share now finishes the SQLite DELETE.
+        release_tx.send(()).unwrap();
+        writer_thread.join().unwrap();
+
+        let (del_status, del_body) = delete_task.await.unwrap();
+        assert_eq!(del_status, 200, "{del_body}");
+
+        let rows_after_delete: i64 = fixture
+            .state
+            .db
+            .read(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM recovery_shares WHERE did = ?1 AND vdevice_id = ?2",
+                    params![VICTIM_DID, STORED_VID.as_slice()],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows_after_delete, 0);
+    }
+
+    #[tokio::test]
+    async fn startup_tombstone_replay_deletes_multiple_rows_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("recovery-replay.db");
+        let fixture = Fixture::with_database(Some(&db_path), dir).await;
+
+        let vids = [[0xA1u8; 16], [0xA2u8; 16], [0xA3u8; 16]];
+        for vid in vids {
+            store_share(
+                &fixture.state,
+                VICTIM_DID,
+                &vid,
+                &[0x55; 32],
+                &[0x66; 32],
+                "code",
+            )
+            .unwrap();
+            fixture
+                .state
+                .tombstones
+                .lock()
+                .unwrap()
+                .record_and_fsync(VICTIM_DID, &vid, "2026-12-22T00:00:00.000Z")
+                .unwrap();
+        }
+
+        // Reopen: startup tombstone replay runs in a single transaction and removes all 3 rows,
+        // leaving STORED_VID intact.
+        let reopened = fixture.reopen(&db_path);
+        let remaining: i64 = reopened
+            .state
+            .db
+            .read(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM recovery_shares", [], |r| r.get(0))
+                    .map_err(Into::into)
+            })
+            .await
+            .unwrap();
+        assert_eq!(remaining, 1);
+    }
+
+    #[tokio::test]
+    async fn serve_on_preserves_did_web_https_endpoint_and_supports_https_override() {
+        let alice = TestCaller::new(ALICE_DID);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+
+        // Default derived did:web HTTPS endpoint preserved when bound to 127.0.0.1.
+        let state = RecoveryState::open(RecoveryConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: None,
+            tombstone_path: dir.path().join("tombstones-1.log"),
+            ed_signing_seed: Zeroizing::new([0x11; 32]),
+            kem_secret: Zeroizing::new([0x22; 32]),
+            scrub_legacy_keys: false,
+            kek_id: "test-kek".to_owned(),
+            kek_bytes: Zeroizing::new(vec![0x5a; 32]),
+            max_bad_attempts: MAX_BAD_ATTEMPTS,
+            lockout_secs: DEFAULT_LOCKOUT_SECS,
+            rate_limiter_max_entries: DEFAULT_RATE_LIMITER_MAX_ENTRIES,
+            trusted_proxies: Vec::new(),
+            max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
+            max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        })
+        .unwrap();
+        let server = RecoveryServer::serve_on("127.0.0.1:0", state)
+            .await
+            .unwrap();
+        let did_doc: Value = client
+            .get(format!("{}/.well-known/did.json", server.base_url()))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            did_doc["service"][0]["serviceEndpoint"],
+            "https://recovery.catbird.blue"
+        );
+        server.shutdown().await;
+
+        // Explicit HTTPS override updates /.well-known/did.json.
+        let override_url = "https://edge.catbird.blue/recovery";
+        let state_override = RecoveryState::open(RecoveryConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: Some(override_url.to_owned()),
+            db_path: None,
+            tombstone_path: dir.path().join("tombstones-2.log"),
+            ed_signing_seed: Zeroizing::new([0x33; 32]),
+            kem_secret: Zeroizing::new([0x44; 32]),
+            scrub_legacy_keys: false,
+            kek_id: "test-kek".to_owned(),
+            kek_bytes: Zeroizing::new(vec![0x5a; 32]),
+            max_bad_attempts: MAX_BAD_ATTEMPTS,
+            lockout_secs: DEFAULT_LOCKOUT_SECS,
+            rate_limiter_max_entries: DEFAULT_RATE_LIMITER_MAX_ENTRIES,
+            trusted_proxies: Vec::new(),
+            max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
+            max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        })
+        .unwrap();
+        let server_override = RecoveryServer::serve_on("127.0.0.1:0", state_override)
+            .await
+            .unwrap();
+        let did_doc_override: Value = client
+            .get(format!(
+                "{}/.well-known/did.json",
+                server_override.base_url()
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            did_doc_override["service"][0]["serviceEndpoint"],
+            override_url
+        );
+        server_override.shutdown().await;
+
+        // HTTP override fails startup.
+        let err = RecoveryState::open(RecoveryConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: Some("http://127.0.0.1:8082".to_owned()),
+            db_path: None,
+            tombstone_path: dir.path().join("tombstones-3.log"),
+            ed_signing_seed: Zeroizing::new([0x55; 32]),
+            kem_secret: Zeroizing::new([0x66; 32]),
+            scrub_legacy_keys: false,
+            kek_id: "test-kek".to_owned(),
+            kek_bytes: Zeroizing::new(vec![0x5a; 32]),
+            max_bad_attempts: MAX_BAD_ATTEMPTS,
+            lockout_secs: DEFAULT_LOCKOUT_SECS,
+            rate_limiter_max_entries: DEFAULT_RATE_LIMITER_MAX_ENTRIES,
+            trusted_proxies: Vec::new(),
+            max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
+            max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        });
+        assert!(matches!(err, Err(RecoveryError::Config(_))));
+
+        // Ephemeral helper still advertises its loopback http:// URL.
+        let eph = RecoveryServer::start_ephemeral(
+            SERVICE_DID,
+            None,
+            dir.path().join("tombstones-4.log"),
+            TestCaller::key_resolver(&[&alice]),
+        )
+        .await
+        .unwrap();
+        let eph_doc: Value = client
+            .get(format!("{}/.well-known/did.json", eph.base_url()))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(eph_doc["service"][0]["serviceEndpoint"], eph.base_url());
+        eph.shutdown().await;
+    }
+
+    #[test]
+    fn fresh_sqlite_db_contains_no_private_key_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("recovery.db");
+        let ed_seed: [u8; 32] = *b"RECOVERY-ED-SEED-DO-NOT-PERSIST!";
+        let kem_secret: [u8; 32] = *b"RECOVERY-KEM-KEY-DO-NOT-PERSIST!";
+        let alice = TestCaller::new(ALICE_DID);
+
+        let state = RecoveryState::open(RecoveryConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: Some(db_path.clone()),
+            tombstone_path: dir.path().join("tombstones.log"),
+            ed_signing_seed: Zeroizing::new(ed_seed),
+            kem_secret: Zeroizing::new(kem_secret),
+            scrub_legacy_keys: false,
+            kek_id: "test-kek".to_owned(),
+            kek_bytes: Zeroizing::new(vec![0x5a; 32]),
+            max_bad_attempts: MAX_BAD_ATTEMPTS,
+            lockout_secs: DEFAULT_LOCKOUT_SECS,
+            rate_limiter_max_entries: DEFAULT_RATE_LIMITER_MAX_ENTRIES,
+            trusted_proxies: Vec::new(),
+            max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
+            max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        })
+        .unwrap();
+        {
+            let conn = state.db.writer_lock();
+            let has_config_table: bool = conn
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'recovery_config')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(!has_config_table);
+        }
+        drop(state);
+
+        let raw = std::fs::read(&db_path).unwrap();
+        assert!(
+            !raw.windows(ed_seed.len()).any(|w| w == ed_seed),
+            "Ed25519 seed bytes must never appear in SQLite database file"
+        );
+        assert!(
+            !raw.windows(kem_secret.len()).any(|w| w == kem_secret),
+            "X25519 KEM secret bytes must never appear in SQLite database file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_0600_enforced_for_key_files_and_sqlite_db() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ed_key_path = dir.path().join("recovery-ed.key");
+        let kem_key_path = dir.path().join("recovery-kem.key");
+        let ed_seed = [0xaa_u8; 32];
+        let kem_secret = [0xbb_u8; 32];
+        std::fs::write(&ed_key_path, ed_seed).unwrap();
+        std::fs::write(&kem_key_path, format!("{}\n", hex::encode(kem_secret))).unwrap();
+
+        // 0644 key file must be rejected.
+        std::fs::set_permissions(&ed_key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            load_key_file(&ed_key_path, "signing key file"),
+            Err(RecoveryError::Config(_))
+        ));
+
+        // 0600 key files (raw 32 bytes and 64-char hex) succeed.
+        std::fs::set_permissions(&ed_key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&kem_key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            *load_key_file(&ed_key_path, "signing key file").unwrap(),
+            ed_seed
+        );
+        assert_eq!(
+            *load_key_file(&kem_key_path, "KEM key file").unwrap(),
+            kem_secret
+        );
+
+        // 0644 SQLite database file must be rejected.
+        let db_path = dir.path().join("recovery.db");
+        let conn = Connection::open(&db_path).unwrap();
+        drop(conn);
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let alice = TestCaller::new(ALICE_DID);
+        let err = RecoveryState::open(RecoveryConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: Some(db_path.clone()),
+            tombstone_path: dir.path().join("tombstones.log"),
+            ed_signing_seed: Zeroizing::new(ed_seed),
+            kem_secret: Zeroizing::new(kem_secret),
+            scrub_legacy_keys: false,
+            kek_id: "test-kek".to_owned(),
+            kek_bytes: Zeroizing::new(vec![0x5a; 32]),
+            max_bad_attempts: MAX_BAD_ATTEMPTS,
+            lockout_secs: DEFAULT_LOCKOUT_SECS,
+            rate_limiter_max_entries: DEFAULT_RATE_LIMITER_MAX_ENTRIES,
+            trusted_proxies: Vec::new(),
+            max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
+            max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        });
+        assert!(matches!(err, Err(RecoveryError::Config(_))));
+
+        // Tightening DB file to 0600 allows startup.
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        RecoveryState::open(RecoveryConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: Some(db_path),
+            tombstone_path: dir.path().join("tombstones.log"),
+            ed_signing_seed: Zeroizing::new(ed_seed),
+            kem_secret: Zeroizing::new(kem_secret),
+            scrub_legacy_keys: false,
+            kek_id: "test-kek".to_owned(),
+            kek_bytes: Zeroizing::new(vec![0x5a; 32]),
+            max_bad_attempts: MAX_BAD_ATTEMPTS,
+            lockout_secs: DEFAULT_LOCKOUT_SECS,
+            rate_limiter_max_entries: DEFAULT_RATE_LIMITER_MAX_ENTRIES,
+            trusted_proxies: Vec::new(),
+            max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
+            max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn legacy_recovery_config_fails_closed_until_scrubbed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy-recovery.db");
+        let tombstone_path = dir.path().join("tombstones.log");
+        let legacy_ed: [u8; 32] = *b"LEGACY-RECOVERY-ED-PLAINTEXT-001";
+        let legacy_kem: [u8; 32] = *b"LEGACY-RECOVERY-KEM-PLAINTEXT-01";
+
+        prepare_sqlite_file(&db_path).unwrap();
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE recovery_config (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    ed_seed BLOB NOT NULL,
+                    kem_secret BLOB NOT NULL
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO recovery_config (id, ed_seed, kem_secret) VALUES (1, ?1, ?2)",
+                params![legacy_ed.as_slice(), legacy_kem.as_slice()],
+            )
+            .unwrap();
+        }
+
+        let alice = TestCaller::new(ALICE_DID);
+        // Default open fails closed.
+        let err = RecoveryState::open(RecoveryConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: Some(db_path.clone()),
+            tombstone_path: tombstone_path.clone(),
+            ed_signing_seed: Zeroizing::new([0x55; 32]),
+            kem_secret: Zeroizing::new([0x66; 32]),
+            scrub_legacy_keys: false,
+            kek_id: "test-kek".to_owned(),
+            kek_bytes: Zeroizing::new(vec![0x5a; 32]),
+            max_bad_attempts: MAX_BAD_ATTEMPTS,
+            lockout_secs: DEFAULT_LOCKOUT_SECS,
+            rate_limiter_max_entries: DEFAULT_RATE_LIMITER_MAX_ENTRIES,
+            trusted_proxies: Vec::new(),
+            max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
+            max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        });
+        assert!(matches!(err, Err(RecoveryError::Config(_))));
+
+        // Opening with scrub_legacy_keys = true removes the table and vacuums key bytes.
+        let state = RecoveryState::open(RecoveryConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: Some(db_path.clone()),
+            tombstone_path,
+            ed_signing_seed: Zeroizing::new([0x55; 32]),
+            kem_secret: Zeroizing::new([0x66; 32]),
+            scrub_legacy_keys: true,
+            kek_id: "test-kek".to_owned(),
+            kek_bytes: Zeroizing::new(vec![0x5a; 32]),
+            max_bad_attempts: MAX_BAD_ATTEMPTS,
+            lockout_secs: DEFAULT_LOCKOUT_SECS,
+            rate_limiter_max_entries: DEFAULT_RATE_LIMITER_MAX_ENTRIES,
+            trusted_proxies: Vec::new(),
+            max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
+            max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        })
+        .unwrap();
+        {
+            let conn = state.db.writer_lock();
+            let has_legacy: bool = conn
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'recovery_config')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(!has_legacy);
+        }
+        drop(state);
+
+        let raw = std::fs::read(&db_path).unwrap();
+        assert!(
+            !raw.windows(legacy_ed.len()).any(|w| w == legacy_ed),
+            "legacy Ed25519 key bytes must be scrubbed from disk after vacuum"
+        );
+        assert!(
+            !raw.windows(legacy_kem.len()).any(|w| w == legacy_kem),
+            "legacy X25519 KEM bytes must be scrubbed from disk after vacuum"
+        );
     }
 
     #[test]
@@ -2525,8 +3370,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = RecoveryState::open(RecoveryConfig {
             service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
             db_path: None,
             tombstone_path: dir.path().join("tombstones.log"),
+            ed_signing_seed: Zeroizing::new([0x11; 32]),
+            kem_secret: Zeroizing::new([0x22; 32]),
+            scrub_legacy_keys: false,
             kek_id: "test-kek".to_owned(),
             kek_bytes: Zeroizing::new(vec![0x5a; 32]),
             max_bad_attempts: MAX_BAD_ATTEMPTS,
@@ -2628,8 +3477,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = RecoveryState::open(RecoveryConfig {
             service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
             db_path: None,
             tombstone_path: dir.path().join("tombstones.log"),
+            ed_signing_seed: Zeroizing::new([0x11; 32]),
+            kem_secret: Zeroizing::new([0x22; 32]),
+            scrub_legacy_keys: false,
             kek_id: "test-kek".to_owned(),
             kek_bytes: Zeroizing::new(vec![0x5a; 32]),
             max_bad_attempts: MAX_BAD_ATTEMPTS,
@@ -2753,8 +3606,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = RecoveryState::open(RecoveryConfig {
             service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
             db_path: None,
             tombstone_path: dir.path().join("tombstones.log"),
+            ed_signing_seed: Zeroizing::new([0x11; 32]),
+            kem_secret: Zeroizing::new([0x22; 32]),
+            scrub_legacy_keys: false,
             kek_id: "test-kek".to_owned(),
             kek_bytes: Zeroizing::new(vec![0x5a; 32]),
             max_bad_attempts: MAX_BAD_ATTEMPTS,
@@ -2822,8 +3679,12 @@ mod tests {
         let open_server = || {
             let state = RecoveryState::open(RecoveryConfig {
                 service_did: SERVICE_DID.to_owned(),
+                service_endpoint: None,
                 db_path: Some(db_path.clone()),
                 tombstone_path: tombstone_path.clone(),
+                ed_signing_seed: Zeroizing::new([0x11; 32]),
+                kem_secret: Zeroizing::new([0x22; 32]),
+                scrub_legacy_keys: false,
                 kek_id: "test-kek".to_owned(),
                 kek_bytes: Zeroizing::new(vec![0x5a; 32]),
                 max_bad_attempts: MAX_BAD_ATTEMPTS,

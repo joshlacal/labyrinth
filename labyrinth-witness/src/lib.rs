@@ -3,8 +3,12 @@
 
 #![forbid(unsafe_code)]
 
+mod db;
+
+use std::fs::OpenOptions;
+use std::io::ErrorKind;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use axum::{
@@ -25,10 +29,11 @@ use labyrinth_protocol::{
 };
 use labyrinth_service_auth::{CallerAuth, CallerAuthError, ServiceAuthKeyResolver};
 use rand::RngCore as _;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
+use zeroize::Zeroizing;
 
 pub const WITNESS_EPOCH_DOMAIN_V1: &[u8] = b"CATBIRD-LABYRINTH-WITNESS-EPOCH-V1\0";
 pub const WITNESS_CUSTODIAN_DOMAIN_V1: &[u8] = b"CATBIRD-LABYRINTH-WITNESS-CUSTODIAN-V1\0";
@@ -54,6 +59,8 @@ pub enum WitnessError {
     Sqlite(#[from] rusqlite::Error),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("configuration error: {0}")]
+    Config(String),
 }
 
 impl WitnessError {
@@ -93,7 +100,7 @@ impl IntoResponse for WitnessError {
                 code,
                 message,
             } => (status, Json(json!({ "error": code, "message": message }))).into_response(),
-            Self::Sqlite(_) | Self::Io(_) => (
+            Self::Sqlite(_) | Self::Io(_) | Self::Config(_) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({
                     "error": "InternalServerError",
@@ -339,115 +346,243 @@ fn map_protocol_err(err: ProtocolError) -> WitnessError {
     }
 }
 
+fn validate_private_file_permissions(path: &Path, label: &str) -> Result<()> {
+    let metadata = std::fs::metadata(path)
+        .map_err(|e| WitnessError::Config(format!("read {label} metadata: {e}")))?;
+    if !metadata.is_file() {
+        return Err(WitnessError::Config(format!(
+            "{label} path is not a regular file"
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(WitnessError::Config(format!(
+                "{label} permits group/other access"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn prepare_sqlite_file(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(path) {
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            validate_private_file_permissions(path, "SQLite database file")
+        }
+        Err(err) => Err(WitnessError::Io(err)),
+    }
+}
+
+/// Decode a 32-byte Ed25519 signing seed from a 64-character hex string into zeroizing memory.
+pub fn parse_signing_key_hex(hex_str: &str) -> Result<Zeroizing<[u8; 32]>> {
+    let decoded = Zeroizing::new(
+        hex::decode(hex_str.trim())
+            .map_err(|_| WitnessError::Config("signing key must be valid hex".into()))?,
+    );
+    if decoded.len() != 32 {
+        return Err(WitnessError::Config("signing key must be 32 bytes".into()));
+    }
+    let mut seed = Zeroizing::new([0u8; 32]);
+    seed.copy_from_slice(&decoded);
+    Ok(seed)
+}
+
+/// Load a 32-byte Ed25519 signing seed from an operator-managed `0600` file (raw 32 bytes or 64-char hex).
+pub fn load_signing_key_file(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
+    validate_private_file_permissions(path, "signing key file")?;
+    let raw = Zeroizing::new(
+        std::fs::read(path)
+            .map_err(|e| WitnessError::Config(format!("read signing key file: {e}")))?,
+    );
+    if raw.len() == 32 {
+        let mut seed = Zeroizing::new([0u8; 32]);
+        seed.copy_from_slice(&raw);
+        return Ok(seed);
+    }
+    let as_str = std::str::from_utf8(&raw).map_err(|_| {
+        WitnessError::Config("signing key file must contain 32 raw bytes or 64 hex chars".into())
+    })?;
+    parse_signing_key_hex(as_str)
+}
+
+fn validate_https_endpoint(url: &str) -> Result<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(WitnessError::Config(
+            "public service endpoint must be a valid https:// URL without whitespace".into(),
+        ));
+    }
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return Err(WitnessError::Config(
+            "public service endpoint must use the https:// scheme".into(),
+        ));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(WitnessError::Config(
+            "public service endpoint must include a valid host".into(),
+        ));
+    }
+    if let Some((host, port)) = authority.rsplit_once(':')
+        && !authority.ends_with(']')
+        && (host.is_empty() || port.parse::<u16>().is_err())
+    {
+        return Err(WitnessError::Config(
+            "public service endpoint has an invalid host or port".into(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn resolve_service_endpoint(service_did: &str, explicit: Option<&str>) -> Result<String> {
+    if let Some(override_url) = explicit {
+        return validate_https_endpoint(override_url);
+    }
+    let derived = service_did
+        .strip_prefix("did:web:")
+        .map(|h| {
+            format!(
+                "https://{}",
+                h.replace(':', "/").replace("%3A", ":").replace("%3a", ":")
+            )
+        })
+        .ok_or_else(|| {
+            WitnessError::Config(
+                "non-did:web service_did requires an explicit https:// service_endpoint".into(),
+            )
+        })?;
+    validate_https_endpoint(&derived)
+}
+
+pub struct WitnessConfig {
+    pub service_did: String,
+    /// Optional explicit `https://` public endpoint override when different from the `did:web` origin.
+    pub service_endpoint: Option<String>,
+    pub db_path: Option<PathBuf>,
+    /// 32-byte Ed25519 signing seed, zeroized in memory after constructing the signing key.
+    pub signing_seed: Zeroizing<[u8; 32]>,
+    /// When `true`, scrubs and drops any legacy `witness_config` plaintext key rows and vacuums the DB.
+    pub scrub_legacy_keys: bool,
+    /// Finds the signing keys that prove which account is calling.
+    pub key_resolver: Arc<dyn ServiceAuthKeyResolver>,
+}
+
 pub struct WitnessState {
     service_did: String,
     key_id: String,
     service_endpoint: Mutex<String>,
     signing_key: SigningKey,
-    db: Mutex<Connection>,
+    db: db::DbPool,
     caller_auth: CallerAuth,
 }
 
 impl WitnessState {
-    /// `key_resolver` finds the signing keys that prove which account is calling.
-    pub fn open(
-        service_did: impl Into<String>,
-        db_path: Option<&Path>,
-        signing_seed: Option<[u8; 32]>,
-        key_resolver: Arc<dyn ServiceAuthKeyResolver>,
-    ) -> Result<Arc<Self>> {
-        let service_did = service_did.into();
+    /// Open a configured [`WitnessState`] without storing private key material in SQLite.
+    pub fn open(config: WitnessConfig) -> Result<Arc<Self>> {
+        let WitnessConfig {
+            service_did,
+            service_endpoint,
+            db_path,
+            signing_seed,
+            scrub_legacy_keys,
+            key_resolver,
+        } = config;
         validate_did(&service_did, "service_did")?;
+        let resolved_endpoint =
+            resolve_service_endpoint(&service_did, service_endpoint.as_deref())?;
         let key_id = format!("{service_did}#labyrinth-witness-1");
 
-        let conn = match db_path {
-            Some(path) if path != Path::new(":memory:") => {
-                if let Some(parent) = path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    std::fs::create_dir_all(parent)?;
-                }
-                Connection::open(path)?
-            }
-            _ => Connection::open_in_memory()?,
-        };
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "FULL")?;
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS witness_config (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                signing_seed BLOB NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS epoch_heads (
-                did TEXT NOT NULL,
-                epoch_number INTEGER NOT NULL,
-                epoch_head BLOB NOT NULL,
-                previous_epoch_head BLOB,
-                epoch_public_json TEXT NOT NULL,
-                attestation_pubkey BLOB NOT NULL,
-                witness_sig BLOB NOT NULL,
-                received_at TEXT NOT NULL,
-                PRIMARY KEY (did, epoch_number)
-            );
-            CREATE TABLE IF NOT EXISTS epoch_head_floors (
-                did TEXT PRIMARY KEY,
-                max_epoch_number INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS custodian_bindings (
-                account_did TEXT NOT NULL,
-                share_generation INTEGER NOT NULL,
-                custodian_did TEXT NOT NULL,
-                prev_custodian_did TEXT,
-                epoch_number INTEGER NOT NULL,
-                signer_device_id TEXT NOT NULL,
-                signature BLOB NOT NULL,
-                binding_json TEXT NOT NULL,
-                witness_sig BLOB NOT NULL,
-                received_at TEXT NOT NULL,
-                PRIMARY KEY (account_did, share_generation)
-            );",
-        )?;
+        if let Some(path) = db_path.as_deref()
+            && path != Path::new(":memory:")
+        {
+            prepare_sqlite_file(path)?;
+        }
 
-        let seed: [u8; 32] = if let Some(explicit) = signing_seed {
-            conn.execute(
-                "INSERT OR IGNORE INTO witness_config (id, signing_seed) VALUES (1, ?1)",
-                params![explicit.as_slice()],
+        let db = db::DbPool::open(db_path.as_deref(), |conn| {
+            let legacy_table_exists: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'witness_config')",
+                [],
+                |row| row.get(0),
             )?;
-            explicit
-        } else {
-            let stored: Option<Vec<u8>> = conn
-                .query_row(
-                    "SELECT signing_seed FROM witness_config WHERE id = 1",
-                    [],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if let Some(bytes) = stored {
-                bytes.try_into().map_err(|_| WitnessError::internal())?
-            } else {
-                let mut generated = [0u8; 32];
-                rand::rngs::OsRng.fill_bytes(&mut generated);
-                conn.execute(
-                    "INSERT INTO witness_config (id, signing_seed) VALUES (1, ?1)",
-                    params![generated.as_slice()],
-                )?;
-                generated
+            if legacy_table_exists {
+                let legacy_rows: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM witness_config", [], |row| row.get(0))?;
+                if legacy_rows > 0 {
+                    if !scrub_legacy_keys {
+                        return Err(WitnessError::Config(
+                            "legacy plaintext signing key found in witness_config table; migrate the key to a 0600 key file and restart with LABYRINTH_WITNESS_SCRUB_LEGACY_KEYS=1 (or scrub_legacy_keys = true) to scrub legacy rows".into(),
+                        ));
+                    }
+                    conn.execute_batch(
+                        "PRAGMA secure_delete = ON;
+                         DELETE FROM witness_config;
+                         DROP TABLE witness_config;
+                         VACUUM;
+                         PRAGMA wal_checkpoint(TRUNCATE);",
+                    )?;
+                } else {
+                    conn.execute_batch("DROP TABLE witness_config;")?;
+                }
             }
-        };
 
-        let signing_key = SigningKey::from_bytes(&seed);
-        let default_endpoint = service_did
-            .strip_prefix("did:web:")
-            .map(|h| format!("https://{}", h.replace(':', "/")))
-            .unwrap_or_else(|| "http://127.0.0.1".to_owned());
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS epoch_heads (
+                    did TEXT NOT NULL,
+                    epoch_number INTEGER NOT NULL,
+                    epoch_head BLOB NOT NULL,
+                    previous_epoch_head BLOB,
+                    epoch_public_json TEXT NOT NULL,
+                    attestation_pubkey BLOB NOT NULL,
+                    witness_sig BLOB NOT NULL,
+                    received_at TEXT NOT NULL,
+                    PRIMARY KEY (did, epoch_number)
+                );
+                CREATE TABLE IF NOT EXISTS epoch_head_floors (
+                    did TEXT PRIMARY KEY,
+                    max_epoch_number INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS custodian_bindings (
+                    account_did TEXT NOT NULL,
+                    share_generation INTEGER NOT NULL,
+                    custodian_did TEXT NOT NULL,
+                    prev_custodian_did TEXT,
+                    epoch_number INTEGER NOT NULL,
+                    signer_device_id TEXT NOT NULL,
+                    signature BLOB NOT NULL,
+                    binding_json TEXT NOT NULL,
+                    witness_sig BLOB NOT NULL,
+                    received_at TEXT NOT NULL,
+                    PRIMARY KEY (account_did, share_generation)
+                );",
+            )?;
+            Ok(())
+        })?;
+
+        let signing_key = SigningKey::from_bytes(&signing_seed);
+        drop(signing_seed);
 
         Ok(Arc::new(Self {
             caller_auth: CallerAuth::new(&service_did, SERVICE_ID, key_resolver),
             service_did,
             key_id,
-            service_endpoint: Mutex::new(default_endpoint),
+            service_endpoint: Mutex::new(resolved_endpoint),
             signing_key,
-            db: Mutex::new(conn),
+            db,
         }))
     }
 
@@ -463,8 +598,14 @@ impl WitnessState {
         self.signing_key.verifying_key()
     }
 
-    pub fn set_service_endpoint(&self, url: impl Into<String>) {
-        *self.service_endpoint.lock().expect("endpoint lock") = url.into();
+    pub fn set_service_endpoint(&self, url: impl Into<String>) -> Result<()> {
+        let validated = validate_https_endpoint(&url.into())?;
+        *self.service_endpoint.lock().expect("endpoint lock") = validated;
+        Ok(())
+    }
+
+    fn set_ephemeral_service_endpoint(&self, url: String) {
+        *self.service_endpoint.lock().expect("endpoint lock") = url;
     }
 
     fn sign_epoch(&self, account_did: &str, header: &EpochPublicHeader) -> [u8; 64] {
@@ -494,16 +635,42 @@ impl WitnessServer {
         db_path_or_mem: Option<&Path>,
         key_resolver: Arc<dyn ServiceAuthKeyResolver>,
     ) -> Result<Self> {
-        let state = WitnessState::open(service_did, db_path_or_mem, None, key_resolver)?;
-        Self::serve_on("127.0.0.1:0", state).await
+        let mut signing_seed = Zeroizing::new([0u8; 32]);
+        rand::rngs::OsRng.fill_bytes(&mut *signing_seed);
+        let state = WitnessState::open(WitnessConfig {
+            service_did: service_did.into(),
+            service_endpoint: None,
+            db_path: db_path_or_mem.map(Path::to_path_buf),
+            signing_seed,
+            scrub_legacy_keys: false,
+            key_resolver,
+        })?;
+        Self::serve_on_inner("127.0.0.1:0", state, true).await
     }
 
     /// Start a server bound to `bind_addr` with an already-initialized [`WitnessState`].
+    /// Preserves the configured HTTPS `service_endpoint` on `state`.
     pub async fn serve_on(bind_addr: &str, state: Arc<WitnessState>) -> Result<Self> {
+        let current_endpoint = state
+            .service_endpoint
+            .lock()
+            .expect("endpoint lock")
+            .clone();
+        validate_https_endpoint(&current_endpoint)?;
+        Self::serve_on_inner(bind_addr, state, false).await
+    }
+
+    async fn serve_on_inner(
+        bind_addr: &str,
+        state: Arc<WitnessState>,
+        advertise_loopback_endpoint: bool,
+    ) -> Result<Self> {
         let listener = tokio::net::TcpListener::bind(bind_addr).await?;
         let addr = listener.local_addr()?;
         let base_url = format!("http://{addr}");
-        state.set_service_endpoint(base_url.clone());
+        if advertise_loopback_endpoint {
+            state.set_ephemeral_service_endpoint(base_url.clone());
+        }
         let app = router(Arc::clone(&state));
         let (tx, rx) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
@@ -670,135 +837,139 @@ async fn publish_epoch_head(
     header.verify(&did, None).map_err(map_protocol_err)?;
     let epoch_json = serde_json::to_string(&input.epoch).map_err(|_| WitnessError::internal())?;
     let received_at = now_rfc3339();
+    let seq_sql = sql_integer(header.seq, "epochNumber")?;
+    let epoch_seq = header.seq;
+    let epoch_head = header.head;
+    let epoch_wire = input.epoch;
+    let state_for_write = Arc::clone(&state);
 
-    let mut conn = state.db.lock().map_err(|_| WitnessError::internal())?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (sig_bytes, final_received_at) = state
+        .db
+        .write(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-    let existing: Option<(String, Vec<u8>, String)> = tx
-        .query_row(
-            "SELECT epoch_public_json, witness_sig, received_at FROM epoch_heads
-             WHERE did = ?1 AND epoch_number = ?2",
-            params![&did, sql_integer(header.seq, "epochNumber")?],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()?;
-    if let Some((stored_json, stored_sig, stored_at)) = existing {
-        let stored_wire: EpochPublicWire =
-            serde_json::from_str(&stored_json).map_err(|_| WitnessError::internal())?;
-        if stored_wire == input.epoch {
+            let existing: Option<(String, Vec<u8>, String)> = tx
+                .query_row(
+                    "SELECT epoch_public_json, witness_sig, received_at FROM epoch_heads
+                     WHERE did = ?1 AND epoch_number = ?2",
+                    params![&did, seq_sql],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            if let Some((stored_json, stored_sig, stored_at)) = existing {
+                let stored_wire: EpochPublicWire =
+                    serde_json::from_str(&stored_json).map_err(|_| WitnessError::internal())?;
+                if stored_wire == epoch_wire {
+                    tx.commit()?;
+                    return Ok((stored_sig, stored_at));
+                }
+                return Err(WitnessError::conflict(
+                    "EpochHeadConflict",
+                    "a different head is already recorded for this epoch",
+                ));
+            }
+
+            let floor: Option<i64> = tx
+                .query_row(
+                    "SELECT max_epoch_number FROM epoch_head_floors WHERE did = ?1",
+                    params![&did],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let floor = floor
+                .map(|f| u64::try_from(f).map_err(|_| WitnessError::internal()))
+                .transpose()?;
+
+            let latest: Option<(i64, String)> = tx
+                .query_row(
+                    "SELECT epoch_number, epoch_public_json FROM epoch_heads
+                     WHERE did = ?1 ORDER BY epoch_number DESC LIMIT 1",
+                    params![&did],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+
+            match latest {
+                Some((latest_seq, latest_json)) => {
+                    let latest_seq =
+                        u64::try_from(latest_seq).map_err(|_| WitnessError::internal())?;
+                    if header.seq < latest_seq {
+                        return Err(WitnessError::conflict(
+                            "EpochRollback",
+                            format!("epoch {} < latest {}", header.seq, latest_seq),
+                        ));
+                    }
+                    if header.seq != latest_seq + 1 {
+                        return Err(WitnessError::conflict(
+                            "InvalidEpochChain",
+                            format!("expected epoch {}, got {}", latest_seq + 1, header.seq),
+                        ));
+                    }
+                    let prev_wire: EpochPublicWire =
+                        serde_json::from_str(&latest_json).map_err(|_| WitnessError::internal())?;
+                    let prev_header = prev_wire.to_protocol_header()?;
+                    header
+                        .verify(&did, Some(&prev_header))
+                        .map_err(map_protocol_err)?;
+                }
+                None => match floor {
+                    None => {
+                        if header.seq != 0 || !header.is_genesis() {
+                            return Err(WitnessError::conflict(
+                                "InvalidEpochChain",
+                                "initial epoch head must be genesis epoch 0",
+                            ));
+                        }
+                    }
+                    Some(f) => {
+                        if header.seq <= f {
+                            return Err(WitnessError::conflict(
+                                "EpochRollback",
+                                format!("epoch {} violates purge floor {}", header.seq, f),
+                            ));
+                        }
+                        if header.seq != f + 1 || !header.is_genesis() {
+                            return Err(WitnessError::conflict(
+                                "InvalidEpochChain",
+                                format!(
+                                    "post-purge chain must restart as genesis at epoch {}",
+                                    f + 1
+                                ),
+                            ));
+                        }
+                    }
+                },
+            }
+
+            let witness_sig = state_for_write.sign_epoch(&did, &header);
+            tx.execute(
+                "INSERT INTO epoch_heads
+                    (did, epoch_number, epoch_head, previous_epoch_head, epoch_public_json,
+                     attestation_pubkey, witness_sig, received_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    &did,
+                    seq_sql,
+                    header.head.as_slice(),
+                    header.prev_head.as_ref().map(|h| h.as_slice()),
+                    &epoch_json,
+                    header.attestation_pubkey.as_slice(),
+                    witness_sig.as_slice(),
+                    &received_at,
+                ],
+            )?;
             tx.commit()?;
-            return Ok(Json(json!({
-                "witnessDid": state.service_did,
-                "witnessKeyId": state.key_id,
-                "witnessSignature": AtBytes(stored_sig),
-                "epochNumber": header.seq,
-                "epochHead": AtBytes(header.head.to_vec()),
-                "receivedAt": stored_at,
-            })));
-        }
-        return Err(WitnessError::conflict(
-            "EpochHeadConflict",
-            "a different head is already recorded for this epoch",
-        ));
-    }
-
-    let floor: Option<i64> = tx
-        .query_row(
-            "SELECT max_epoch_number FROM epoch_head_floors WHERE did = ?1",
-            params![&did],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let floor = floor
-        .map(|f| u64::try_from(f).map_err(|_| WitnessError::internal()))
-        .transpose()?;
-
-    let latest: Option<(i64, String)> = tx
-        .query_row(
-            "SELECT epoch_number, epoch_public_json FROM epoch_heads
-             WHERE did = ?1 ORDER BY epoch_number DESC LIMIT 1",
-            params![&did],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-
-    match latest {
-        Some((latest_seq, latest_json)) => {
-            let latest_seq = u64::try_from(latest_seq).map_err(|_| WitnessError::internal())?;
-            if header.seq < latest_seq {
-                return Err(WitnessError::conflict(
-                    "EpochRollback",
-                    format!("epoch {} < latest {}", header.seq, latest_seq),
-                ));
-            }
-            if header.seq != latest_seq + 1 {
-                return Err(WitnessError::conflict(
-                    "InvalidEpochChain",
-                    format!("expected epoch {}, got {}", latest_seq + 1, header.seq),
-                ));
-            }
-            let prev_wire: EpochPublicWire =
-                serde_json::from_str(&latest_json).map_err(|_| WitnessError::internal())?;
-            let prev_header = prev_wire.to_protocol_header()?;
-            header
-                .verify(&did, Some(&prev_header))
-                .map_err(map_protocol_err)?;
-        }
-        None => match floor {
-            None => {
-                if header.seq != 0 || !header.is_genesis() {
-                    return Err(WitnessError::conflict(
-                        "InvalidEpochChain",
-                        "initial epoch head must be genesis epoch 0",
-                    ));
-                }
-            }
-            Some(f) => {
-                if header.seq <= f {
-                    return Err(WitnessError::conflict(
-                        "EpochRollback",
-                        format!("epoch {} violates purge floor {}", header.seq, f),
-                    ));
-                }
-                if header.seq != f + 1 || !header.is_genesis() {
-                    return Err(WitnessError::conflict(
-                        "InvalidEpochChain",
-                        format!(
-                            "post-purge chain must restart as genesis at epoch {}",
-                            f + 1
-                        ),
-                    ));
-                }
-            }
-        },
-    }
-
-    let witness_sig = state.sign_epoch(&did, &header);
-    tx.execute(
-        "INSERT INTO epoch_heads
-            (did, epoch_number, epoch_head, previous_epoch_head, epoch_public_json,
-             attestation_pubkey, witness_sig, received_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![
-            &did,
-            sql_integer(header.seq, "epochNumber")?,
-            header.head.as_slice(),
-            header.prev_head.as_ref().map(|h| h.as_slice()),
-            &epoch_json,
-            header.attestation_pubkey.as_slice(),
-            witness_sig.as_slice(),
-            &received_at,
-        ],
-    )?;
-    tx.commit()?;
+            Ok((witness_sig.to_vec(), received_at))
+        })
+        .await?;
 
     Ok(Json(json!({
         "witnessDid": state.service_did,
         "witnessKeyId": state.key_id,
-        "witnessSignature": AtBytes(witness_sig.to_vec()),
-        "epochNumber": header.seq,
-        "epochHead": AtBytes(header.head.to_vec()),
-        "receivedAt": received_at,
+        "witnessSignature": AtBytes(sig_bytes),
+        "epochNumber": epoch_seq,
+        "epochHead": AtBytes(epoch_head.to_vec()),
+        "receivedAt": final_received_at,
     })))
 }
 
@@ -871,63 +1042,97 @@ async fn get_epoch_head(
         })
         .transpose()?;
 
-    let conn = state.db.lock().map_err(|_| WitnessError::internal())?;
-    let target: Option<(i64, String, Vec<u8>, String)> = match epoch_number {
-        Some(n) => conn
-            .query_row(
-                "SELECT epoch_number, epoch_public_json, witness_sig, received_at
-                 FROM epoch_heads WHERE did = ?1 AND epoch_number = ?2",
-                params![did, sql_integer(n, "epochNumber")?],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .optional()?,
-        None => conn
-            .query_row(
-                "SELECT epoch_number, epoch_public_json, witness_sig, received_at
-                 FROM epoch_heads WHERE did = ?1 ORDER BY epoch_number DESC LIMIT 1",
-                params![did],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .optional()?,
-    };
-    let Some((target_seq, target_json, witness_sig, received_at)) = target else {
-        return Err(WitnessError::not_found(
-            "EpochNotFound",
-            "epoch head not found",
-        ));
-    };
+    let did_owned = did.clone();
+    let epoch_sql = epoch_number
+        .map(|n| sql_integer(n, "epochNumber"))
+        .transpose()?;
+    let (target_seq, target_json, witness_sig, received_at, rows) = state
+        .db
+        .read(move |conn| {
+            // Read target and chain rows from a single WAL snapshot, then release the reader
+            // connection before JSON decoding and chain verification.
+            let tx = conn.unchecked_transaction()?;
+            let target: Option<(i64, String, Vec<u8>, String)> = match epoch_sql {
+                Some(n) => tx
+                    .query_row(
+                        "SELECT epoch_number, epoch_public_json, witness_sig, received_at
+                         FROM epoch_heads WHERE did = ?1 AND epoch_number = ?2",
+                        params![&did_owned, n],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )
+                    .optional()?,
+                None => tx
+                    .query_row(
+                        "SELECT epoch_number, epoch_public_json, witness_sig, received_at
+                         FROM epoch_heads WHERE did = ?1 ORDER BY epoch_number DESC LIMIT 1",
+                        params![&did_owned],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )
+                    .optional()?,
+            };
+            let Some((target_seq, target_json, witness_sig, received_at)) = target else {
+                return Err(WitnessError::not_found(
+                    "EpochNotFound",
+                    "epoch head not found",
+                ));
+            };
 
-    let mut stmt = conn.prepare(
-        "SELECT epoch_number, epoch_public_json FROM epoch_heads
-         WHERE did = ?1 AND epoch_number <= ?2
-         ORDER BY epoch_number DESC LIMIT ?3",
-    )?;
-    let mut rows: Vec<(u64, String)> = stmt
-        .query_map(params![did, target_seq, MAX_CHAIN_HEADERS as i64], |row| {
-            let seq: i64 = row.get(0)?;
-            let json_str: String = row.get(1)?;
-            Ok((seq as u64, json_str))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    rows.reverse();
+            let mut stmt = tx.prepare(
+                "SELECT epoch_number, epoch_public_json FROM epoch_heads
+                 WHERE did = ?1 AND epoch_number <= ?2
+                 ORDER BY epoch_number DESC LIMIT ?3",
+            )?;
+            let rows: Vec<(u64, String)> = stmt
+                .query_map(
+                    params![&did_owned, target_seq, MAX_CHAIN_HEADERS as i64],
+                    |row| {
+                        let seq: i64 = row.get(0)?;
+                        let json_str: String = row.get(1)?;
+                        Ok((seq as u64, json_str))
+                    },
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+            tx.finish()?;
+            Ok((target_seq, target_json, witness_sig, received_at, rows))
+        })
+        .await?;
 
-    let floor_seq = rows.first().map(|(seq, _)| *seq).unwrap_or(0);
-    let mut chain_json = Vec::with_capacity(rows.len());
-    let mut chain_headers = Vec::with_capacity(rows.len());
-    for (_, raw) in &rows {
-        let wire: EpochPublicWire =
-            serde_json::from_str(raw).map_err(|_| WitnessError::internal())?;
-        chain_headers.push(wire.to_protocol_header()?);
-        let val: Value = serde_json::from_str(raw).map_err(|_| WitnessError::internal())?;
-        chain_json.push(val);
-    }
-    verify_epoch_public_chain(did, &chain_headers, floor_seq).map_err(map_protocol_err)?;
-    let epoch_val: Value =
-        serde_json::from_str(&target_json).map_err(|_| WitnessError::internal())?;
+    // Single-pass JSON decoding and epoch chain verification off-lock on the blocking pool.
+    let did_for_verify = did.clone();
+    let (epoch_wire, chain_wires, floor_seq) = tokio::task::spawn_blocking(
+        move || -> Result<(EpochPublicWire, Vec<EpochPublicWire>, u64)> {
+            let mut rows = rows;
+            rows.reverse();
+            let floor_seq = rows.first().map(|(seq, _)| *seq).unwrap_or(0);
+            let mut chain_wires = Vec::with_capacity(rows.len());
+            let mut chain_headers = Vec::with_capacity(rows.len());
+            let mut target_wire: Option<EpochPublicWire> = None;
+            let target_seq_u64 = u64::try_from(target_seq).map_err(|_| WitnessError::internal())?;
+            for (seq, raw) in rows {
+                let wire: EpochPublicWire =
+                    serde_json::from_str(&raw).map_err(|_| WitnessError::internal())?;
+                chain_headers.push(wire.to_protocol_header()?);
+                if seq == target_seq_u64 {
+                    target_wire = Some(wire.clone());
+                }
+                chain_wires.push(wire);
+            }
+            verify_epoch_public_chain(&did_for_verify, &chain_headers, floor_seq)
+                .map_err(map_protocol_err)?;
+            let epoch_wire = match target_wire {
+                Some(w) => w,
+                None => serde_json::from_str(&target_json).map_err(|_| WitnessError::internal())?,
+            };
+            Ok((epoch_wire, chain_wires, floor_seq))
+        },
+    )
+    .await
+    .map_err(|_| WitnessError::internal())??;
 
     Ok(Json(json!({
-        "epoch": epoch_val,
-        "chain": chain_json,
+        "epoch": epoch_wire,
+        "chain": chain_wires,
         "floorSeq": floor_seq,
         "witnessDid": state.service_did,
         "witnessKeyId": state.key_id,
@@ -960,38 +1165,43 @@ async fn purge_mailbox(
         serde_json::from_slice(&body).map_err(|e| WitnessError::invalid(e.to_string()))?
     };
     require_own_account(&did, input.did.as_deref())?;
-    let mut conn = state.db.lock().map_err(|_| WitnessError::internal())?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let new_floor = state
+        .db
+        .write(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-    let max_head: Option<i64> = tx
-        .query_row(
-            "SELECT MAX(epoch_number) FROM epoch_heads WHERE did = ?1",
-            params![&did],
-            |row| row.get(0),
-        )
-        .optional()?
-        .flatten();
-    let cur_floor: Option<i64> = tx
-        .query_row(
-            "SELECT max_epoch_number FROM epoch_head_floors WHERE did = ?1",
-            params![&did],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let new_floor = match (cur_floor, max_head) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (Some(a), None) | (None, Some(a)) => Some(a),
-        (None, None) => None,
-    };
-    if let Some(floor) = new_floor {
-        tx.execute(
-            "INSERT INTO epoch_head_floors (did, max_epoch_number) VALUES (?1, ?2)
-             ON CONFLICT(did) DO UPDATE SET max_epoch_number = MAX(max_epoch_number, excluded.max_epoch_number)",
-            params![&did, floor],
-        )?;
-    }
-    tx.execute("DELETE FROM epoch_heads WHERE did = ?1", params![&did])?;
-    tx.commit()?;
+            let max_head: Option<i64> = tx
+                .query_row(
+                    "SELECT MAX(epoch_number) FROM epoch_heads WHERE did = ?1",
+                    params![&did],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            let cur_floor: Option<i64> = tx
+                .query_row(
+                    "SELECT max_epoch_number FROM epoch_head_floors WHERE did = ?1",
+                    params![&did],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let new_floor = match (cur_floor, max_head) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            };
+            if let Some(floor) = new_floor {
+                tx.execute(
+                    "INSERT INTO epoch_head_floors (did, max_epoch_number) VALUES (?1, ?2)
+                     ON CONFLICT(did) DO UPDATE SET max_epoch_number = MAX(max_epoch_number, excluded.max_epoch_number)",
+                    params![&did, floor],
+                )?;
+            }
+            tx.execute("DELETE FROM epoch_heads WHERE did = ?1", params![&did])?;
+            tx.commit()?;
+            Ok(new_floor)
+        })
+        .await?;
 
     let restart_epoch_number = new_floor.map_or(0u64, |f| (f as u64).saturating_add(1));
     Ok(Json(json!({
@@ -1028,106 +1238,106 @@ async fn publish_custodian_binding(
     let epoch_number = sql_integer(binding.epoch_number, "epoch_number")?;
     let received_at = now_rfc3339();
     let binding_json = serde_json::to_string(&binding).map_err(|_| WitnessError::internal())?;
+    let state_for_write = Arc::clone(&state);
 
-    let mut conn = state.db.lock().map_err(|_| WitnessError::internal())?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (binding, witness_sig, final_received_at) = state
+        .db
+        .write(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-    let attested_pk: Option<Vec<u8>> = tx
-        .query_row(
-            "SELECT attestation_pubkey FROM epoch_heads
-             WHERE did = ?1 AND epoch_number = ?2",
-            params![&binding.account_did, epoch_number],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let Some(attested_pk_bytes) = attested_pk else {
-        return Err(WitnessError::api(
-            StatusCode::BAD_REQUEST,
-            "EpochNotFound",
-            format!(
-                "no witnessed epoch {} found for {}",
-                binding.epoch_number, binding.account_did
-            ),
-        ));
-    };
-    let attested_pk_arr: [u8; 32] = attested_pk_bytes
-        .as_slice()
-        .try_into()
-        .map_err(|_| WitnessError::internal())?;
-    binding
-        .verify_bytes(&attested_pk_arr)
-        .map_err(map_protocol_err)?;
+            let attested_pk: Option<Vec<u8>> = tx
+                .query_row(
+                    "SELECT attestation_pubkey FROM epoch_heads
+                     WHERE did = ?1 AND epoch_number = ?2",
+                    params![&binding.account_did, epoch_number],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(attested_pk_bytes) = attested_pk else {
+                return Err(WitnessError::api(
+                    StatusCode::BAD_REQUEST,
+                    "EpochNotFound",
+                    format!(
+                        "no witnessed epoch {} found for {}",
+                        binding.epoch_number, binding.account_did
+                    ),
+                ));
+            };
+            let attested_pk_arr: [u8; 32] = attested_pk_bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| WitnessError::internal())?;
+            binding
+                .verify_bytes(&attested_pk_arr)
+                .map_err(map_protocol_err)?;
 
-    let latest_row: Option<(String, Vec<u8>, String)> = tx
-        .query_row(
-            "SELECT binding_json, witness_sig, received_at FROM custodian_bindings
-             WHERE account_did = ?1 ORDER BY share_generation DESC LIMIT 1",
-            params![&binding.account_did],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()?;
-    let prev = if let Some((prev_json, prev_witness_sig, prev_received_at)) = latest_row {
-        let prev_binding: RecoveryCustodianBinding =
-            serde_json::from_str(&prev_json).map_err(|_| WitnessError::internal())?;
-        if prev_binding == binding {
+            let latest_row: Option<(String, Vec<u8>, String)> = tx
+                .query_row(
+                    "SELECT binding_json, witness_sig, received_at FROM custodian_bindings
+                     WHERE account_did = ?1 ORDER BY share_generation DESC LIMIT 1",
+                    params![&binding.account_did],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            let prev = if let Some((prev_json, prev_witness_sig, prev_received_at)) = latest_row {
+                let prev_binding: RecoveryCustodianBinding =
+                    serde_json::from_str(&prev_json).map_err(|_| WitnessError::internal())?;
+                if prev_binding == binding {
+                    tx.commit()?;
+                    return Ok((binding, prev_witness_sig, prev_received_at));
+                }
+                Some(prev_binding)
+            } else {
+                None
+            };
+
+            // Only the newest epoch's key may name a custodian, so replacing a key withdraws its say.
+            // This follows the retry branch above, so repeating a recorded binding still succeeds.
+            let latest_epoch: i64 = tx.query_row(
+                "SELECT MAX(epoch_number) FROM epoch_heads WHERE did = ?1",
+                params![&binding.account_did],
+                |row| row.get(0),
+            )?;
+            if epoch_number < latest_epoch {
+                return Err(WitnessError::conflict(
+                    "StaleEpoch",
+                    format!("epoch {epoch_number} was superseded by epoch {latest_epoch}"),
+                ));
+            }
+
+            RecoveryCustodianBinding::validate_transition(prev.as_ref(), &binding)
+                .map_err(map_protocol_err)?;
+
+            let witness_sig = state_for_write.sign_custodian(&binding);
+            tx.execute(
+                "INSERT INTO custodian_bindings
+                    (account_did, share_generation, custodian_did, prev_custodian_did, epoch_number,
+                     signer_device_id, signature, binding_json, witness_sig, received_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    &binding.account_did,
+                    share_generation,
+                    &binding.custodian_did,
+                    binding.prev_custodian_did.as_deref(),
+                    epoch_number,
+                    &binding.signer_device_id,
+                    binding.signature.as_slice(),
+                    &binding_json,
+                    witness_sig.as_slice(),
+                    &received_at,
+                ],
+            )?;
             tx.commit()?;
-            return Ok(Json(json!({
-                "binding": binding,
-                "witnessDid": state.service_did,
-                "witnessKeyId": state.key_id,
-                "witnessSignature": AtBytes(prev_witness_sig),
-                "receivedAt": prev_received_at,
-            })));
-        }
-        Some(prev_binding)
-    } else {
-        None
-    };
-
-    // Only the newest epoch's key may name a custodian, so replacing a key withdraws its say.
-    // This follows the retry branch above, so repeating a recorded binding still succeeds.
-    let latest_epoch: i64 = tx.query_row(
-        "SELECT MAX(epoch_number) FROM epoch_heads WHERE did = ?1",
-        params![&binding.account_did],
-        |row| row.get(0),
-    )?;
-    if epoch_number < latest_epoch {
-        return Err(WitnessError::conflict(
-            "StaleEpoch",
-            format!("epoch {epoch_number} was superseded by epoch {latest_epoch}"),
-        ));
-    }
-
-    RecoveryCustodianBinding::validate_transition(prev.as_ref(), &binding)
-        .map_err(map_protocol_err)?;
-
-    let witness_sig = state.sign_custodian(&binding);
-    tx.execute(
-        "INSERT INTO custodian_bindings
-            (account_did, share_generation, custodian_did, prev_custodian_did, epoch_number,
-             signer_device_id, signature, binding_json, witness_sig, received_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        params![
-            &binding.account_did,
-            share_generation,
-            &binding.custodian_did,
-            binding.prev_custodian_did.as_deref(),
-            epoch_number,
-            &binding.signer_device_id,
-            binding.signature.as_slice(),
-            &binding_json,
-            witness_sig.as_slice(),
-            &received_at,
-        ],
-    )?;
-    tx.commit()?;
+            Ok((binding, witness_sig.to_vec(), received_at))
+        })
+        .await?;
 
     Ok(Json(json!({
         "binding": binding,
         "witnessDid": state.service_did,
         "witnessKeyId": state.key_id,
-        "witnessSignature": AtBytes(witness_sig.to_vec()),
-        "receivedAt": received_at,
+        "witnessSignature": AtBytes(witness_sig),
+        "receivedAt": final_received_at,
     })))
 }
 
@@ -1142,15 +1352,20 @@ async fn get_custodian_binding(
         .ok_or_else(|| WitnessError::invalid("missing did query parameter"))?;
     validate_did(did, "did")?;
 
-    let conn = state.db.lock().map_err(|_| WitnessError::internal())?;
-    let row: Option<(String, Vec<u8>, String)> = conn
-        .query_row(
-            "SELECT binding_json, witness_sig, received_at FROM custodian_bindings
-             WHERE account_did = ?1 ORDER BY share_generation DESC LIMIT 1",
-            params![did],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()?;
+    let did_owned = did.clone();
+    let row: Option<(String, Vec<u8>, String)> = state
+        .db
+        .read(move |conn| {
+            conn.query_row(
+                "SELECT binding_json, witness_sig, received_at FROM custodian_bindings
+                 WHERE account_did = ?1 ORDER BY share_generation DESC LIMIT 1",
+                params![&did_owned],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(WitnessError::from)
+        })
+        .await?;
     let Some((binding_json, witness_sig, received_at)) = row else {
         return Err(WitnessError::not_found(
             "CustodianBindingNotFound",
@@ -1187,6 +1402,7 @@ mod tests {
         transcripts::{EPOCH_ATTEST_PREFIX, EPOCH_PREV_SIG_PREFIX, EPOCH_SELF_SIG_PREFIX},
     };
     use labyrinth_service_auth::test_support::TestCaller;
+    use rusqlite::Connection;
     use sha2::{Digest as _, Sha512};
 
     const SERVICE_DID: &str = "did:web:witness.catbird.blue";
@@ -1662,5 +1878,426 @@ mod tests {
         )
         .await;
         assert_eq!(status, 200, "{body}");
+    }
+
+    #[tokio::test]
+    async fn witness_pool_configures_wal_full_sync_busy_timeout_and_query_only() {
+        let alice = TestCaller::new(ALICE_DID);
+        let mem = WitnessState::open(WitnessConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: None,
+            signing_seed: Zeroizing::new([0x11; 32]),
+            scrub_legacy_keys: false,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        })
+        .unwrap();
+        assert_eq!(mem.db.reader_count(), 0);
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("witness.db");
+        let file = WitnessState::open(WitnessConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: Some(db_path),
+            signing_seed: Zeroizing::new([0x22; 32]),
+            scrub_legacy_keys: false,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        })
+        .unwrap();
+        assert!(file.db.reader_count() >= 4);
+
+        {
+            let writer = file.db.writer_lock();
+            let mode: String = writer
+                .pragma_query_value(None, "journal_mode", |r| r.get(0))
+                .unwrap();
+            let sync: i64 = writer
+                .pragma_query_value(None, "synchronous", |r| r.get(0))
+                .unwrap();
+            let timeout: i64 = writer
+                .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+                .unwrap();
+            assert_eq!(mode.to_ascii_lowercase(), "wal");
+            assert_eq!(sync, 2, "writer must preserve PRAGMA synchronous = FULL");
+            assert_eq!(timeout, 5000);
+        }
+
+        let (reader_mode, reader_timeout, query_only, write_err) = file
+            .db
+            .read(|c| {
+                let mode: String = c.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+                let timeout: i64 = c.pragma_query_value(None, "busy_timeout", |r| r.get(0))?;
+                let qo: i64 = c.pragma_query_value(None, "query_only", |r| r.get(0))?;
+                let err = c
+                    .execute(
+                        "INSERT INTO epoch_head_floors (did, max_epoch_number) VALUES ('did:plc:ro', 1)",
+                        [],
+                    )
+                    .is_err();
+                Ok((mode, timeout, qo, err))
+            })
+            .await
+            .unwrap();
+        assert_eq!(reader_mode.to_ascii_lowercase(), "wal");
+        assert_eq!(reader_timeout, 5000);
+        assert_eq!(query_only, 1);
+        assert!(write_err, "reader connection must reject writes");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn witness_parallel_reads_complete_while_write_transaction_is_held_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("witness_parallel.db");
+        let alice = TestCaller::new(ALICE_DID);
+        let bearer = |nsid| alice.bearer(SERVICE_DID, nsid);
+        let server = WitnessServer::start_ephemeral(
+            SERVICE_DID,
+            Some(&db_path),
+            TestCaller::key_resolver(&[&alice]),
+        )
+        .await
+        .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = server.base_url().to_owned();
+
+        let t_sk = SigningKey::from_bytes(&[0x44u8; 32]);
+        let (e0, h0, s0) = make_epoch_wire(ALICE_DID, 0, &t_sk, None, None, 10);
+        let (e1, _, _) = make_epoch_wire(ALICE_DID, 1, &t_sk, Some(h0), Some(&s0), 20);
+        for ep in [&e0, &e1] {
+            let res = client
+                .post(format!("{base}/xrpc/{PUBLISH_EPOCH_HEAD}"))
+                .header("authorization", bearer(PUBLISH_EPOCH_HEAD))
+                .json(&json!({ "did": ALICE_DID, "epoch": ep }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+        }
+
+        let mut b1 = RecoveryCustodianBinding {
+            account_did: ALICE_DID.to_owned(),
+            custodian_did: "did:web:rec1.catbird.test".to_owned(),
+            share_generation: 1,
+            prev_custodian_did: None,
+            epoch_number: 1,
+            signer_device_id: "dev-1".to_owned(),
+            signature: Vec::new(),
+        };
+        b1.sign(&t_sk).unwrap();
+        let res = client
+            .post(format!("{base}/xrpc/{PUBLISH_CUSTODIAN_BINDING}"))
+            .header("authorization", bearer(PUBLISH_CUSTODIAN_BINDING))
+            .json(&json!({ "binding": b1 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // Hold writer in an active BEGIN IMMEDIATE transaction on a dedicated thread.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let state_for_writer = Arc::clone(server.state());
+        let writer_thread = std::thread::spawn(move || {
+            let writer_guard = state_for_writer.db.writer_lock();
+            writer_guard.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            writer_guard.execute_batch("ROLLBACK;").unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        let mut handles = Vec::new();
+        for idx in 0..8 {
+            let client = client.clone();
+            let base = base.clone();
+            handles.push(tokio::spawn(async move {
+                let url = if idx % 2 == 0 {
+                    format!("{base}/xrpc/blue.catbird.partridge.getEpochHead?did={ALICE_DID}")
+                } else {
+                    format!(
+                        "{base}/xrpc/blue.catbird.partridge.getCustodianBinding?did={ALICE_DID}"
+                    )
+                };
+                let resp = client.get(url).send().await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK, "read {idx} failed");
+            }));
+        }
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for h in handles {
+                h.await.unwrap();
+            }
+        })
+        .await
+        .expect("witness WAL reads must not block behind an active write transaction");
+
+        release_tx.send(()).unwrap();
+        writer_thread.join().unwrap();
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn serve_on_preserves_did_web_https_endpoint_and_supports_https_override() {
+        let alice = TestCaller::new(ALICE_DID);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // Default derived did:web HTTPS endpoint preserved when bound to 127.0.0.1.
+        let state = WitnessState::open(WitnessConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: None,
+            signing_seed: Zeroizing::new([0x11; 32]),
+            scrub_legacy_keys: false,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        })
+        .unwrap();
+        let server = WitnessServer::serve_on("127.0.0.1:0", state).await.unwrap();
+        let did_doc: Value = client
+            .get(format!("{}/.well-known/did.json", server.base_url()))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            did_doc["service"][0]["serviceEndpoint"],
+            "https://witness.catbird.blue"
+        );
+        server.shutdown().await;
+
+        // Explicit HTTPS override updates /.well-known/did.json.
+        let override_url = "https://edge.catbird.blue/witness";
+        let state_override = WitnessState::open(WitnessConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: Some(override_url.to_owned()),
+            db_path: None,
+            signing_seed: Zeroizing::new([0x22; 32]),
+            scrub_legacy_keys: false,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        })
+        .unwrap();
+        let server_override = WitnessServer::serve_on("127.0.0.1:0", state_override)
+            .await
+            .unwrap();
+        let did_doc_override: Value = client
+            .get(format!(
+                "{}/.well-known/did.json",
+                server_override.base_url()
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            did_doc_override["service"][0]["serviceEndpoint"],
+            override_url
+        );
+        server_override.shutdown().await;
+
+        // HTTP override fails startup.
+        let err = WitnessState::open(WitnessConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: Some("http://127.0.0.1:8081".to_owned()),
+            db_path: None,
+            signing_seed: Zeroizing::new([0x33; 32]),
+            scrub_legacy_keys: false,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        });
+        assert!(matches!(err, Err(WitnessError::Config(_))));
+
+        // Ephemeral helper still advertises its loopback http:// URL.
+        let eph =
+            WitnessServer::start_ephemeral(SERVICE_DID, None, TestCaller::key_resolver(&[&alice]))
+                .await
+                .unwrap();
+        let eph_doc: Value = client
+            .get(format!("{}/.well-known/did.json", eph.base_url()))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(eph_doc["service"][0]["serviceEndpoint"], eph.base_url());
+        eph.shutdown().await;
+    }
+
+    #[test]
+    fn fresh_sqlite_db_contains_no_private_key_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("witness.db");
+        let seed_bytes: [u8; 32] = *b"WITNESS-SECRET-SEED-DO-NOT-STORE";
+        let alice = TestCaller::new(ALICE_DID);
+        let state = WitnessState::open(WitnessConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: Some(db_path.clone()),
+            signing_seed: Zeroizing::new(seed_bytes),
+            scrub_legacy_keys: false,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        })
+        .unwrap();
+        {
+            let conn = state.db.writer_lock();
+            let has_config_table: bool = conn
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'witness_config')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(!has_config_table);
+        }
+        drop(state);
+
+        let raw = std::fs::read(&db_path).unwrap();
+        assert!(
+            !raw.windows(seed_bytes.len()).any(|w| w == seed_bytes),
+            "signing seed bytes must never appear in SQLite database file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_0600_enforced_for_key_file_and_sqlite_db() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let raw_key_path = dir.path().join("witness.key");
+        let seed = [0xab_u8; 32];
+        std::fs::write(&raw_key_path, seed).unwrap();
+
+        // 0644 key file must be rejected.
+        std::fs::set_permissions(&raw_key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            load_signing_key_file(&raw_key_path),
+            Err(WitnessError::Config(_))
+        ));
+
+        // 0600 key file (raw 32 bytes) succeeds.
+        std::fs::set_permissions(&raw_key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let loaded = load_signing_key_file(&raw_key_path).unwrap();
+        assert_eq!(*loaded, seed);
+
+        // 0600 key file (64-char hex with trailing newline) succeeds.
+        let hex_key_path = dir.path().join("witness.hex");
+        std::fs::write(&hex_key_path, format!("{}\n", hex::encode(seed))).unwrap();
+        std::fs::set_permissions(&hex_key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let loaded_hex = load_signing_key_file(&hex_key_path).unwrap();
+        assert_eq!(*loaded_hex, seed);
+
+        // 0644 SQLite database file must be rejected.
+        let db_path = dir.path().join("witness.db");
+        let conn = Connection::open(&db_path).unwrap();
+        drop(conn);
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let alice = TestCaller::new(ALICE_DID);
+        let err = WitnessState::open(WitnessConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: Some(db_path.clone()),
+            signing_seed: Zeroizing::new(seed),
+            scrub_legacy_keys: false,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        });
+        assert!(matches!(err, Err(WitnessError::Config(_))));
+
+        // Tightening DB file to 0600 allows startup.
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        WitnessState::open(WitnessConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: Some(db_path),
+            signing_seed: Zeroizing::new(seed),
+            scrub_legacy_keys: false,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn legacy_witness_config_fails_closed_until_scrubbed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy-witness.db");
+        let legacy_seed: [u8; 32] = *b"LEGACY-WITNESS-PLAINTEXT-KEY-001";
+
+        prepare_sqlite_file(&db_path).unwrap();
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE witness_config (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    signing_seed BLOB NOT NULL
+                );
+                CREATE TABLE epoch_head_floors (
+                    did TEXT PRIMARY KEY,
+                    max_epoch_number INTEGER NOT NULL
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO witness_config (id, signing_seed) VALUES (1, ?1)",
+                params![legacy_seed.as_slice()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO epoch_head_floors (did, max_epoch_number) VALUES (?1, 7)",
+                params![ALICE_DID],
+            )
+            .unwrap();
+        }
+
+        let alice = TestCaller::new(ALICE_DID);
+        // Default open fails closed.
+        let err = WitnessState::open(WitnessConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: Some(db_path.clone()),
+            signing_seed: Zeroizing::new([0x55; 32]),
+            scrub_legacy_keys: false,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        });
+        assert!(matches!(err, Err(WitnessError::Config(_))));
+
+        // Opening with scrub_legacy_keys = true removes the table and vacuums key bytes while preserving state.
+        let state = WitnessState::open(WitnessConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: Some(db_path.clone()),
+            signing_seed: Zeroizing::new([0x55; 32]),
+            scrub_legacy_keys: true,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        })
+        .unwrap();
+        {
+            let conn = state.db.writer_lock();
+            let has_legacy: bool = conn
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'witness_config')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(!has_legacy);
+            let floor: i64 = conn
+                .query_row(
+                    "SELECT max_epoch_number FROM epoch_head_floors WHERE did = ?1",
+                    params![ALICE_DID],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(floor, 7);
+        }
+        drop(state);
+
+        let raw = std::fs::read(&db_path).unwrap();
+        assert!(
+            !raw.windows(legacy_seed.len()).any(|w| w == legacy_seed),
+            "legacy plaintext key bytes must be scrubbed from disk after vacuum"
+        );
     }
 }

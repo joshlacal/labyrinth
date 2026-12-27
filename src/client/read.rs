@@ -8,9 +8,9 @@ use crate::deletion::StoredRedaction;
 use crate::epoch::EpochKeys as _;
 use crate::mek::{self, Mek, MekSender};
 use crate::message::{
-    ArchivedReceipt, ControlSeqMarker, MlsTranscriptBinding, OwnerContent, SealedMessage,
-    SenderContent, open_owner_content, open_sender_committed_with_binding, open_sender_content,
-    verify_sender_device,
+    ArchivedReceipt, ControlSeqMarker, MlsTranscriptBinding, OwnerContent, OwnerMessage,
+    SealedMessage, SenderContent, open_owner_content, open_sender_committed_with_binding,
+    open_sender_content, verify_sender_device,
 };
 use crate::records::{Batch, BatchEntry, MekDistribution, OwnerBatch};
 use crate::store::{
@@ -213,7 +213,7 @@ pub struct ThreadHistory {
 pub(super) type Tombstone = (String, Option<String>);
 
 #[derive(Default)]
-struct ReadDirectoryCache {
+pub(super) struct ReadDirectoryCache {
     archived: Vec<labyrinth_protocol::MemberDeviceKeyBinding>,
     leaves: HashMap<String, Option<Vec<crate::store::MemberDeviceKey>>>,
     transport_keys: HashMap<String, Vec<crate::store::ChatDeviceKey>>,
@@ -224,7 +224,9 @@ struct ReadDirectoryCache {
 }
 
 impl ReadDirectoryCache {
-    fn for_thread(bindings: Option<&Vec<labyrinth_protocol::MemberDeviceKeyBinding>>) -> Self {
+    pub(super) fn for_thread(
+        bindings: Option<&Vec<labyrinth_protocol::MemberDeviceKeyBinding>>,
+    ) -> Self {
         Self {
             archived: bindings.cloned().unwrap_or_default(),
             ..Self::default()
@@ -385,6 +387,141 @@ pub(super) enum OpenedSealed {
     ControlMarker(Box<ControlSeqMarker>),
 }
 
+/// Sender batch wrapper that decodes `Batch::into_entries` at most once across
+/// `compute_receipts_required` and `open_batches`.
+pub(super) struct DecodedSenderBatch {
+    pub(super) author: String,
+    pub(super) rkey: String,
+    pub(super) order: Option<ServerOrder>,
+    pub(super) thread_id: String,
+    raw: Option<Batch>,
+    decoded: Option<Result<Vec<BatchEntry>>>,
+}
+
+impl DecodedSenderBatch {
+    pub(super) fn from_stored(stored: Stored<Batch>) -> Self {
+        let thread_id = stored.value.thread_id.clone();
+        Self {
+            author: stored.author,
+            rkey: stored.rkey,
+            order: stored.order,
+            thread_id,
+            raw: Some(stored.value),
+            decoded: None,
+        }
+    }
+
+    pub(super) fn entries(&mut self) -> &Result<Vec<BatchEntry>> {
+        if self.decoded.is_none() {
+            let res = match self.raw.take() {
+                Some(batch) => batch.into_entries(),
+                None => Err(Error::Malformed("batch already consumed")),
+            };
+            self.decoded = Some(res);
+        }
+        self.decoded.as_ref().expect("decoded just populated")
+    }
+
+    pub(super) fn into_entries(mut self) -> Result<Vec<BatchEntry>> {
+        if let Some(res) = self.decoded.take() {
+            return res;
+        }
+        match self.raw.take() {
+            Some(batch) => batch.into_entries(),
+            None => Err(Error::Malformed("batch already consumed")),
+        }
+    }
+}
+
+/// Owner batch wrapper that decodes `OwnerBatch::to_messages` at most once
+/// across `compute_receipts_required` and `open_owner_batches`.
+pub(super) struct DecodedOwnerBatch {
+    pub(super) thread_id: String,
+    raw: Option<OwnerBatch>,
+    decoded: Option<Result<Vec<OwnerMessage>>>,
+}
+
+impl DecodedOwnerBatch {
+    pub(super) fn from_stored(stored: Stored<OwnerBatch>) -> Self {
+        let thread_id = stored.value.thread_id.clone();
+        Self {
+            thread_id,
+            raw: Some(stored.value),
+            decoded: None,
+        }
+    }
+
+    pub(super) fn messages(&mut self) -> &Result<Vec<OwnerMessage>> {
+        if self.decoded.is_none() {
+            let res = match self.raw.take() {
+                Some(batch) => batch.to_messages(),
+                None => Err(Error::Malformed("owner batch already consumed")),
+            };
+            self.decoded = Some(res);
+        }
+        self.decoded.as_ref().expect("decoded just populated")
+    }
+
+    pub(super) fn into_messages(mut self) -> Result<Vec<OwnerMessage>> {
+        if let Some(res) = self.decoded.take() {
+            return res;
+        }
+        match self.raw.take() {
+            Some(batch) => batch.to_messages(),
+            None => Err(Error::Malformed("owner batch already consumed")),
+        }
+    }
+}
+
+/// Controls which `ownerBatch` items `open_owner_batches` decrypts and verifies.
+#[derive(Clone, Copy)]
+pub(super) enum OwnerReadMode<'a> {
+    /// Decrypt and verify all selected owner records (`load_owner_thread`,
+    /// `open_owner_record`, archive/re-archive, or unreadable conversation Space).
+    Full,
+    /// Healthy conversation Space (`space_readable`, no gaps, no quarantined peers):
+    /// only delete-for-me tombstones (`seq = None`, `sequencer_receipt = None`) are needed.
+    TombstonesOnly,
+    /// Degraded conversation Space (`space_readable`, with gaps or quarantined peers):
+    /// skip committed messages already in `space_message_ids` and control markers
+    /// already in `space_control_seqs`, while always checking tombstone candidates.
+    FillSpaceGaps {
+        space_message_ids: &'a HashSet<String>,
+        space_control_seqs: &'a HashSet<u64>,
+    },
+}
+
+/// Poll two futures concurrently to completion without external runtime crates
+/// and without `unsafe` code (`#![forbid(unsafe_code)]`, `wasm32`-safe).
+async fn join2<F1, F2>(f1: F1, f2: F2) -> (F1::Output, F2::Output)
+where
+    F1: core::future::Future,
+    F2: core::future::Future,
+{
+    let mut f1 = core::pin::pin!(f1);
+    let mut f2 = core::pin::pin!(f2);
+    let mut out1 = None;
+    let mut out2 = None;
+    core::future::poll_fn(|cx| {
+        if out1.is_none()
+            && let core::task::Poll::Ready(v) = f1.as_mut().poll(cx)
+        {
+            out1 = Some(v);
+        }
+        if out2.is_none()
+            && let core::task::Poll::Ready(v) = f2.as_mut().poll(cx)
+        {
+            out2 = Some(v);
+        }
+        if out1.is_some() && out2.is_some() {
+            core::task::Poll::Ready((out1.take().unwrap(), out2.take().unwrap()))
+        } else {
+            core::task::Poll::Pending
+        }
+    })
+    .await
+}
+
 impl Labyrinth {
     /// Determines whether `thread_id` requires `I13` sequencer receipts:
     /// either the directory already serves a `sequencer_receipt_key` for `thread_id`,
@@ -393,26 +530,31 @@ impl Labyrinth {
     pub(super) async fn compute_receipts_required(
         &mut self,
         thread_id: &str,
-        sender_batches: &[Stored<Batch>],
-        owner_batches: &[Stored<OwnerBatch>],
+        sender_batches: &mut [DecodedSenderBatch],
+        owner_batches: &mut [DecodedOwnerBatch],
+        dir_cache: &mut ReadDirectoryCache,
+        roster_membership: &mut HashMap<String, bool>,
     ) -> Result<bool> {
         if self.receipt_required(thread_id).await? {
             return Ok(true);
         }
-        let mut dir_cache =
-            ReadDirectoryCache::for_thread(self.member_device_bindings.get(thread_id));
-        let mut roster_membership: HashMap<String, bool> = HashMap::new();
         let leaves_tracked = if !sender_batches.is_empty() {
-            dir_cache
+            match dir_cache
                 .member_leaves(self.b.directory.as_ref(), thread_id, &self.did)
                 .await?
-                .is_some()
+            {
+                Some(own_leaves) => {
+                    roster_membership.insert(self.did.clone(), !own_leaves.is_empty());
+                    true
+                }
+                None => false,
+            }
         } else {
             false
         };
 
-        for b in sender_batches {
-            if b.value.thread_id != thread_id {
+        for b in sender_batches.iter_mut() {
+            if b.thread_id != thread_id {
                 continue;
             }
             if leaves_tracked {
@@ -430,7 +572,7 @@ impl Labyrinth {
                     continue;
                 }
             }
-            let Ok(entries) = b.value.entries() else {
+            let Ok(entries) = b.entries() else {
                 continue;
             };
             for entry in entries {
@@ -446,11 +588,11 @@ impl Labyrinth {
             }
         }
 
-        for b in owner_batches {
-            if b.value.thread_id != thread_id {
+        for b in owner_batches.iter_mut() {
+            if b.thread_id != thread_id {
                 continue;
             }
-            let Ok(msgs) = b.value.to_messages() else {
+            let Ok(msgs) = b.messages() else {
                 continue;
             };
             for m in msgs {
@@ -472,14 +614,26 @@ impl Labyrinth {
     /// a conversation Space that may no longer exist or admit this account.
     pub async fn load_owner_thread(&mut self, thread_id: &str) -> Result<ThreadHistory> {
         self.seed_store_writer_floors();
-        let batches = self
+        let mut batches: Vec<DecodedOwnerBatch> = self
             .b
             .mailbox
             .list_owner_batches(thread_id, TimeRange::ALL)
-            .await?;
+            .await?
+            .into_iter()
+            .map(DecodedOwnerBatch::from_stored)
+            .collect();
         self.sync_store_writer_floors()?;
+        let mut dir_cache =
+            ReadDirectoryCache::for_thread(self.member_device_bindings.get(thread_id));
+        let mut roster_membership = HashMap::new();
         let receipts_required = self
-            .compute_receipts_required(thread_id, &[], &batches)
+            .compute_receipts_required(
+                thread_id,
+                &mut [],
+                &mut batches,
+                &mut dir_cache,
+                &mut roster_membership,
+            )
             .await?;
         let mut history = ThreadHistory::default();
         let tombstones = self
@@ -490,6 +644,8 @@ impl Labyrinth {
                 None,
                 &mut history,
                 receipts_required,
+                &mut dir_cache,
+                OwnerReadMode::Full,
             )
             .await?;
         finish(&mut history, &tombstones);
@@ -507,9 +663,18 @@ impl Labyrinth {
             order: None,
             value: batch,
         };
-        let slice = vec![stored];
+        let mut slice = vec![DecodedOwnerBatch::from_stored(stored)];
+        let mut dir_cache =
+            ReadDirectoryCache::for_thread(self.member_device_bindings.get(&thread_id));
+        let mut roster_membership = HashMap::new();
         let receipts_required = self
-            .compute_receipts_required(&thread_id, &[], &slice)
+            .compute_receipts_required(
+                &thread_id,
+                &mut [],
+                &mut slice,
+                &mut dir_cache,
+                &mut roster_membership,
+            )
             .await?;
         let mut history = ThreadHistory::default();
         let tombstones = self
@@ -520,6 +685,8 @@ impl Labyrinth {
                 None,
                 &mut history,
                 receipts_required,
+                &mut dir_cache,
+                OwnerReadMode::Full,
             )
             .await?;
         finish(&mut history, &tombstones);
@@ -543,32 +710,48 @@ impl Labyrinth {
             ..ThreadHistory::default()
         };
         self.seed_store_writer_floors();
-        let batches = self.readable_quarantined(
-            &mut h,
+        let (batches_res, owner_res) = join2(
             self.b
                 .threads
-                .list_batches_quarantined(thread_id, None, TimeRange::ALL)
-                .await,
-        )?;
+                .list_batches_quarantined(thread_id, None, TimeRange::ALL),
+            self.b.mailbox.list_owner_batches(thread_id, TimeRange::ALL),
+        )
+        .await;
+        let batches = self.readable_quarantined(&mut h, batches_res)?;
         let batch_authors: Vec<String> = batches.iter().map(|b| b.author.clone()).collect();
-        let owner = self
-            .b
-            .mailbox
-            .list_owner_batches(thread_id, TimeRange::ALL)
-            .await?;
+        let owner = owner_res?;
         self.sync_store_writer_floors()?;
+        let mut decoded_batches: Vec<DecodedSenderBatch> = batches
+            .into_iter()
+            .map(DecodedSenderBatch::from_stored)
+            .collect();
+        let mut decoded_owner: Vec<DecodedOwnerBatch> = owner
+            .into_iter()
+            .map(DecodedOwnerBatch::from_stored)
+            .collect();
+        let mut dir_cache =
+            ReadDirectoryCache::for_thread(self.member_device_bindings.get(thread_id));
+        let mut roster_membership = HashMap::new();
         let receipts_required = self
-            .compute_receipts_required(thread_id, &batches, &owner)
+            .compute_receipts_required(
+                thread_id,
+                &mut decoded_batches,
+                &mut decoded_owner,
+                &mut dir_cache,
+                &mut roster_membership,
+            )
             .await?;
         let keep = |_: &str, ts: u64| range.contains(ts);
         self.open_batches(
             thread_id,
-            batches,
+            decoded_batches,
             &keep,
             None,
             &mut h,
             true,
             receipts_required,
+            &mut dir_cache,
+            &mut roster_membership,
         )
         .await?;
         let space_gaps = detect_receipt_seq_gaps(&h.messages, &h.control_markers);
@@ -576,29 +759,34 @@ impl Labyrinth {
             h.messages.iter().map(|m| m.message_id.clone()).collect();
         let space_control_seqs: HashSet<u64> =
             h.control_markers.iter().map(|c| c.marker.seq).collect();
-        let tombstones = self
-            .open_owner_batches(thread_id, owner, &keep, None, &mut h, receipts_required)
-            .await?;
         // An admitted Space is authoritative for message copies without gaps
         // or unreachable/quarantined peer shards. When `space_readable == false`,
         // when conversation-Space batches have missing `I13` seq gaps, OR when
         // any peer shard failed/quarantined (which can hide edge sequences),
         // merge verified `ownerBatch` copies for message IDs absent from the
         // conversation Space (`CB-45`, `P2-6`).
-        if h.space_readable {
-            if space_gaps.is_empty() && h.quarantined.is_empty() {
-                h.messages.retain(|m| m.source != MessageSource::Owner);
-                h.control_markers
-                    .retain(|c| c.source != MessageSource::Owner);
-            } else {
-                h.messages.retain(|m| {
-                    m.source != MessageSource::Owner || !space_message_ids.contains(&m.message_id)
-                });
-                h.control_markers.retain(|c| {
-                    c.source != MessageSource::Owner || !space_control_seqs.contains(&c.marker.seq)
-                });
+        let owner_mode = if !h.space_readable {
+            OwnerReadMode::Full
+        } else if space_gaps.is_empty() && h.quarantined.is_empty() {
+            OwnerReadMode::TombstonesOnly
+        } else {
+            OwnerReadMode::FillSpaceGaps {
+                space_message_ids: &space_message_ids,
+                space_control_seqs: &space_control_seqs,
             }
-        }
+        };
+        let tombstones = self
+            .open_owner_batches(
+                thread_id,
+                decoded_owner,
+                &keep,
+                None,
+                &mut h,
+                receipts_required,
+                &mut dir_cache,
+                owner_mode,
+            )
+            .await?;
         self.sync_store_writer_floors()?;
         finish(&mut h, &tombstones);
         h.shard_statuses = populate_shard_statuses(&batch_authors, &h.quarantined);
@@ -654,17 +842,16 @@ impl Labyrinth {
     pub(super) async fn open_batches(
         &mut self,
         thread_id: &str,
-        mut batches: Vec<Stored<Batch>>,
+        mut batches: Vec<DecodedSenderBatch>,
         keep: Keep<'_>,
         keep_id: Option<&(dyn Fn(&str) -> bool + Sync)>,
         h: &mut ThreadHistory,
         _strict: bool,
         receipts_required: bool,
+        dir_cache: &mut ReadDirectoryCache,
+        roster_membership: &mut HashMap<String, bool>,
     ) -> Result<()> {
         batches.sort_by_key(|b| b.order.map(|o| o.labyrinth_seq));
-        let mut dir_cache =
-            ReadDirectoryCache::for_thread(self.member_device_bindings.get(thread_id));
-        let mut roster_membership = HashMap::new();
         let mut leaves_tracked = false;
         if !batches.is_empty() {
             match dir_cache
@@ -698,15 +885,16 @@ impl Labyrinth {
                     is_member
                 };
                 if !is_member {
+                    let b_author = b.author.clone();
                     push_quarantine(
                         &mut h.quarantined,
-                        b.author.clone(),
+                        b_author.clone(),
                         QuarantineReason::NonParticipant,
                         "batch author is not a conversation participant",
                     );
                     if !receipts_required
-                        && b.value.thread_id == thread_id
-                        && let Ok(items) = b.value.entries()
+                        && b.thread_id == thread_id
+                        && let Ok(items) = b.into_entries()
                     {
                         for entry in items {
                             if let BatchEntry::Sealed(s) = entry
@@ -715,7 +903,7 @@ impl Labyrinth {
                                 h.undecryptable.push(Undecryptable {
                                     message_id: s.message_id,
                                     timestamp: s.timestamp,
-                                    sender: Some(b.author.clone()),
+                                    sender: Some(b_author.clone()),
                                     error: Error::BadPublicKey,
                                 });
                             }
@@ -724,9 +912,12 @@ impl Labyrinth {
                     continue;
                 }
             }
-            let author = Some(b.author.clone());
-            let items = if b.value.thread_id == thread_id {
-                b.value.into_entries()
+            let b_author = b.author.clone();
+            let b_rkey = b.rkey.clone();
+            let b_order = b.order;
+            let author = Some(b_author.clone());
+            let items = if b.thread_id == thread_id {
+                b.into_entries()
             } else {
                 Err(Error::Malformed("batch filed under another thread"))
             };
@@ -735,12 +926,12 @@ impl Labyrinth {
                 Err(error) => {
                     push_quarantine(
                         &mut h.quarantined,
-                        b.author.clone(),
+                        b_author,
                         QuarantineReason::MalformedRecord,
                         error.to_string(),
                     );
                     h.undecryptable.push(Undecryptable {
-                        message_id: format!("batch:{}", b.rkey),
+                        message_id: format!("batch:{b_rkey}"),
                         timestamp: 0,
                         sender: author,
                         error,
@@ -767,18 +958,18 @@ impl Labyrinth {
                         redaction,
                     } => {
                         if self
-                            .verify_redaction(thread_id, &b.author, &message_id, &redaction)
+                            .verify_redaction(thread_id, &b_author, &message_id, &redaction)
                             .await
                         {
                             h.redacted.push(RedactedMessage {
                                 message_id,
                                 timestamp,
-                                sender: b.author.clone(),
+                                sender: b_author.clone(),
                             });
                         } else {
                             push_quarantine(
                                 &mut h.quarantined,
-                                b.author.clone(),
+                                b_author.clone(),
                                 QuarantineReason::InvalidRedaction,
                                 format!("unverifiable redaction on {message_id}"),
                             );
@@ -795,7 +986,7 @@ impl Labyrinth {
                 if s.timestamp > i64::MAX as u64 {
                     push_quarantine(
                         &mut h.quarantined,
-                        b.author.clone(),
+                        b_author.clone(),
                         QuarantineReason::TimestampOutOfRange,
                         format!("timestamp {} exceeds i64::MAX", s.timestamp),
                     );
@@ -807,15 +998,15 @@ impl Labyrinth {
                     });
                     continue;
                 }
-                let at = VouchAt::of(b.order, s.timestamp);
+                let at = VouchAt::of(b_order, s.timestamp);
                 match self
                     .open_sealed_bounded(
                         thread_id,
-                        &b.author,
+                        &b_author,
                         &s,
                         at,
                         receipts_required,
-                        &mut dir_cache,
+                        dir_cache,
                         &mut mek_lookups,
                         &mut h.quarantined,
                     )
@@ -827,7 +1018,7 @@ impl Labyrinth {
                                 thread_id: thread_id.to_owned(),
                                 message_id: s.message_id.clone(),
                                 timestamp: s.timestamp,
-                                sender: Some(b.author.clone()),
+                                sender: Some(b_author.clone()),
                                 frame,
                                 archived_receipt: None,
                                 frame_nonce: None,
@@ -843,7 +1034,7 @@ impl Labyrinth {
                             mls_binding,
                             sender,
                         } => {
-                            let source = if sender == b.author {
+                            let source = if sender == b_author {
                                 MessageSource::Sender
                             } else {
                                 MessageSource::Witness
@@ -867,7 +1058,7 @@ impl Labyrinth {
                                 message_id: s.message_id.clone(),
                                 timestamp: s.timestamp,
                                 marker: *marker,
-                                archived_by: Some(b.author.clone()),
+                                archived_by: Some(b_author.clone()),
                                 source: MessageSource::Sender,
                             });
                         }
@@ -960,27 +1151,55 @@ impl Labyrinth {
 
     /// Opens my owner batches into `h`; returns the delete-for-me
     /// tombstones among them.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn open_owner_batches(
         &mut self,
         thread_id: &str,
-        batches: Vec<Stored<OwnerBatch>>,
+        batches: Vec<DecodedOwnerBatch>,
         keep: Keep<'_>,
         keep_id: Option<&(dyn Fn(&str) -> bool + Sync)>,
         h: &mut ThreadHistory,
         receipts_required: bool,
+        dir_cache: &mut ReadDirectoryCache,
+        mode: OwnerReadMode<'_>,
     ) -> Result<Vec<Tombstone>> {
         let mut tombstones = Vec::new();
         for b in batches {
-            for m in b.value.to_messages()? {
+            for m in b.into_messages()? {
                 if m.thread_id != thread_id {
                     continue;
                 }
                 if keep_id.is_some_and(|pred| !pred(&m.message_id)) {
                     continue;
                 }
+                match mode {
+                    OwnerReadMode::Full => {}
+                    OwnerReadMode::TombstonesOnly => {
+                        // Delete-for-me tombstones always set `seq = None` and
+                        // `sequencer_receipt = None` (`seal_owner_tombstone`).
+                        if m.sequencer_receipt.is_some() || m.seq.is_some() {
+                            continue;
+                        }
+                    }
+                    OwnerReadMode::FillSpaceGaps {
+                        space_message_ids,
+                        space_control_seqs,
+                    } => {
+                        if m.sequencer_receipt.is_some()
+                            && space_message_ids.contains(&m.message_id)
+                        {
+                            continue;
+                        }
+                        if m.sequencer_receipt.is_none()
+                            && m.seq.is_some_and(|seq| space_control_seqs.contains(&seq))
+                        {
+                            continue;
+                        }
+                    }
+                }
                 let selected = keep(&m.message_id, m.timestamp);
                 if m.timestamp > i64::MAX as u64 {
-                    if selected {
+                    if selected && !matches!(mode, OwnerReadMode::TombstonesOnly) {
                         h.undecryptable.push(Undecryptable {
                             message_id: m.message_id,
                             timestamp: m.timestamp,
@@ -1002,8 +1221,21 @@ impl Labyrinth {
                         Err(err) => Err(err),
                     }
                 };
+                if matches!(mode, OwnerReadMode::TombstonesOnly) {
+                    if let Ok(OwnerContent::Tombstone { author }) = opened {
+                        tombstones.push((m.message_id, author));
+                    }
+                    continue;
+                }
                 match opened {
                     Ok(OwnerContent::Frame(frame)) if selected => {
+                        if let OwnerReadMode::FillSpaceGaps {
+                            space_message_ids, ..
+                        } = mode
+                            && space_message_ids.contains(&m.message_id)
+                        {
+                            continue;
+                        }
                         if m.sequencer_receipt.is_some() || receipts_required {
                             h.undecryptable.push(Undecryptable {
                                 message_id: m.message_id,
@@ -1027,6 +1259,13 @@ impl Labyrinth {
                         }
                     }
                     Ok(OwnerContent::AttributedFrame { sender_did, frame }) if selected => {
+                        if let OwnerReadMode::FillSpaceGaps {
+                            space_message_ids, ..
+                        } = mode
+                            && space_message_ids.contains(&m.message_id)
+                        {
+                            continue;
+                        }
                         if m.sequencer_receipt.is_some() || receipts_required {
                             h.undecryptable.push(Undecryptable {
                                 message_id: m.message_id,
@@ -1050,6 +1289,13 @@ impl Labyrinth {
                         }
                     }
                     Ok(OwnerContent::CommittedFrame { frame_nonce, frame }) if selected => {
+                        if let OwnerReadMode::FillSpaceGaps {
+                            space_message_ids, ..
+                        } = mode
+                            && space_message_ids.contains(&m.message_id)
+                        {
+                            continue;
+                        }
                         let verified = async {
                             let archived = m
                                 .sequencer_receipt
@@ -1063,14 +1309,11 @@ impl Labyrinth {
                                 &frame,
                             )
                             .map_err(|_| Error::ReceiptCommitmentMismatch)?;
-                            let mut dir_cache = ReadDirectoryCache::for_thread(
-                                self.member_device_bindings.get(thread_id),
-                            );
                             self.verify_original_sender_attestation_cached(
                                 thread_id,
                                 &m.message_id,
                                 archived,
-                                &mut dir_cache,
+                                dir_cache,
                             )
                             .await
                         }
@@ -1100,6 +1343,13 @@ impl Labyrinth {
                         tombstones.push((m.message_id, author));
                     }
                     Ok(OwnerContent::ControlMarker(marker)) if selected => {
+                        if let OwnerReadMode::FillSpaceGaps {
+                            space_control_seqs, ..
+                        } = mode
+                            && space_control_seqs.contains(&marker.seq)
+                        {
+                            continue;
+                        }
                         let verified = async {
                             if m.sequencer_receipt.is_some() {
                                 return Err(Error::ReceiptCommitmentMismatch);
@@ -1919,5 +2169,82 @@ fn dedupe(h: &mut ThreadHistory) {
         kept_marker_seqs.insert(cm.marker.seq);
         kept_marker_entries.insert(entry_key);
         h.control_markers.push(cm);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::records::{Bytes, OwnerMessageDef, SealedMessageDef, nsid};
+
+    #[test]
+    fn decoded_sender_batch_decodes_once_and_reuses_result() {
+        let batch = Batch {
+            type_: nsid::BATCH.into(),
+            thread_id: "t1".into(),
+            items: vec![SealedMessageDef {
+                message_id: "m1".into(),
+                seq: Some(1),
+                timestamp: 100,
+                mek_id: Bytes(vec![1; 12]),
+                sender_transport_pubkey: Bytes(vec![2; 32]),
+                signed_enc_message: Bytes(vec![3; 64]),
+                sequencer_receipt: None,
+                redaction: None,
+            }],
+            created_at: "2026-01-01T00:00:00Z".into(),
+        };
+        let mut decoded = DecodedSenderBatch::from_stored(Stored {
+            author: "did:plc:alice".into(),
+            rkey: "r1".into(),
+            order: None,
+            value: batch,
+        });
+        assert!(decoded.raw.is_some());
+        assert!(decoded.decoded.is_none());
+
+        let entries_ref = decoded.entries().as_ref().expect("first decode succeeds");
+        assert_eq!(entries_ref.len(), 1);
+        // Raw batch was consumed on first decode; second call reuses cached entries.
+        assert!(decoded.raw.is_none());
+        assert!(decoded.decoded.is_some());
+
+        let entries_owned = decoded.into_entries().expect("reuses cached decode");
+        assert_eq!(entries_owned.len(), 1);
+    }
+
+    #[test]
+    fn decoded_owner_batch_decodes_once_and_preserves_errors() {
+        let malformed = OwnerBatch {
+            type_: nsid::OWNER_BATCH.into(),
+            thread_id: "t1".into(),
+            items: vec![OwnerMessageDef {
+                thread_id: "other-thread".into(),
+                message_id: "m1".into(),
+                seq: None,
+                timestamp: 100,
+                epoch_number: 1,
+                version: 5,
+                encrypted: Bytes(vec![0; 32]),
+                sequencer_receipt: None,
+            }],
+            created_at: "2026-01-01T00:00:00Z".into(),
+        };
+        let mut decoded = DecodedOwnerBatch::from_stored(Stored {
+            author: "did:plc:alice".into(),
+            rkey: "r1".into(),
+            order: None,
+            value: malformed,
+        });
+        assert!(decoded.messages().is_err());
+        assert!(decoded.raw.is_none());
+        assert!(decoded.into_messages().is_err());
+    }
+
+    #[test]
+    fn join2_polls_both_futures_to_completion() {
+        let (a, b) = futures::executor::block_on(join2(async { 40 + 2 }, async { "ok" }));
+        assert_eq!(a, 42);
+        assert_eq!(b, "ok");
     }
 }

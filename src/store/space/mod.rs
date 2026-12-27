@@ -7,7 +7,7 @@ pub mod thread;
 pub use petrel_spaces;
 pub use thread::{SequencedSpaceThreadStore, SpaceThreadStore, batch_cid};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use serde::de::DeserializeOwned;
@@ -824,6 +824,36 @@ impl KeyPublisher for NoopKeyPublisher {
     }
 }
 
+#[derive(Default)]
+struct OwnerBatchCache {
+    /// Mailbox commit revision (`repoRev`) observed when `by_thread` was populated.
+    rev: Option<String>,
+    /// Monotonic local invalidation counter to prevent concurrent writes from
+    /// being overwritten by an in-flight cache fill.
+    generation: u64,
+    by_thread: HashMap<String, Vec<Stored<OwnerBatch>>>,
+}
+
+impl OwnerBatchCache {
+    fn invalidate(&mut self) {
+        self.rev = None;
+        self.generation = self.generation.wrapping_add(1);
+        self.by_thread.clear();
+    }
+
+    fn get(&self, thread_id: Option<&str>) -> Vec<Stored<OwnerBatch>> {
+        match thread_id {
+            Some(tid) => self.by_thread.get(tid).cloned().unwrap_or_default(),
+            None => {
+                let mut all: Vec<Stored<OwnerBatch>> =
+                    self.by_thread.values().flatten().cloned().collect();
+                all.sort_by(|a, b| a.rkey.cmp(&b.rkey));
+                all
+            }
+        }
+    }
+}
+
 /// A personal mailbox in the owner's own Space on its PDS.
 pub struct SpaceMailboxStore {
     did: String,
@@ -835,6 +865,7 @@ pub struct SpaceMailboxStore {
     page: usize,
     floors: WriterRevFloors,
     version_floors: OwnerStateVersionFloors,
+    owner_batch_cache: Mutex<OwnerBatchCache>,
 }
 
 impl SpaceMailboxStore {
@@ -855,6 +886,7 @@ impl SpaceMailboxStore {
             page: LIST_LIMIT,
             floors: WriterRevFloors::new(),
             version_floors: OwnerStateVersionFloors::new(),
+            owner_batch_cache: Mutex::new(OwnerBatchCache::default()),
         }
     }
 
@@ -1410,10 +1442,63 @@ impl SpaceMailboxStore {
         }
     }
 
+    fn invalidate_owner_batch_cache(&self) {
+        self.owner_batch_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .invalidate();
+    }
+
     async fn owner_batches(&self, thread_id: Option<&str>) -> Result<Vec<Stored<OwnerBatch>>> {
-        Ok(self
-            .list::<OwnerBatch>(nsid::OWNER_BATCH)
-            .await?
+        let gen_before = self
+            .owner_batch_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation;
+        let observed_rev = match self.observe_space_revision().await {
+            Ok(rev) => rev,
+            Err(err @ Error::WriterRollback { .. }) => return Err(err),
+            Err(_) => None,
+        };
+        if let Some(ref rev) = observed_rev {
+            let guard = self
+                .owner_batch_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.rev.as_deref() == Some(rev.as_str()) {
+                return Ok(guard.get(thread_id));
+            }
+        }
+        let listed = self.list::<OwnerBatch>(nsid::OWNER_BATCH).await?;
+        if let Some(rev) = observed_rev {
+            let mut by_thread: HashMap<String, Vec<Stored<OwnerBatch>>> = HashMap::new();
+            for (k, b) in listed {
+                let stored = self.stored(k, b);
+                by_thread
+                    .entry(stored.value.thread_id.clone())
+                    .or_default()
+                    .push(stored);
+            }
+            let mut guard = self
+                .owner_batch_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.generation == gen_before {
+                guard.rev = Some(rev);
+                guard.by_thread = by_thread;
+                return Ok(guard.get(thread_id));
+            }
+            return Ok(match thread_id {
+                Some(tid) => by_thread.remove(tid).unwrap_or_default(),
+                None => {
+                    let mut all: Vec<Stored<OwnerBatch>> =
+                        by_thread.into_values().flatten().collect();
+                    all.sort_by(|a, b| a.rkey.cmp(&b.rkey));
+                    all
+                }
+            });
+        }
+        Ok(listed
             .into_iter()
             .filter(|(_, b)| thread_id.is_none_or(|t| b.thread_id == t))
             .map(|(k, b)| self.stored(k, b))
@@ -1727,6 +1812,7 @@ impl MailboxStore for SpaceMailboxStore {
                 value: encoded.clone(),
             }])
             .await?;
+        self.invalidate_owner_batch_cache();
         let [
             WriteResult {
                 uri: Some(uri),
@@ -1910,6 +1996,7 @@ impl MailboxStore for SpaceMailboxStore {
                 self.apply(&writes).await?;
             }
         }
+        self.invalidate_owner_batch_cache();
         self.version_floors.clear();
         self.keys.retract().await
     }
