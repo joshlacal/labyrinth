@@ -4,10 +4,12 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead as _, BufReader, Write as _};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -56,7 +58,147 @@ const CANARY: &[u8] = b"catbird.labyrinth.recovery_share.kek.canary.v1";
 /// window before engaging `429 RateLimited` lockout.
 pub const MAX_BAD_ATTEMPTS: u32 = 5;
 pub const DEFAULT_LOCKOUT_SECS: u64 = 300;
+/// Default maximum number of tracked entries in each `RateLimiter` map (`by_did`, `by_ip`).
+pub const DEFAULT_RATE_LIMITER_MAX_ENTRIES: usize = 65_536;
+/// Default maximum number of permanent tombstones permitted for a single DID.
+pub const DEFAULT_MAX_TOMBSTONES_PER_DID: usize = 256;
+/// Default global ceiling on total tombstones stored across all DIDs.
+pub const DEFAULT_MAX_TOMBSTONES_TOTAL: usize = 1_000_000;
 const MAX_SHARES_PER_DID: usize = 32;
+
+/// An IP address or CIDR range identifying a trusted reverse proxy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IpCidr {
+    V4 { network: u32, prefix_len: u8 },
+    V6 { network: u128, prefix_len: u8 },
+}
+
+impl IpCidr {
+    /// Returns `true` if `ip` falls inside this CIDR range.
+    ///
+    /// IPv4-mapped IPv6 addresses (e.g. `::ffff:127.0.0.1`) are normalized to
+    /// canonical IPv4 when matching against IPv4 CIDRs so dual-stack listeners
+    /// match IPv4 trusted-proxy entries cleanly.
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (*self, ip) {
+            (
+                Self::V4 {
+                    network,
+                    prefix_len,
+                },
+                ip,
+            ) => match ip.to_canonical() {
+                IpAddr::V4(v4) => {
+                    let mask = if prefix_len == 0 {
+                        0
+                    } else {
+                        u32::MAX << (32 - prefix_len)
+                    };
+                    (u32::from(v4) & mask) == network
+                }
+                IpAddr::V6(_) => false,
+            },
+            (
+                Self::V6 {
+                    network,
+                    prefix_len,
+                },
+                IpAddr::V6(v6),
+            ) => {
+                let mask = if prefix_len == 0 {
+                    0
+                } else {
+                    u128::MAX << (128 - prefix_len)
+                };
+                (u128::from(v6) & mask) == network
+            }
+            (Self::V6 { .. }, IpAddr::V4(_)) => false,
+        }
+    }
+}
+
+impl FromStr for IpCidr {
+    type Err = RecoveryError;
+
+    fn from_str(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(RecoveryError::Config("empty trusted proxy entry".into()));
+        }
+        if let Some((addr_part, prefix_part)) = trimmed.split_once('/') {
+            let ip: IpAddr = addr_part
+                .trim()
+                .parse()
+                .map_err(|_| RecoveryError::Config(format!("invalid CIDR IP '{trimmed}'")))?;
+            let prefix_len: u8 = prefix_part
+                .trim()
+                .parse()
+                .map_err(|_| RecoveryError::Config(format!("invalid CIDR prefix '{trimmed}'")))?;
+            match ip {
+                IpAddr::V4(v4) => {
+                    if prefix_len > 32 {
+                        return Err(RecoveryError::Config(format!(
+                            "IPv4 CIDR prefix out of range in '{trimmed}'"
+                        )));
+                    }
+                    let mask = if prefix_len == 0 {
+                        0
+                    } else {
+                        u32::MAX << (32 - prefix_len)
+                    };
+                    Ok(Self::V4 {
+                        network: u32::from(v4) & mask,
+                        prefix_len,
+                    })
+                }
+                IpAddr::V6(v6) => {
+                    if prefix_len > 128 {
+                        return Err(RecoveryError::Config(format!(
+                            "IPv6 CIDR prefix out of range in '{trimmed}'"
+                        )));
+                    }
+                    let mask = if prefix_len == 0 {
+                        0
+                    } else {
+                        u128::MAX << (128 - prefix_len)
+                    };
+                    Ok(Self::V6 {
+                        network: u128::from(v6) & mask,
+                        prefix_len,
+                    })
+                }
+            }
+        } else {
+            let ip: IpAddr = trimmed
+                .parse()
+                .map_err(|_| RecoveryError::Config(format!("invalid proxy IP '{trimmed}'")))?;
+            match ip.to_canonical() {
+                IpAddr::V4(v4) => Ok(Self::V4 {
+                    network: u32::from(v4),
+                    prefix_len: 32,
+                }),
+                IpAddr::V6(v6) => Ok(Self::V6 {
+                    network: u128::from(v6),
+                    prefix_len: 128,
+                }),
+            }
+        }
+    }
+}
+
+/// Parses a comma-separated list of trusted proxy IPs or CIDR ranges (e.g.
+/// `127.0.0.1,::1,10.0.0.0/8`). Empty segments are ignored.
+pub fn parse_trusted_proxies(raw: &str) -> Result<Vec<IpCidr>> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        out.push(trimmed.parse()?);
+    }
+    Ok(out)
+}
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -451,6 +593,7 @@ struct TombstoneJournal {
     file: File,
     mac_key: Zeroizing<[u8; 32]>,
     entries: HashMap<(String, [u8; 16]), String>,
+    counts_by_did: HashMap<String, usize>,
 }
 
 impl TombstoneJournal {
@@ -484,6 +627,7 @@ impl TombstoneJournal {
             .open(path)?;
         let len = file.metadata()?.len();
         let mut entries = HashMap::new();
+        let mut counts_by_did = HashMap::new();
         if len == 0 {
             let mac = Self::compute_mac(&mac_key, TOMBSTONE_HEADER_PREFIX);
             writeln!(file, "{TOMBSTONE_HEADER_PREFIX}|{mac}")?;
@@ -532,13 +676,17 @@ impl TombstoneJournal {
                     .try_into()
                     .map_err(|_| RecoveryError::Config("invalid tombstone vid length".into()))?;
                 let deleted_at = parts[3].to_owned();
-                entries.entry((did, vid)).or_insert(deleted_at);
+                if let Entry::Vacant(slot) = entries.entry((did.clone(), vid)) {
+                    slot.insert(deleted_at);
+                    *counts_by_did.entry(did).or_insert(0) += 1;
+                }
             }
         }
         Ok(Self {
             file,
             mac_key,
             entries,
+            counts_by_did,
         })
     }
 
@@ -550,6 +698,14 @@ impl TombstoneJournal {
 
     fn contains(&self, did: &str, vid: &[u8; 16]) -> bool {
         self.entries.contains_key(&(did.to_owned(), *vid))
+    }
+
+    fn count_for_did(&self, did: &str) -> usize {
+        self.counts_by_did.get(did).copied().unwrap_or(0)
+    }
+
+    fn total_count(&self) -> usize {
+        self.entries.len()
     }
 
     /// Append and `fsync` the tombstone BEFORE wiping SQLite ciphertext.
@@ -569,6 +725,7 @@ impl TombstoneJournal {
         self.file.flush()?;
         self.file.sync_all()?;
         self.entries.insert(key, deleted_at.to_owned());
+        *self.counts_by_did.entry(did.to_owned()).or_insert(0) += 1;
         Ok(())
     }
 }
@@ -580,62 +737,153 @@ struct AttemptWindow {
     locked_until: Option<Instant>,
 }
 
+impl AttemptWindow {
+    fn is_expired(&self, now: Instant, lockout: Duration) -> bool {
+        match self.locked_until {
+            Some(until) => now >= until,
+            None => now.duration_since(self.window_started) >= lockout,
+        }
+    }
+}
+
 struct RateLimiter {
     max_bad_attempts: u32,
     lockout: Duration,
+    max_entries: usize,
     by_did: HashMap<String, AttemptWindow>,
     by_ip: HashMap<String, AttemptWindow>,
 }
 
 impl RateLimiter {
-    fn new(max_bad_attempts: u32, lockout: Duration) -> Self {
+    fn new(max_bad_attempts: u32, lockout: Duration, max_entries: usize) -> Self {
         Self {
             max_bad_attempts: max_bad_attempts.max(1),
             lockout,
+            max_entries: max_entries.max(1),
             by_did: HashMap::new(),
             by_ip: HashMap::new(),
         }
     }
 
-    fn check_key(map: &mut HashMap<String, AttemptWindow>, key: &str, now: Instant) -> Option<u64> {
-        let entry = map.get_mut(key)?;
+    fn check_key(
+        map: &mut HashMap<String, AttemptWindow>,
+        key: &str,
+        now: Instant,
+        lockout: Duration,
+    ) -> Option<u64> {
+        let entry = map.get(key)?;
         if let Some(until) = entry.locked_until {
             if now < until {
                 return Some((until - now).as_secs().max(1));
             }
             map.remove(key);
+        } else if now.duration_since(entry.window_started) >= lockout {
+            map.remove(key);
         }
         None
     }
 
-    fn check_allowed(&mut self, did: &str, ip: &str) -> core::result::Result<(), u64> {
-        let now = Instant::now();
-        if let Some(secs) = Self::check_key(&mut self.by_did, did, now) {
+    fn ensure_capacity(
+        map: &mut HashMap<String, AttemptWindow>,
+        key: &str,
+        max_entries: usize,
+        now: Instant,
+        lockout: Duration,
+    ) {
+        if map.contains_key(key) || map.len() < max_entries {
+            return;
+        }
+        map.retain(|_, entry| !entry.is_expired(now, lockout));
+        while map.len() >= max_entries {
+            // Prefer evicting the oldest inactive (unlocked) window first.
+            let victim = map
+                .iter()
+                .filter(|(_, entry)| entry.locked_until.is_none())
+                .min_by_key(|(_, entry)| entry.window_started)
+                .map(|(k, _)| k.clone())
+                // If every slot holds an active lockout, evict the soonest to expire.
+                .or_else(|| {
+                    map.iter()
+                        .min_by_key(|(_, entry)| entry.locked_until.unwrap_or(entry.window_started))
+                        .map(|(k, _)| k.clone())
+                });
+            match victim {
+                Some(k) => {
+                    map.remove(&k);
+                }
+                None => break,
+            }
+        }
+    }
+
+    fn check_allowed(&mut self, did: &str, ip: Option<&str>) -> core::result::Result<(), u64> {
+        self.check_allowed_at(did, ip, Instant::now())
+    }
+
+    fn check_allowed_at(
+        &mut self,
+        did: &str,
+        ip: Option<&str>,
+        now: Instant,
+    ) -> core::result::Result<(), u64> {
+        if let Some(secs) = Self::check_key(&mut self.by_did, did, now, self.lockout) {
             return Err(secs);
         }
-        if let Some(secs) = Self::check_key(&mut self.by_ip, ip, now) {
+        if let Some(ip) = ip
+            && let Some(secs) = Self::check_key(&mut self.by_ip, ip, now, self.lockout)
+        {
             return Err(secs);
         }
         Ok(())
     }
 
-    fn record_bad_attempt(&mut self, did: &str, ip: &str) {
-        let now = Instant::now();
-        for (map, key) in [(&mut self.by_did, did), (&mut self.by_ip, ip)] {
-            let entry = map.entry(key.to_owned()).or_insert_with(|| AttemptWindow {
-                failures: 0,
-                window_started: now,
-                locked_until: None,
-            });
-            if now.duration_since(entry.window_started) >= self.lockout {
-                entry.failures = 0;
-                entry.window_started = now;
-                entry.locked_until = None;
-            }
-            entry.failures = entry.failures.saturating_add(1);
-            if entry.failures >= self.max_bad_attempts {
-                entry.locked_until = Some(now + self.lockout);
-            }
+    fn record_bad_attempt(&mut self, did: &str, ip: Option<&str>) {
+        self.record_bad_attempt_at(did, ip, Instant::now());
+    }
+
+    fn record_bad_attempt_at(&mut self, did: &str, ip: Option<&str>, now: Instant) {
+        Self::record_in_map(
+            &mut self.by_did,
+            did,
+            self.max_bad_attempts,
+            self.lockout,
+            self.max_entries,
+            now,
+        );
+        if let Some(ip) = ip {
+            Self::record_in_map(
+                &mut self.by_ip,
+                ip,
+                self.max_bad_attempts,
+                self.lockout,
+                self.max_entries,
+                now,
+            );
+        }
+    }
+
+    fn record_in_map(
+        map: &mut HashMap<String, AttemptWindow>,
+        key: &str,
+        max_bad_attempts: u32,
+        lockout: Duration,
+        max_entries: usize,
+        now: Instant,
+    ) {
+        Self::ensure_capacity(map, key, max_entries, now, lockout);
+        let entry = map.entry(key.to_owned()).or_insert_with(|| AttemptWindow {
+            failures: 0,
+            window_started: now,
+            locked_until: None,
+        });
+        if now.duration_since(entry.window_started) >= lockout {
+            entry.failures = 0;
+            entry.window_started = now;
+            entry.locked_until = None;
+        }
+        entry.failures = entry.failures.saturating_add(1);
+        if entry.failures >= max_bad_attempts {
+            entry.locked_until = Some(now + lockout);
         }
     }
 
@@ -652,6 +900,14 @@ pub struct RecoveryConfig {
     pub kek_bytes: Zeroizing<Vec<u8>>,
     pub max_bad_attempts: u32,
     pub lockout_secs: u64,
+    /// Maximum number of entries retained in each `RateLimiter` map (`by_did`, `by_ip`).
+    pub rate_limiter_max_entries: usize,
+    /// Trusted reverse-proxy IPs or CIDR ranges permitted to supply `X-Forwarded-For`.
+    pub trusted_proxies: Vec<IpCidr>,
+    /// Maximum number of permanent tombstones permitted for a single DID.
+    pub max_tombstones_per_did: usize,
+    /// Global ceiling on total tombstones stored across all DIDs.
+    pub max_tombstones_total: usize,
     /// Finds the signing keys that prove which account is calling.
     pub key_resolver: Arc<dyn ServiceAuthKeyResolver>,
 }
@@ -665,8 +921,11 @@ pub struct RecoveryState {
     service_endpoint: Mutex<String>,
     crypto: RecoveryCrypto,
     tombstones: Mutex<TombstoneJournal>,
+    max_tombstones_per_did: usize,
+    max_tombstones_total: usize,
     db: Mutex<Connection>,
     limiter: Mutex<RateLimiter>,
+    trusted_proxies: Vec<IpCidr>,
     caller_auth: CallerAuth,
 }
 
@@ -796,11 +1055,15 @@ impl RecoveryState {
             service_endpoint: Mutex::new(default_endpoint),
             crypto,
             tombstones: Mutex::new(journal),
+            max_tombstones_per_did: config.max_tombstones_per_did,
+            max_tombstones_total: config.max_tombstones_total,
             db: Mutex::new(conn),
             limiter: Mutex::new(RateLimiter::new(
                 config.max_bad_attempts,
                 Duration::from_secs(config.lockout_secs.max(1)),
+                config.rate_limiter_max_entries,
             )),
+            trusted_proxies: config.trusted_proxies,
         }))
     }
 
@@ -875,6 +1138,10 @@ impl RecoveryServer {
             kek_bytes: Zeroizing::new(kek_bytes),
             max_bad_attempts: MAX_BAD_ATTEMPTS,
             lockout_secs: DEFAULT_LOCKOUT_SECS,
+            rate_limiter_max_entries: DEFAULT_RATE_LIMITER_MAX_ENTRIES,
+            trusted_proxies: Vec::new(),
+            max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
+            max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
             key_resolver,
         };
         let state = RecoveryState::open(config)?;
@@ -988,9 +1255,55 @@ fn require_own_account(caller: &str, stated: Option<&str>) -> Result<()> {
     }
 }
 
-fn client_ip(peer: Option<Extension<ConnectInfo<SocketAddr>>>) -> String {
-    peer.map(|Extension(ConnectInfo(addr))| addr.ip().to_string())
-        .unwrap_or_else(|| "local".to_owned())
+fn is_trusted_proxy(ip: IpAddr, trusted_proxies: &[IpCidr]) -> bool {
+    trusted_proxies.iter().any(|cidr| cidr.contains(ip))
+}
+
+/// Resolves the rate-limiting client IP for a request.
+///
+/// - Inspects `X-Forwarded-For` ONLY when the peer `SocketAddr` belongs to `trusted_proxies`,
+///   picking the right-most untrusted hop.
+/// - Returns `None` (skipping per-IP lockout while retaining per-DID lockout) when:
+///   - `peer` is absent (in-process router tests),
+///   - `peer` is a trusted proxy and no valid untrusted forwarded IP exists, or
+///   - `peer` is a loopback address outside `trusted_proxies`.
+/// - For non-loopback peers outside `trusted_proxies`, ignores `X-Forwarded-For` and
+///   returns the peer's canonical IP.
+fn client_ip(
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: &HeaderMap,
+    trusted_proxies: &[IpCidr],
+) -> Option<String> {
+    let Extension(ConnectInfo(addr)) = peer?;
+    let peer_ip = addr.ip().to_canonical();
+    if is_trusted_proxy(peer_ip, trusted_proxies) {
+        let mut hops = Vec::new();
+        for header_val in headers.get_all("x-forwarded-for") {
+            let Ok(raw) = header_val.to_str() else {
+                return None;
+            };
+            for part in raw.split(',') {
+                let trimmed = part.trim();
+                if !trimmed.is_empty() {
+                    hops.push(trimmed);
+                }
+            }
+        }
+        for hop in hops.into_iter().rev() {
+            let Ok(hop_ip) = hop.parse::<IpAddr>() else {
+                return None;
+            };
+            let canonical = hop_ip.to_canonical();
+            if !is_trusted_proxy(canonical, trusted_proxies) {
+                return Some(canonical.to_string());
+            }
+        }
+        return None;
+    }
+    if peer_ip.is_loopback() {
+        return None;
+    }
+    Some(peer_ip.to_string())
 }
 
 async fn well_known_did(State(state): State<Arc<RecoveryState>>) -> Json<Value> {
@@ -1084,6 +1397,29 @@ async fn put_recovery_share(
     })))
 }
 
+fn check_tombstone_quota(
+    tombstones: &TombstoneJournal,
+    did: &str,
+    max_per_did: usize,
+    max_total: usize,
+) -> Result<()> {
+    if tombstones.count_for_did(did) >= max_per_did {
+        return Err(RecoveryError::api(
+            StatusCode::TOO_MANY_REQUESTS,
+            "RecoveryTombstoneLimitReached",
+            "maximum deleted recovery shares per account reached",
+        ));
+    }
+    if tombstones.total_count() >= max_total {
+        return Err(RecoveryError::api(
+            StatusCode::TOO_MANY_REQUESTS,
+            "RecoveryTombstoneLimitReached",
+            "custodian tombstone capacity reached",
+        ));
+    }
+    Ok(())
+}
+
 fn refuse_tombstoned(state: &RecoveryState, did: &str, vid: &[u8; 16]) -> Result<()> {
     let tombstones = state
         .tombstones
@@ -1170,6 +1506,18 @@ fn store_share(
             "maximum live recovery shares per account reached",
         ));
     }
+    {
+        let tombstones = state
+            .tombstones
+            .lock()
+            .map_err(|_| RecoveryError::internal())?;
+        check_tombstone_quota(
+            &tombstones,
+            did,
+            state.max_tombstones_per_did,
+            state.max_tombstones_total,
+        )?;
+    }
 
     tx.execute(
         "INSERT INTO recovery_shares
@@ -1229,13 +1577,13 @@ async fn get_recovery_share(
         return Err(RecoveryError::invalid("purpose must be restore or verify"));
     }
 
-    let ip = client_ip(peer);
+    let ip = client_ip(peer, &headers, &state.trusted_proxies);
     {
         let mut limiter = state
             .limiter
             .lock()
             .map_err(|_| RecoveryError::internal())?;
-        if let Err(retry_after) = limiter.check_allowed(&did, &ip) {
+        if let Err(retry_after) = limiter.check_allowed(&did, ip.as_deref()) {
             return Err(RecoveryError::rate_limited(retry_after));
         }
     }
@@ -1283,7 +1631,7 @@ async fn get_recovery_share(
             .limiter
             .lock()
             .map_err(|_| RecoveryError::internal())?;
-        limiter.record_bad_attempt(&did, &ip);
+        limiter.record_bad_attempt(&did, ip.as_deref());
         return Err(RecoveryError::unavailable());
     }
 
@@ -1392,6 +1740,18 @@ async fn delete_recovery_share(
             .tombstones
             .lock()
             .map_err(|_| RecoveryError::internal())?;
+        if let Some(existing_deleted_at) = tombstones.get(&did, &vid) {
+            return Ok(Json(json!({
+                "vdeviceId": AtBytes(vid.to_vec()),
+                "deletedAt": existing_deleted_at,
+            })));
+        }
+        check_tombstone_quota(
+            &tombstones,
+            &did,
+            state.max_tombstones_per_did,
+            state.max_tombstones_total,
+        )?;
         tombstones.record_and_fsync(&did, &vid, &deleted_at)?;
     }
     conn.execute(
@@ -1920,5 +2280,660 @@ mod tests {
         let reopened = old.reopen(&db_path).reopen(&db_path);
         reopened.fetch_for("verify").await;
         assert_eq!(reopened.listed_share().await["verifyCount"], 1);
+    }
+
+    #[test]
+    fn ip_cidr_parsing_and_matching() {
+        let cidrs = parse_trusted_proxies("127.0.0.1, 10.0.0.0/8, ::1, 2001:db8::/32, ").unwrap();
+        assert_eq!(cidrs.len(), 4);
+
+        assert!(cidrs[0].contains("127.0.0.1".parse().unwrap()));
+        assert!(cidrs[0].contains("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(!cidrs[0].contains("127.0.0.2".parse().unwrap()));
+
+        assert!(cidrs[1].contains("10.25.3.4".parse().unwrap()));
+        assert!(!cidrs[1].contains("11.0.0.1".parse().unwrap()));
+
+        assert!(cidrs[2].contains("::1".parse().unwrap()));
+        assert!(!cidrs[2].contains("::2".parse().unwrap()));
+
+        assert!(cidrs[3].contains("2001:db8:abcd::1".parse().unwrap()));
+        assert!(!cidrs[3].contains("2001:db9::1".parse().unwrap()));
+
+        let all_v4: IpCidr = "0.0.0.0/0".parse().unwrap();
+        assert!(all_v4.contains("203.0.113.5".parse().unwrap()));
+        let all_v6: IpCidr = "::/0".parse().unwrap();
+        assert!(all_v6.contains("2001:db8::1".parse().unwrap()));
+
+        for bad in ["1.2.3.4/33", "::1/129", "not-an-ip", "1.2.3.4/abc", ""] {
+            assert!(bad.parse::<IpCidr>().is_err(), "expected error for '{bad}'");
+        }
+    }
+
+    #[test]
+    fn client_ip_trusted_proxy_and_spoofing() {
+        let trusted = parse_trusted_proxies("127.0.0.1, 10.0.0.0/8").unwrap();
+        let peer_of =
+            |addr: &str| Some(Extension(ConnectInfo(addr.parse::<SocketAddr>().unwrap())));
+
+        // No peer -> None.
+        assert_eq!(client_ip(None, &HeaderMap::new(), &trusted), None);
+
+        // Untrusted non-loopback peer ignores spoofed X-Forwarded-For.
+        let mut spoofed = HeaderMap::new();
+        spoofed.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.99"));
+        assert_eq!(
+            client_ip(peer_of("198.51.100.7:12345"), &spoofed, &trusted),
+            Some("198.51.100.7".to_owned())
+        );
+
+        // Loopback peer when trusted_proxies is empty -> None (skips per-IP lockout).
+        assert_eq!(client_ip(peer_of("127.0.0.1:12345"), &spoofed, &[]), None);
+        assert_eq!(client_ip(peer_of("[::1]:12345"), &spoofed, &[]), None);
+
+        // Trusted proxy with multi-hop XFF picks right-most untrusted hop.
+        let mut multi = HeaderMap::new();
+        multi.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.1, 203.0.113.5, 10.0.0.2"),
+        );
+        assert_eq!(
+            client_ip(peer_of("127.0.0.1:5000"), &multi, &trusted),
+            Some("203.0.113.5".to_owned())
+        );
+
+        // Trusted proxy with multiple XFF headers picks right-most untrusted hop across all.
+        let mut multi_hdr = HeaderMap::new();
+        multi_hdr.append("x-forwarded-for", HeaderValue::from_static("198.51.100.1"));
+        multi_hdr.append(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.8, 10.1.2.3"),
+        );
+        assert_eq!(
+            client_ip(peer_of("127.0.0.1:5000"), &multi_hdr, &trusted),
+            Some("203.0.113.8".to_owned())
+        );
+
+        // Trusted proxy with garbage on the left still picks valid right-most hop.
+        let mut left_garbage = HeaderMap::new();
+        left_garbage.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("garbage, 203.0.113.42"),
+        );
+        assert_eq!(
+            client_ip(peer_of("127.0.0.1:5000"), &left_garbage, &trusted),
+            Some("203.0.113.42".to_owned())
+        );
+
+        // Trusted proxy with malformed right-most hop, missing XFF, or all-trusted hops -> None.
+        let mut right_garbage = HeaderMap::new();
+        right_garbage.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.42, not-an-ip"),
+        );
+        assert_eq!(
+            client_ip(peer_of("127.0.0.1:5000"), &right_garbage, &trusted),
+            None
+        );
+        assert_eq!(
+            client_ip(peer_of("127.0.0.1:5000"), &HeaderMap::new(), &trusted),
+            None
+        );
+        let mut all_trusted = HeaderMap::new();
+        all_trusted.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("10.0.0.1, 127.0.0.1"),
+        );
+        assert_eq!(
+            client_ip(peer_of("127.0.0.1:5000"), &all_trusted, &trusted),
+            None
+        );
+    }
+
+    #[test]
+    fn rate_limiter_bounds_capacity_sweeps_expired_and_evicts_oldest_inactive() {
+        let lockout = Duration::from_secs(60);
+        let mut limiter = RateLimiter::new(2, lockout, 3);
+        let t0 = Instant::now();
+
+        // Fill capacity with 3 entries: did-locked (locked out), did-old (inactive), did-mid (inactive).
+        limiter.record_bad_attempt_at("did-locked", Some("1.1.1.1"), t0);
+        limiter.record_bad_attempt_at("did-locked", Some("1.1.1.1"), t0);
+        assert!(
+            limiter
+                .check_allowed_at("did-locked", Some("1.1.1.1"), t0)
+                .is_err()
+        );
+
+        limiter.record_bad_attempt_at("did-old", Some("2.2.2.2"), t0 + Duration::from_secs(1));
+        limiter.record_bad_attempt_at("did-mid", Some("3.3.3.3"), t0 + Duration::from_secs(2));
+        assert_eq!(limiter.by_did.len(), 3);
+        assert_eq!(limiter.by_ip.len(), 3);
+
+        // Inserting a 4th key must evict the oldest inactive window (did-old / 2.2.2.2),
+        // keeping the active lockout (did-locked / 1.1.1.1).
+        limiter.record_bad_attempt_at("did-new", Some("4.4.4.4"), t0 + Duration::from_secs(3));
+        assert_eq!(limiter.by_did.len(), 3);
+        assert_eq!(limiter.by_ip.len(), 3);
+        assert!(limiter.by_did.contains_key("did-locked"));
+        assert!(!limiter.by_did.contains_key("did-old"));
+        assert!(limiter.by_did.contains_key("did-mid"));
+        assert!(limiter.by_did.contains_key("did-new"));
+        assert!(!limiter.by_ip.contains_key("2.2.2.2"));
+
+        // After lockout elapses, inserting a new key sweeps all expired entries.
+        let t_after = t0 + Duration::from_secs(120);
+        limiter.record_bad_attempt_at("did-fresh", Some("5.5.5.5"), t_after);
+        assert_eq!(limiter.by_did.len(), 1);
+        assert_eq!(limiter.by_ip.len(), 1);
+        assert!(limiter.by_did.contains_key("did-fresh"));
+
+        // Stress: inserting 50 distinct keys never exceeds max_entries (3).
+        for i in 0..50u32 {
+            let did = format!("did:plc:stress{i}");
+            let ip = format!("203.0.113.{}", i % 250);
+            limiter.record_bad_attempt_at(
+                &did,
+                Some(&ip),
+                t_after + Duration::from_millis(u64::from(i)),
+            );
+            limiter.record_bad_attempt_at(
+                &did,
+                Some(&ip),
+                t_after + Duration::from_millis(u64::from(i)),
+            );
+            assert!(limiter.by_did.len() <= 3);
+            assert!(limiter.by_ip.len() <= 3);
+        }
+    }
+
+    async fn put_share_http(
+        client: &reqwest::Client,
+        base: &str,
+        caller: &TestCaller,
+        vid: [u8; 16],
+        token: [u8; 32],
+    ) -> reqwest::Response {
+        let verifier = fetch_verifier(caller.did(), &vid, &token);
+        client
+            .post(format!("{base}/xrpc/{PUT_RECOVERY_SHARE}"))
+            .header(
+                "authorization",
+                caller.bearer(SERVICE_DID, PUT_RECOVERY_SHARE),
+            )
+            .json(&json!({
+                "vdeviceId": AtBytes(vid.to_vec()),
+                "share": AtBytes(vec![0x7a; 32]),
+                "fetchVerifier": AtBytes(verifier.to_vec()),
+                "mechanism": "code",
+            }))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn get_share_http(
+        client: &reqwest::Client,
+        base: &str,
+        caller: &TestCaller,
+        vid: [u8; 16],
+        token: [u8; 32],
+        eph_pk: &[u8],
+        xff: Option<&str>,
+    ) -> reqwest::Response {
+        let mut req = client
+            .post(format!("{base}/xrpc/{GET_RECOVERY_SHARE}"))
+            .header(
+                "authorization",
+                caller.bearer(SERVICE_DID, GET_RECOVERY_SHARE),
+            )
+            .json(&json!({
+                "vdeviceId": AtBytes(vid.to_vec()),
+                "fetchToken": AtBytes(token.to_vec()),
+                "recipientPublicKey": AtBytes(eph_pk.to_vec()),
+            }));
+        if let Some(xff_val) = xff {
+            req = req.header("x-forwarded-for", xff_val);
+        }
+        req.send().await.unwrap()
+    }
+
+    async fn delete_share_http(
+        client: &reqwest::Client,
+        base: &str,
+        caller: &TestCaller,
+        vid: [u8; 16],
+    ) -> reqwest::Response {
+        client
+            .post(format!("{base}/xrpc/{DELETE_RECOVERY_SHARE}"))
+            .header(
+                "authorization",
+                caller.bearer(SERVICE_DID, DELETE_RECOVERY_SHARE),
+            )
+            .json(&json!({
+                "vdeviceId": AtBytes(vid.to_vec()),
+            }))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn trusted_proxy_isolates_rate_limits_between_accounts() {
+        let alice = TestCaller::new("did:plc:aliceproxytestaaaaaaaaaa");
+        let bob = TestCaller::new("did:plc:bobproxytestbbbbbbbbbbbb");
+        let dir = tempfile::tempdir().unwrap();
+        let state = RecoveryState::open(RecoveryConfig {
+            service_did: SERVICE_DID.to_owned(),
+            db_path: None,
+            tombstone_path: dir.path().join("tombstones.log"),
+            kek_id: "test-kek".to_owned(),
+            kek_bytes: Zeroizing::new(vec![0x5a; 32]),
+            max_bad_attempts: MAX_BAD_ATTEMPTS,
+            lockout_secs: DEFAULT_LOCKOUT_SECS,
+            rate_limiter_max_entries: DEFAULT_RATE_LIMITER_MAX_ENTRIES,
+            trusted_proxies: parse_trusted_proxies("127.0.0.1/32, ::1").unwrap(),
+            max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
+            max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            key_resolver: TestCaller::key_resolver(&[&alice, &bob]),
+        })
+        .unwrap();
+        let server = RecoveryServer::serve_on("127.0.0.1:0", state)
+            .await
+            .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = server.base_url().to_owned();
+
+        let vid_a = [0x11u8; 16];
+        let vid_b = [0x22u8; 16];
+        let good_token = [0x44u8; 32];
+        let bad_token = [0x01u8; 32];
+        assert_eq!(
+            put_share_http(&client, &base, &alice, vid_a, good_token)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            put_share_http(&client, &base, &bob, vid_b, good_token)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+
+        let eph_pk = RecoveryTransitKeypair::generate()
+            .unwrap()
+            .public_key_bytes();
+        // Alice sends MAX_BAD_ATTEMPTS wrong tokens via the trusted proxy from client IP 203.0.113.10.
+        for _ in 0..MAX_BAD_ATTEMPTS {
+            let res = get_share_http(
+                &client,
+                &base,
+                &alice,
+                vid_a,
+                bad_token,
+                &eph_pk,
+                Some("203.0.113.10"),
+            )
+            .await;
+            assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        }
+
+        // Alice is locked out even with her valid token.
+        let alice_locked = get_share_http(
+            &client,
+            &base,
+            &alice,
+            vid_a,
+            good_token,
+            &eph_pk,
+            Some("203.0.113.10"),
+        )
+        .await;
+        assert_eq!(alice_locked.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Bob through the SAME trusted proxy from a different client IP succeeds!
+        let bob_ok = get_share_http(
+            &client,
+            &base,
+            &bob,
+            vid_b,
+            good_token,
+            &eph_pk,
+            Some("203.0.113.20"),
+        )
+        .await;
+        assert_eq!(bob_ok.status(), StatusCode::OK);
+
+        // If Bob instead shares Alice's locked-out forwarded IP, per-IP lockout applies.
+        let bob_same_ip = get_share_http(
+            &client,
+            &base,
+            &bob,
+            vid_b,
+            good_token,
+            &eph_pk,
+            Some("203.0.113.10"),
+        )
+        .await;
+        assert_eq!(bob_same_ip.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn trusted_proxy_without_forwarded_ip_locks_out_only_attacking_did() {
+        let alice = TestCaller::new("did:plc:alicenoxfftestaaaaaaaaaa");
+        let bob = TestCaller::new("did:plc:bobnoxfftestbbbbbbbbbbbb");
+        let dir = tempfile::tempdir().unwrap();
+        let state = RecoveryState::open(RecoveryConfig {
+            service_did: SERVICE_DID.to_owned(),
+            db_path: None,
+            tombstone_path: dir.path().join("tombstones.log"),
+            kek_id: "test-kek".to_owned(),
+            kek_bytes: Zeroizing::new(vec![0x5a; 32]),
+            max_bad_attempts: MAX_BAD_ATTEMPTS,
+            lockout_secs: DEFAULT_LOCKOUT_SECS,
+            rate_limiter_max_entries: DEFAULT_RATE_LIMITER_MAX_ENTRIES,
+            trusted_proxies: parse_trusted_proxies("127.0.0.1/32, ::1").unwrap(),
+            max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
+            max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            key_resolver: TestCaller::key_resolver(&[&alice, &bob]),
+        })
+        .unwrap();
+        let server = RecoveryServer::serve_on("127.0.0.1:0", state)
+            .await
+            .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = server.base_url().to_owned();
+
+        let vid_a = [0x11u8; 16];
+        let vid_b = [0x22u8; 16];
+        let good_token = [0x44u8; 32];
+        let bad_token = [0x01u8; 32];
+        assert_eq!(
+            put_share_http(&client, &base, &alice, vid_a, good_token)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            put_share_http(&client, &base, &bob, vid_b, good_token)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+
+        let eph_pk = RecoveryTransitKeypair::generate()
+            .unwrap()
+            .public_key_bytes();
+        for _ in 0..MAX_BAD_ATTEMPTS {
+            let res = get_share_http(&client, &base, &alice, vid_a, bad_token, &eph_pk, None).await;
+            assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        }
+
+        // Alice is locked out by DID, while Bob is unaffected despite coming via the same trusted proxy without XFF.
+        assert_eq!(
+            get_share_http(&client, &base, &alice, vid_a, good_token, &eph_pk, None)
+                .await
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            get_share_http(&client, &base, &bob, vid_b, good_token, &eph_pk, None)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn loopback_without_trusted_proxies_locks_out_only_attacking_did() {
+        let alice = TestCaller::new("did:plc:aliceloopbackaaaaaaaaaaa");
+        let bob = TestCaller::new("did:plc:bobloopbackbbbbbbbbbbbbb");
+        let dir = tempfile::tempdir().unwrap();
+        let server = RecoveryServer::start_ephemeral(
+            SERVICE_DID,
+            None,
+            dir.path().join("tombstones.log"),
+            TestCaller::key_resolver(&[&alice, &bob]),
+        )
+        .await
+        .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = server.base_url().to_owned();
+
+        let vid_a = [0x11u8; 16];
+        let vid_b = [0x22u8; 16];
+        let good_token = [0x44u8; 32];
+        let bad_token = [0x01u8; 32];
+        assert_eq!(
+            put_share_http(&client, &base, &alice, vid_a, good_token)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            put_share_http(&client, &base, &bob, vid_b, good_token)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+
+        let eph_pk = RecoveryTransitKeypair::generate()
+            .unwrap()
+            .public_key_bytes();
+        for _ in 0..MAX_BAD_ATTEMPTS {
+            let res = get_share_http(&client, &base, &alice, vid_a, bad_token, &eph_pk, None).await;
+            assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        }
+
+        // Alice is locked out by DID.
+        let alice_locked =
+            get_share_http(&client, &base, &alice, vid_a, good_token, &eph_pk, None).await;
+        assert_eq!(alice_locked.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Bob arriving over loopback is NOT locked out.
+        let bob_ok = get_share_http(&client, &base, &bob, vid_b, good_token, &eph_pk, None).await;
+        assert_eq!(bob_ok.status(), StatusCode::OK);
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn untrusted_non_loopback_peer_ignores_spoofed_xff() {
+        use axum::body::Body;
+        use axum::http::{Method, Request};
+        use tower::ServiceExt as _;
+
+        let alice = TestCaller::new("did:plc:aliceuntrustedaaaaaaaaaa");
+        let bob = TestCaller::new("did:plc:bobuntrustedbbbbbbbbbbbb");
+        let dir = tempfile::tempdir().unwrap();
+        let state = RecoveryState::open(RecoveryConfig {
+            service_did: SERVICE_DID.to_owned(),
+            db_path: None,
+            tombstone_path: dir.path().join("tombstones.log"),
+            kek_id: "test-kek".to_owned(),
+            kek_bytes: Zeroizing::new(vec![0x5a; 32]),
+            max_bad_attempts: MAX_BAD_ATTEMPTS,
+            lockout_secs: DEFAULT_LOCKOUT_SECS,
+            rate_limiter_max_entries: DEFAULT_RATE_LIMITER_MAX_ENTRIES,
+            trusted_proxies: parse_trusted_proxies("10.0.0.0/8").unwrap(),
+            max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
+            max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            key_resolver: TestCaller::key_resolver(&[&alice, &bob]),
+        })
+        .unwrap();
+
+        let peer_addr: SocketAddr = "198.51.100.7:40000".parse().unwrap();
+        let eph_pk = RecoveryTransitKeypair::generate()
+            .unwrap()
+            .public_key_bytes();
+
+        for i in 0..MAX_BAD_ATTEMPTS {
+            let body = json!({
+                "vdeviceId": AtBytes(vec![0x11; 16]),
+                "fetchToken": AtBytes(vec![0x01; 32]),
+                "recipientPublicKey": AtBytes(eph_pk.to_vec()),
+            });
+            let mut req = Request::builder()
+                .method(Method::POST)
+                .uri(format!("/xrpc/{GET_RECOVERY_SHARE}"))
+                .header(
+                    "authorization",
+                    alice.bearer(SERVICE_DID, GET_RECOVERY_SHARE),
+                )
+                .header("x-forwarded-for", format!("203.0.113.{}", i + 1))
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(peer_addr));
+            let res = router(Arc::clone(&state)).oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        }
+
+        // Bob from the same untrusted peer IP is locked out despite a spoofed X-Forwarded-For.
+        let body = json!({
+            "vdeviceId": AtBytes(vec![0x22; 16]),
+            "fetchToken": AtBytes(vec![0x44; 32]),
+            "recipientPublicKey": AtBytes(eph_pk.to_vec()),
+        });
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/xrpc/{GET_RECOVERY_SHARE}"))
+            .header("authorization", bob.bearer(SERVICE_DID, GET_RECOVERY_SHARE))
+            .header("x-forwarded-for", "203.0.113.99")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(peer_addr));
+        let res = router(Arc::clone(&state)).oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn tombstone_quotas_bound_per_did_and_global_growth() {
+        let alice = TestCaller::new("did:plc:alicetombstoneaaaaaaaaaa");
+        let bob = TestCaller::new("did:plc:bobtombstonebbbbbbbbbbbb");
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("recovery.db");
+        let tombstone_path = dir.path().join("tombstones.log");
+
+        let open_server = || {
+            let state = RecoveryState::open(RecoveryConfig {
+                service_did: SERVICE_DID.to_owned(),
+                db_path: Some(db_path.clone()),
+                tombstone_path: tombstone_path.clone(),
+                kek_id: "test-kek".to_owned(),
+                kek_bytes: Zeroizing::new(vec![0x5a; 32]),
+                max_bad_attempts: MAX_BAD_ATTEMPTS,
+                lockout_secs: DEFAULT_LOCKOUT_SECS,
+                rate_limiter_max_entries: DEFAULT_RATE_LIMITER_MAX_ENTRIES,
+                trusted_proxies: Vec::new(),
+                max_tombstones_per_did: 2,
+                max_tombstones_total: 3,
+                key_resolver: TestCaller::key_resolver(&[&alice, &bob]),
+            })
+            .unwrap();
+            RecoveryServer::serve_on("127.0.0.1:0", state)
+        };
+
+        let server = open_server().await.unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = server.base_url().to_owned();
+        let token = [0x44u8; 32];
+
+        // Alice creates 3 shares before any deletions.
+        for i in 1..=3u8 {
+            let vid = [i; 16];
+            assert_eq!(
+                put_share_http(&client, &base, &alice, vid, token)
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+        }
+
+        // Alice deletes 2 shares (reaches max_tombstones_per_did = 2).
+        assert_eq!(
+            delete_share_http(&client, &base, &alice, [1; 16])
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            delete_share_http(&client, &base, &alice, [2; 16])
+                .await
+                .status(),
+            StatusCode::OK
+        );
+
+        // Deleting a 3rd live share fails with 429 and does NOT write a tombstone or delete the row.
+        let third_del = delete_share_http(&client, &base, &alice, [3; 16]).await;
+        assert_eq!(third_del.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Idempotent re-delete of an already-tombstoned share still succeeds with 200 OK.
+        assert_eq!(
+            delete_share_http(&client, &base, &alice, [1; 16])
+                .await
+                .status(),
+            StatusCode::OK
+        );
+
+        // Storing a new share for Alice fails with 429 once her tombstone quota is reached.
+        let alice_put_4 = put_share_http(&client, &base, &alice, [4; 16], token).await;
+        assert_eq!(alice_put_4.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Restarting preserves per-DID tombstone counts from the journal file.
+        server.shutdown().await;
+        let restarted = open_server().await.unwrap();
+        let rbase = restarted.base_url().to_owned();
+
+        let alice_put_after_restart = put_share_http(&client, &rbase, &alice, [5; 16], token).await;
+        assert_eq!(
+            alice_put_after_restart.status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+
+        // Bob can still store and delete 1 share, hitting max_tombstones_total = 3.
+        assert_eq!(
+            put_share_http(&client, &rbase, &bob, [10; 16], token)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            put_share_http(&client, &rbase, &bob, [11; 16], token)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            delete_share_http(&client, &rbase, &bob, [10; 16])
+                .await
+                .status(),
+            StatusCode::OK
+        );
+
+        // Global ceiling (3) now blocks both delete and new put for Bob with 429.
+        assert_eq!(
+            delete_share_http(&client, &rbase, &bob, [11; 16])
+                .await
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            put_share_http(&client, &rbase, &bob, [12; 16], token)
+                .await
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+
+        // Verify tombstone journal stayed bounded at exactly 3 entries.
+        assert_eq!(
+            restarted.state().tombstones.lock().unwrap().total_count(),
+            3
+        );
+        restarted.shutdown().await;
     }
 }

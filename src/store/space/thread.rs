@@ -37,6 +37,185 @@ use crate::{Error, Result};
 
 const THREAD_COLLECTIONS: [&str; 3] = [nsid::MEK, nsid::BATCH, nsid::ATTACHMENT_MANIFEST];
 
+/// Default maximum number of concurrent STAR archive / writer fetches.
+const STAR_FETCH_CONCURRENCY: usize = 8;
+
+/// Default maximum number of cached authenticated STAR snapshots per [`SpaceThreadStore`].
+const DEFAULT_STAR_CACHE_MAX_ENTRIES: usize = 256;
+
+/// Default maximum total estimated byte size of cached authenticated STAR snapshots (32 MiB).
+const DEFAULT_STAR_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+/// Runs `make_future` over `items` with at most `concurrency` futures polled in flight,
+/// returning outputs in the exact input order. Works on both native and `wasm32` without
+/// requiring an async runtime dependency.
+async fn map_bounded<'a, I, O, F, Fut>(
+    items: Vec<I>,
+    concurrency: usize,
+    mut make_future: F,
+) -> Result<Vec<O>>
+where
+    F: FnMut(I) -> Fut,
+    Fut: core::future::Future<Output = Result<O>> + 'a,
+{
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let limit = concurrency.max(1);
+    let len = items.len();
+    let mut results: Vec<Option<O>> = (0..len).map(|_| None).collect();
+    let mut iter = items.into_iter().enumerate();
+    let mut in_flight = Vec::with_capacity(len.min(limit));
+
+    while in_flight.len() < limit {
+        let Some((idx, item)) = iter.next() else {
+            break;
+        };
+        in_flight.push((idx, Box::pin(make_future(item))));
+    }
+
+    while !in_flight.is_empty() {
+        let (done_pos, outcome) = core::future::poll_fn(|cx| {
+            for (pos, (_, fut)) in in_flight.iter_mut().enumerate() {
+                if let core::task::Poll::Ready(res) = fut.as_mut().poll(cx) {
+                    return core::task::Poll::Ready((pos, res));
+                }
+            }
+            core::task::Poll::Pending
+        })
+        .await;
+        let (idx, _) = in_flight.swap_remove(done_pos);
+        results[idx] = Some(outcome?);
+        if let Some((new_idx, item)) = iter.next() {
+            in_flight.push((new_idx, Box::pin(make_future(item))));
+        }
+    }
+
+    Ok(results
+        .into_iter()
+        .map(|slot| slot.expect("every bounded fan-out slot completes"))
+        .collect())
+}
+
+fn star_repo_approx_bytes(repo: &ParsedStarRepo) -> usize {
+    let mut total = core::mem::size_of::<ParsedStarRepo>()
+        .saturating_add(repo.space.len())
+        .saturating_add(repo.repo.len())
+        .saturating_add(repo.rev.len());
+    for rec in &repo.records {
+        total = total
+            .saturating_add(core::mem::size_of::<atproto_spaces::star::VerifiedStarRecord>())
+            .saturating_add(rec.path.len())
+            .saturating_add(rec.collection.len())
+            .saturating_add(rec.rkey.len())
+            .saturating_add(rec.record_dagcbor.len());
+    }
+    total
+}
+
+struct StarCacheEntry {
+    repo: Arc<ParsedStarRepo>,
+    bytes: usize,
+    last_used: u64,
+}
+
+struct StarCacheState {
+    entries: HashMap<(String, String), StarCacheEntry>,
+    total_bytes: usize,
+    access_seq: u64,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+/// Bounded LRU cache of authenticated STAR snapshots keyed by `(canonical_space_uri, author_did)`.
+struct StarCache {
+    inner: Mutex<StarCacheState>,
+}
+
+impl StarCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            inner: Mutex::new(StarCacheState {
+                entries: HashMap::new(),
+                total_bytes: 0,
+                access_seq: 0,
+                max_entries,
+                max_bytes,
+            }),
+        }
+    }
+
+    fn key(space: &str, author: &str) -> (String, String) {
+        (
+            crate::store::canonical_writer_floor_space(space),
+            author.to_owned(),
+        )
+    }
+
+    fn get(&self, space: &str, author: &str, expected_rev: &str) -> Option<Arc<ParsedStarRepo>> {
+        let key = Self::key(space, author);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let matches = guard
+            .entries
+            .get(&key)
+            .is_some_and(|entry| entry.repo.rev == expected_rev);
+        if !matches {
+            return None;
+        }
+        guard.access_seq = guard.access_seq.wrapping_add(1);
+        let seq = guard.access_seq;
+        let entry = guard.entries.get_mut(&key)?;
+        entry.last_used = seq;
+        Some(Arc::clone(&entry.repo))
+    }
+
+    fn insert(&self, space: &str, author: &str, repo: Arc<ParsedStarRepo>) {
+        let bytes = star_repo_approx_bytes(&repo);
+        let key = Self::key(space, author);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = guard.entries.remove(&key) {
+            guard.total_bytes = guard.total_bytes.saturating_sub(prev.bytes);
+        }
+        if guard.max_entries == 0 || bytes > guard.max_bytes {
+            return;
+        }
+        while guard.entries.len() >= guard.max_entries
+            || guard.total_bytes.saturating_add(bytes) > guard.max_bytes
+        {
+            let Some(evict_key) = guard
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(evicted) = guard.entries.remove(&evict_key) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(evicted.bytes);
+            }
+        }
+        guard.access_seq = guard.access_seq.wrapping_add(1);
+        let seq = guard.access_seq;
+        guard.total_bytes = guard.total_bytes.saturating_add(bytes);
+        guard.entries.insert(
+            key,
+            StarCacheEntry {
+                repo,
+                bytes,
+                last_used: seq,
+            },
+        );
+    }
+
+    fn invalidate(&self, space: &str, author: &str) {
+        let key = Self::key(space, author);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = guard.entries.remove(&key) {
+            guard.total_bytes = guard.total_bytes.saturating_sub(prev.bytes);
+        }
+    }
+}
+
 struct BatchItemIndex {
     positions: HashMap<String, Vec<(usize, usize)>>,
 }
@@ -249,6 +428,7 @@ pub struct SpaceThreadStore {
     page: usize,
     device_tag: [u8; 4],
     floors: WriterRevFloors,
+    star_cache: StarCache,
 }
 
 impl SpaceThreadStore {
@@ -269,7 +449,17 @@ impl SpaceThreadStore {
             page: LIST_LIMIT,
             device_tag,
             floors: WriterRevFloors::new(),
+            star_cache: StarCache::new(
+                DEFAULT_STAR_CACHE_MAX_ENTRIES,
+                DEFAULT_STAR_CACHE_MAX_BYTES,
+            ),
         }
+    }
+
+    /// Configures maximum entry count and total byte size for the in-memory verified STAR cache.
+    pub fn with_star_cache_limits(mut self, max_entries: usize, max_bytes: usize) -> Self {
+        self.star_cache = StarCache::new(max_entries, max_bytes);
+        self
     }
 
     pub fn with_authority_did(mut self, authority_did: impl Into<String>) -> Self {
@@ -328,14 +518,19 @@ impl SpaceThreadStore {
     pub async fn list_owned_spaces(&self) -> Result<Vec<String>> {
         Self::owned_spaces_inner(
             self.t.as_ref(),
-            Some((&self.did, &self.floors, self.host_kem_did_key.as_deref())),
+            Some((
+                &self.did,
+                &self.floors,
+                self.host_kem_did_key.as_deref(),
+                &self.star_cache,
+            )),
         )
         .await
     }
 
     async fn owned_spaces_inner(
         transport: &dyn SpaceRpc,
-        floor_ctx: Option<(&str, &WriterRevFloors, Option<&str>)>,
+        floor_ctx: Option<(&str, &WriterRevFloors, Option<&str>, &StarCache)>,
     ) -> Result<Vec<String>> {
         let mut out = Vec::new();
         let mut cursor: Option<String> = None;
@@ -353,37 +548,46 @@ impl SpaceThreadStore {
                 .await
                 .map_err(map_space_error)?;
             let page: ListSpacesOut = decode_body(&body)?;
-            for entry in page.spaces {
-                if let Some((did, floors, explicit_kem)) = floor_ctx {
+            if let Some((did, floors, explicit_kem, cache)) = floor_ctx {
+                for entry in &page.spaces {
                     if let Some(rev) = entry.repo_rev.as_deref() {
                         floors.check_not_rolled_back(&entry.space, did, rev)?;
                     }
-                    let kem = match explicit_kem {
-                        Some(k) => Some(k.to_owned()),
-                        None => transport
-                            .host_kem_did_key(&entry.space)
-                            .await
-                            .map_err(map_space_error)?,
-                    };
-                    if kem.is_none() && !transport.authenticates_responses() {
-                        return Err(Error::Unauthenticated("listSpaces repository revision"));
-                    }
-                    if let Some(kem_key) = kem {
-                        match Self::fetch_repo_star_authenticated_raw(
-                            transport,
-                            floors,
-                            &entry.space,
-                            did,
-                            &kem_key,
-                        )
-                        .await
-                        {
-                            Ok(_) | Err(Error::NotFound("repo" | "record")) => {}
-                            Err(e) => return Err(e),
-                        }
-                    }
                 }
-                out.push(entry.space);
+                let verified_spaces =
+                    map_bounded(page.spaces, STAR_FETCH_CONCURRENCY, |entry| async move {
+                        let kem = match explicit_kem {
+                            Some(k) => Some(k.to_owned()),
+                            None => transport
+                                .host_kem_did_key(&entry.space)
+                                .await
+                                .map_err(map_space_error)?,
+                        };
+                        if kem.is_none() && !transport.authenticates_responses() {
+                            return Err(Error::Unauthenticated("listSpaces repository revision"));
+                        }
+                        if let Some(kem_key) = kem {
+                            match Self::fetch_repo_star_authenticated_cached(
+                                transport,
+                                floors,
+                                Some(cache),
+                                &entry.space,
+                                did,
+                                &kem_key,
+                                entry.repo_rev.as_deref(),
+                            )
+                            .await
+                            {
+                                Ok(_) | Err(Error::NotFound("repo" | "record")) => {}
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        Ok(entry.space)
+                    })
+                    .await?;
+                out.extend(verified_spaces);
+            } else {
+                out.extend(page.spaces.into_iter().map(|entry| entry.space));
             }
             match page.cursor {
                 Some(c) if c.len() > MAX_SPACE_CURSOR_BYTES => {
@@ -706,6 +910,37 @@ impl SpaceThreadStore {
         .await
     }
 
+    async fn fetch_repo_star_authenticated_cached(
+        transport: &dyn SpaceRpc,
+        floors: &WriterRevFloors,
+        cache: Option<&StarCache>,
+        space_str: &str,
+        repo: &str,
+        host_kem_did_key: &str,
+        hint_rev: Option<&str>,
+    ) -> Result<Arc<ParsedStarRepo>> {
+        if let (Some(cache), Some(rev)) = (cache, hint_rev)
+            && floors.get(space_str, repo).as_deref() == Some(rev)
+            && let Some(cached) = cache.get(space_str, repo, rev)
+        {
+            return Ok(cached);
+        }
+        let parsed = Arc::new(
+            Self::fetch_repo_star_authenticated_raw(
+                transport,
+                floors,
+                space_str,
+                repo,
+                host_kem_did_key,
+            )
+            .await?,
+        );
+        if let Some(cache) = cache {
+            cache.insert(space_str, repo, Arc::clone(&parsed));
+        }
+        Ok(parsed)
+    }
+
     /// Fetches a foreign Space record and authenticates `(uri, cid)` via Nov-12 RFC 9421 +
     /// HPKE `0xFFFF` Export MAC (`Atproto-Space-Record`).
     pub async fn get_record_authenticated<T: DeserializeOwned>(
@@ -732,14 +967,17 @@ impl SpaceThreadStore {
     ) -> Result<ParsedStarRepo> {
         let space = self.space_for(thread_id)?;
         let space_str = space.to_string();
-        Self::fetch_repo_star_authenticated_raw(
+        let parsed = Self::fetch_repo_star_authenticated_raw(
             self.t.as_ref(),
             &self.floors,
             &space_str,
             repo,
             host_kem_did_key,
         )
-        .await
+        .await?;
+        self.star_cache
+            .insert(&space_str, repo, Arc::new(parsed.clone()));
+        Ok(parsed)
     }
 
     pub fn register_thread_space(&mut self, thread_id: &str, space: SpaceRef) {
@@ -784,8 +1022,9 @@ impl SpaceThreadStore {
                 writes.len()
             )));
         }
+        let space_str = space.to_string();
         let input = ApplyWritesIn {
-            space: space.to_string(),
+            space: space_str.clone(),
             repo: &self.did,
             validate: false,
             writes,
@@ -802,6 +1041,7 @@ impl SpaceThreadStore {
             .await
             .map_err(map_member_repo_space_error)?;
         let out: ApplyWritesOut = decode_body(&body)?;
+        self.star_cache.invalidate(&space_str, &self.did);
         Ok(out.results)
     }
 
@@ -864,23 +1104,6 @@ impl SpaceThreadStore {
                     .await?
                     .ok_or(Error::NotFound("record"))?;
                 if &read_cid != cid_str || &read_val != expected {
-                    return Err(Error::BadSignature);
-                }
-                let star = Self::fetch_repo_star_authenticated_raw(
-                    self.t.as_ref(),
-                    &self.floors,
-                    &space_str,
-                    &self.did,
-                    &kem_key,
-                )
-                .await?;
-                let expected_path = format!("{collection}/{rkey}");
-                let entry = star
-                    .records
-                    .iter()
-                    .find(|e| e.path == expected_path)
-                    .ok_or(Error::NotFound("record"))?;
-                if petrel_spaces::Cid::for_dag_cbor(&entry.record_dagcbor) != parsed_cid {
                     return Err(Error::BadSignature);
                 }
             }
@@ -1008,12 +1231,14 @@ impl SpaceThreadStore {
         Err(Error::Backend("space listing too long".into()))
     }
 
-    async fn list_repos(&self, space: &SpaceRef) -> Result<Vec<String>> {
+    async fn list_repos_with_revs(
+        &self,
+        space: &SpaceRef,
+    ) -> Result<Vec<(String, Option<String>)>> {
         let updates = self.list_writers(space).await?;
         let space_str = space.to_string();
-        let mut active = std::collections::BTreeSet::new();
-        let mut seen_in_stream: std::collections::BTreeMap<String, String> =
-            std::collections::BTreeMap::new();
+        let mut active: BTreeMap<String, Option<String>> = BTreeMap::new();
+        let mut seen_in_stream: BTreeMap<String, String> = BTreeMap::new();
         for update in updates {
             match update {
                 WriterUpdate::RepoWrite {
@@ -1039,8 +1264,8 @@ impl SpaceThreadStore {
                             offered_rev: repo_rev,
                         });
                     }
-                    seen_in_stream.insert(repo.clone(), repo_rev);
-                    active.insert(repo);
+                    seen_in_stream.insert(repo.clone(), repo_rev.clone());
+                    active.insert(repo, Some(repo_rev));
                 }
                 WriterUpdate::RepoRemoved {
                     repo, space_rev, ..
@@ -1059,10 +1284,21 @@ impl SpaceThreadStore {
         }
         // The listing is not authenticated: it may add candidate writers but
         // cannot remove one whose repository this client already
-        // authenticated in this Space. Those stay candidates and are
-        // re-verified by the authenticated per-writer read.
-        active.extend(self.floors.authors_in(&space_str));
+        // authenticated in this Space. Those stay candidates with `hint_rev = None`
+        // so they are re-verified by an authenticated per-writer read.
+        for author in self.floors.authors_in(&space_str) {
+            active.entry(author).or_insert(None);
+        }
         Ok(active.into_iter().collect())
+    }
+
+    async fn list_repos(&self, space: &SpaceRef) -> Result<Vec<String>> {
+        Ok(self
+            .list_repos_with_revs(space)
+            .await?
+            .into_iter()
+            .map(|(did, _)| did)
+            .collect())
     }
 
     async fn list_repo_raw(
@@ -1190,39 +1426,11 @@ impl SpaceThreadStore {
         repos: &[String],
         rkey: &str,
     ) -> Result<Vec<Stored<MekDistribution>>> {
-        const MEK_FALLBACK_CONCURRENCY: usize = 8;
-        if repos.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut results: Vec<Option<Stored<MekDistribution>>> = vec![None; repos.len()];
-        let mut next_idx = 0usize;
-        let mut in_flight = Vec::with_capacity(repos.len().min(MEK_FALLBACK_CONCURRENCY));
-        while next_idx < repos.len() && in_flight.len() < MEK_FALLBACK_CONCURRENCY {
-            let idx = next_idx;
-            next_idx += 1;
-            in_flight.push((idx, Box::pin(self.probe_mek_repo(space, &repos[idx], rkey))));
-        }
-        while !in_flight.is_empty() {
-            let (done_pos, outcome) = core::future::poll_fn(|cx| {
-                for (pos, (_, fut)) in in_flight.iter_mut().enumerate() {
-                    if let core::task::Poll::Ready(res) = fut.as_mut().poll(cx) {
-                        return core::task::Poll::Ready((pos, res));
-                    }
-                }
-                core::task::Poll::Pending
-            })
-            .await;
-            let (idx, _) = in_flight.swap_remove(done_pos);
-            results[idx] = outcome?;
-            if next_idx < repos.len() {
-                let new_idx = next_idx;
-                next_idx += 1;
-                in_flight.push((
-                    new_idx,
-                    Box::pin(self.probe_mek_repo(space, &repos[new_idx], rkey)),
-                ));
-            }
-        }
+        let items: Vec<&str> = repos.iter().map(String::as_str).collect();
+        let results = map_bounded(items, STAR_FETCH_CONCURRENCY, |did| {
+            self.probe_mek_repo(space, did, rkey)
+        })
+        .await?;
         Ok(results.into_iter().flatten().collect())
     }
 }
@@ -1337,86 +1545,107 @@ impl ThreadStore for SpaceThreadStore {
             ReadAuth::Host(k) => Some(k),
             ReadAuth::Transport => None,
         };
-        let repos = self.list_repos(&space).await?;
-        let mut out = Vec::new();
-        for did in repos {
-            if sender.is_some_and(|s| s != did.as_str()) {
-                continue;
-            }
-            let (mut batches, redactions) = if let Some(ref kem_key) = host_kem {
-                let parsed = match Self::fetch_repo_star_authenticated_raw(
-                    self.t.as_ref(),
-                    &self.floors,
-                    &space_str,
-                    &did,
-                    kem_key,
-                )
-                .await
-                {
-                    Ok(p) => p,
-                    Err(Error::NotFound("repo" | "record"))
-                        if self.floors.get(&space_str, &did).is_some() =>
+        let repos: Vec<(String, Option<String>)> = self
+            .list_repos_with_revs(&space)
+            .await?
+            .into_iter()
+            .filter(|(did, _)| sender.is_none_or(|s| s == did.as_str()))
+            .collect();
+        let space_ref = &space;
+        let space_str_ref = space_str.as_str();
+        let host_kem_ref = host_kem.as_deref();
+        let per_writer = map_bounded(
+            repos,
+            STAR_FETCH_CONCURRENCY,
+            |(did, hint_rev)| async move {
+                let (mut batches, redactions) = if let Some(kem_key) = host_kem_ref {
+                    let parsed = match Self::fetch_repo_star_authenticated_cached(
+                        self.t.as_ref(),
+                        &self.floors,
+                        Some(&self.star_cache),
+                        space_str_ref,
+                        &did,
+                        kem_key,
+                        hint_rev.as_deref(),
+                    )
+                    .await
                     {
-                        return Err(Error::WriterWithheld {
-                            space: space_str.clone(),
-                            author: did,
-                        });
-                    }
-                    Err(Error::NotFound("repo" | "record")) => continue,
-                    Err(e) => return Err(e),
-                };
-                if parsed.records.len() > MAX_SPACE_LIST_ITEMS {
-                    return Err(Error::Backend(format!(
-                        "space listing exceeds {MAX_SPACE_LIST_ITEMS} records"
-                    )));
-                }
-                let mut batches = Vec::new();
-                let mut redactions = Vec::new();
-                for entry in parsed.records {
-                    let Some((collection, rkey)) = entry.path.split_once('/') else {
-                        return Err(Error::Malformed("space record"));
+                        Ok(p) => p,
+                        Err(Error::NotFound("repo" | "record"))
+                            if self.floors.get(space_str_ref, &did).is_some() =>
+                        {
+                            return Err(Error::WriterWithheld {
+                                space: space_str_ref.to_owned(),
+                                author: did,
+                            });
+                        }
+                        Err(Error::NotFound("repo" | "record")) => return Ok(Vec::new()),
+                        Err(e) => return Err(e),
                     };
-                    if collection == nsid::BATCH {
-                        let value: Batch = serde_ipld_dagcbor::from_slice(&entry.record_dagcbor)
-                            .map_err(|_| Error::Malformed("space record"))?;
-                        batches.push(Stored {
+                    if parsed.records.len() > MAX_SPACE_LIST_ITEMS {
+                        return Err(Error::Backend(format!(
+                            "space listing exceeds {MAX_SPACE_LIST_ITEMS} records"
+                        )));
+                    }
+                    let mut batches = Vec::new();
+                    let mut redactions = Vec::new();
+                    for entry in &parsed.records {
+                        let Some((collection, rkey)) = entry.path.split_once('/') else {
+                            return Err(Error::Malformed("space record"));
+                        };
+                        if collection == nsid::BATCH {
+                            let value: Batch =
+                                serde_ipld_dagcbor::from_slice(&entry.record_dagcbor)
+                                    .map_err(|_| Error::Malformed("space record"))?;
+                            batches.push(Stored {
+                                author: did.clone(),
+                                rkey: rkey.to_owned(),
+                                value,
+                                order: None,
+                            });
+                        } else if collection == nsid::AUTHOR_REDACTION {
+                            let record: AuthorRedaction =
+                                serde_ipld_dagcbor::from_slice(&entry.record_dagcbor)
+                                    .map_err(|_| Error::Malformed("space record"))?;
+                            redactions.push((rkey.to_owned(), record));
+                        }
+                    }
+                    (batches, redactions)
+                } else {
+                    let batches: Vec<Stored<Batch>> = self
+                        .list_repo::<Batch>(space_ref, &did, nsid::BATCH)
+                        .await?
+                        .into_iter()
+                        .map(|(rkey, value)| Stored {
                             author: did.clone(),
-                            rkey: rkey.to_owned(),
+                            rkey,
                             value,
                             order: None,
-                        });
-                    } else if collection == nsid::AUTHOR_REDACTION {
-                        let record: AuthorRedaction =
-                            serde_ipld_dagcbor::from_slice(&entry.record_dagcbor)
-                                .map_err(|_| Error::Malformed("space record"))?;
-                        redactions.push((rkey.to_owned(), record));
-                    }
-                }
-                (batches, redactions)
-            } else {
-                let batches: Vec<Stored<Batch>> = self
-                    .list_repo::<Batch>(&space, &did, nsid::BATCH)
-                    .await?
+                        })
+                        .collect();
+                    let redactions = self
+                        .list_repo(space_ref, &did, nsid::AUTHOR_REDACTION)
+                        .await?;
+                    (batches, redactions)
+                };
+                overlay_author_redactions(thread_id, &did, &mut batches, redactions)?;
+                Ok(batches
                     .into_iter()
-                    .map(|(rkey, value)| Stored {
-                        author: did.clone(),
-                        rkey,
-                        value,
-                        order: None,
+                    .filter(|batch| {
+                        batch.value.thread_id == thread_id
+                            && batch
+                                .value
+                                .items
+                                .iter()
+                                .any(|item| range.contains(item.timestamp))
                     })
-                    .collect();
-                let redactions = self.list_repo(&space, &did, nsid::AUTHOR_REDACTION).await?;
-                (batches, redactions)
-            };
-            overlay_author_redactions(thread_id, &did, &mut batches, redactions)?;
-            out.extend(batches.into_iter().filter(|batch| {
-                batch.value.thread_id == thread_id
-                    && batch
-                        .value
-                        .items
-                        .iter()
-                        .any(|item| range.contains(item.timestamp))
-            }));
+                    .collect())
+            },
+        )
+        .await?;
+        let mut out = Vec::new();
+        for batches in per_writer {
+            out.extend(batches);
         }
         Ok(out)
     }
@@ -1443,156 +1672,93 @@ impl ThreadStore for SpaceThreadStore {
             ReadAuth::Host(k) => Some(k),
             ReadAuth::Transport => None,
         };
-        let repos = self.list_repos(&space).await?;
-        let mut out = Vec::new();
-        let mut quarantined = Vec::new();
-        for did in repos {
-            if sender.is_some_and(|s| s != did.as_str()) {
-                continue;
-            }
-            if let Some(ref kem_key) = host_kem {
-                let parsed = match Self::fetch_repo_star_authenticated_raw(
-                    self.t.as_ref(),
-                    &self.floors,
-                    &space_str,
-                    &did,
-                    kem_key,
-                )
-                .await
-                {
-                    Ok(p) => p,
-                    Err(Error::NotFound("repo" | "record"))
-                        if self.floors.get(&space_str, &did).is_some() =>
+        let repos: Vec<(String, Option<String>)> = self
+            .list_repos_with_revs(&space)
+            .await?
+            .into_iter()
+            .filter(|(did, _)| sender.is_none_or(|s| s == did.as_str()))
+            .collect();
+        let space_ref = &space;
+        let space_str_ref = space_str.as_str();
+        let host_kem_ref = host_kem.as_deref();
+        let per_writer = map_bounded(
+            repos,
+            STAR_FETCH_CONCURRENCY,
+            |(did, hint_rev)| async move {
+                let mut writer_quarantined = Vec::new();
+                if let Some(kem_key) = host_kem_ref {
+                    let parsed = match Self::fetch_repo_star_authenticated_cached(
+                        self.t.as_ref(),
+                        &self.floors,
+                        Some(&self.star_cache),
+                        space_str_ref,
+                        &did,
+                        kem_key,
+                        hint_rev.as_deref(),
+                    )
+                    .await
                     {
-                        push_quarantine(
-                            &mut quarantined,
-                            did,
-                            QuarantineReason::WithheldRepository,
-                            "authenticated writer repository is no longer served".to_owned(),
-                        );
-                        continue;
-                    }
-                    Err(Error::NotFound("repo" | "record")) => continue,
-                    Err(e) => return Err(e),
-                };
-                if parsed.records.len() > MAX_SPACE_LIST_ITEMS {
-                    push_quarantine(
-                        &mut quarantined,
-                        did,
-                        QuarantineReason::RepositoryOverflow,
-                        format!("space listing exceeds {MAX_SPACE_LIST_ITEMS} records"),
-                    );
-                    continue;
-                }
-                let mut batches = Vec::new();
-                let mut raw_redactions = Vec::new();
-                for entry in parsed.records {
-                    let Some((collection, rkey)) = entry.path.split_once('/') else {
-                        push_quarantine(
-                            &mut quarantined,
-                            did.clone(),
-                            QuarantineReason::MalformedRecord,
-                            format!("invalid STAR record path {}", entry.path),
-                        );
-                        continue;
+                        Ok(p) => p,
+                        Err(Error::NotFound("repo" | "record"))
+                            if self.floors.get(space_str_ref, &did).is_some() =>
+                        {
+                            push_quarantine(
+                                &mut writer_quarantined,
+                                did,
+                                QuarantineReason::WithheldRepository,
+                                "authenticated writer repository is no longer served".to_owned(),
+                            );
+                            return Ok((Vec::new(), writer_quarantined));
+                        }
+                        Err(Error::NotFound("repo" | "record")) => {
+                            return Ok((Vec::new(), writer_quarantined));
+                        }
+                        Err(e) => return Err(e),
                     };
-                    if collection == nsid::BATCH {
-                        match serde_ipld_dagcbor::from_slice::<Batch>(&entry.record_dagcbor) {
-                            Ok(value) => batches.push(Stored {
-                                author: did.clone(),
-                                rkey: rkey.to_owned(),
-                                value,
-                                order: None,
-                            }),
-                            Err(e) => push_quarantine(
-                                &mut quarantined,
+                    if parsed.records.len() > MAX_SPACE_LIST_ITEMS {
+                        push_quarantine(
+                            &mut writer_quarantined,
+                            did,
+                            QuarantineReason::RepositoryOverflow,
+                            format!("space listing exceeds {MAX_SPACE_LIST_ITEMS} records"),
+                        );
+                        return Ok((Vec::new(), writer_quarantined));
+                    }
+                    let mut batches = Vec::new();
+                    let mut raw_redactions = Vec::new();
+                    for entry in &parsed.records {
+                        let Some((collection, rkey)) = entry.path.split_once('/') else {
+                            push_quarantine(
+                                &mut writer_quarantined,
                                 did.clone(),
                                 QuarantineReason::MalformedRecord,
-                                format!("batch {rkey}: {e}"),
-                            ),
-                        }
-                    } else if collection == nsid::AUTHOR_REDACTION {
-                        raw_redactions.push((rkey.to_owned(), entry.record_dagcbor));
-                    }
-                }
-                if !raw_redactions.is_empty() {
-                    let mut index = BatchItemIndex::build(&batches);
-                    for (rkey, raw_cbor) in raw_redactions {
-                        match serde_ipld_dagcbor::from_slice::<AuthorRedaction>(&raw_cbor) {
-                            Ok(record) => {
-                                if let Err(e) = index.apply_one(
-                                    thread_id,
-                                    &did,
-                                    &mut batches,
-                                    rkey.clone(),
-                                    record,
-                                ) {
-                                    push_quarantine(
-                                        &mut quarantined,
-                                        did.clone(),
-                                        QuarantineReason::InvalidRedaction,
-                                        format!("authorRedaction {rkey}: {e}"),
-                                    );
-                                }
+                                format!("invalid STAR record path {}", entry.path),
+                            );
+                            continue;
+                        };
+                        if collection == nsid::BATCH {
+                            match serde_ipld_dagcbor::from_slice::<Batch>(&entry.record_dagcbor) {
+                                Ok(value) => batches.push(Stored {
+                                    author: did.clone(),
+                                    rkey: rkey.to_owned(),
+                                    value,
+                                    order: None,
+                                }),
+                                Err(e) => push_quarantine(
+                                    &mut writer_quarantined,
+                                    did.clone(),
+                                    QuarantineReason::MalformedRecord,
+                                    format!("batch {rkey}: {e}"),
+                                ),
                             }
-                            Err(e) => push_quarantine(
-                                &mut quarantined,
-                                did.clone(),
-                                QuarantineReason::MalformedRecord,
-                                format!("authorRedaction {rkey}: {e}"),
-                            ),
+                        } else if collection == nsid::AUTHOR_REDACTION {
+                            raw_redactions.push((rkey.to_owned(), entry.record_dagcbor.as_slice()));
                         }
                     }
-                }
-                out.extend(batches.into_iter().filter(|batch| {
-                    batch.value.thread_id == thread_id
-                        && batch
-                            .value
-                            .items
-                            .iter()
-                            .any(|item| range.contains(item.timestamp))
-                }));
-                continue;
-            }
-            let raw_batches = match self.list_repo_raw(&space, &did, nsid::BATCH, true).await {
-                Ok(v) => v,
-                Err(e) if is_listing_overflow(&e) => {
-                    push_quarantine(
-                        &mut quarantined,
-                        did,
-                        QuarantineReason::RepositoryOverflow,
-                        e.to_string(),
-                    );
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            let mut batches = Vec::with_capacity(raw_batches.len());
-            for (rkey, raw) in raw_batches {
-                match decode::<Batch>(raw) {
-                    Ok(value) => batches.push(Stored {
-                        author: did.clone(),
-                        rkey,
-                        value,
-                        order: None,
-                    }),
-                    Err(e) => push_quarantine(
-                        &mut quarantined,
-                        did.clone(),
-                        QuarantineReason::MalformedRecord,
-                        format!("batch {rkey}: {e}"),
-                    ),
-                }
-            }
-            match self
-                .list_repo_raw(&space, &did, nsid::AUTHOR_REDACTION, true)
-                .await
-            {
-                Ok(raw_redactions) => {
                     if !raw_redactions.is_empty() {
                         let mut index = BatchItemIndex::build(&batches);
-                        for (rkey, raw) in raw_redactions {
-                            match decode::<AuthorRedaction>(raw) {
+                        for (rkey, raw_cbor) in raw_redactions {
+                            match serde_ipld_dagcbor::from_slice::<AuthorRedaction>(raw_cbor) {
                                 Ok(record) => {
                                     if let Err(e) = index.apply_one(
                                         thread_id,
@@ -1602,7 +1768,7 @@ impl ThreadStore for SpaceThreadStore {
                                         record,
                                     ) {
                                         push_quarantine(
-                                            &mut quarantined,
+                                            &mut writer_quarantined,
                                             did.clone(),
                                             QuarantineReason::InvalidRedaction,
                                             format!("authorRedaction {rkey}: {e}"),
@@ -1610,7 +1776,7 @@ impl ThreadStore for SpaceThreadStore {
                                     }
                                 }
                                 Err(e) => push_quarantine(
-                                    &mut quarantined,
+                                    &mut writer_quarantined,
                                     did.clone(),
                                     QuarantineReason::MalformedRecord,
                                     format!("authorRedaction {rkey}: {e}"),
@@ -1618,25 +1784,115 @@ impl ThreadStore for SpaceThreadStore {
                             }
                         }
                     }
+                    let filtered = batches
+                        .into_iter()
+                        .filter(|batch| {
+                            batch.value.thread_id == thread_id
+                                && batch
+                                    .value
+                                    .items
+                                    .iter()
+                                    .any(|item| range.contains(item.timestamp))
+                        })
+                        .collect();
+                    return Ok((filtered, writer_quarantined));
                 }
-                Err(e) if is_listing_overflow(&e) => {
-                    push_quarantine(
-                        &mut quarantined,
-                        did.clone(),
-                        QuarantineReason::RepositoryOverflow,
-                        e.to_string(),
-                    );
+                let raw_batches = match self.list_repo_raw(space_ref, &did, nsid::BATCH, true).await
+                {
+                    Ok(v) => v,
+                    Err(e) if is_listing_overflow(&e) => {
+                        push_quarantine(
+                            &mut writer_quarantined,
+                            did,
+                            QuarantineReason::RepositoryOverflow,
+                            e.to_string(),
+                        );
+                        return Ok((Vec::new(), writer_quarantined));
+                    }
+                    Err(e) => return Err(e),
+                };
+                let mut batches = Vec::with_capacity(raw_batches.len());
+                for (rkey, raw) in raw_batches {
+                    match decode::<Batch>(raw) {
+                        Ok(value) => batches.push(Stored {
+                            author: did.clone(),
+                            rkey,
+                            value,
+                            order: None,
+                        }),
+                        Err(e) => push_quarantine(
+                            &mut writer_quarantined,
+                            did.clone(),
+                            QuarantineReason::MalformedRecord,
+                            format!("batch {rkey}: {e}"),
+                        ),
+                    }
                 }
-                Err(e) => return Err(e),
-            }
-            out.extend(batches.into_iter().filter(|batch| {
-                batch.value.thread_id == thread_id
-                    && batch
-                        .value
-                        .items
-                        .iter()
-                        .any(|item| range.contains(item.timestamp))
-            }));
+                match self
+                    .list_repo_raw(space_ref, &did, nsid::AUTHOR_REDACTION, true)
+                    .await
+                {
+                    Ok(raw_redactions) => {
+                        if !raw_redactions.is_empty() {
+                            let mut index = BatchItemIndex::build(&batches);
+                            for (rkey, raw) in raw_redactions {
+                                match decode::<AuthorRedaction>(raw) {
+                                    Ok(record) => {
+                                        if let Err(e) = index.apply_one(
+                                            thread_id,
+                                            &did,
+                                            &mut batches,
+                                            rkey.clone(),
+                                            record,
+                                        ) {
+                                            push_quarantine(
+                                                &mut writer_quarantined,
+                                                did.clone(),
+                                                QuarantineReason::InvalidRedaction,
+                                                format!("authorRedaction {rkey}: {e}"),
+                                            );
+                                        }
+                                    }
+                                    Err(e) => push_quarantine(
+                                        &mut writer_quarantined,
+                                        did.clone(),
+                                        QuarantineReason::MalformedRecord,
+                                        format!("authorRedaction {rkey}: {e}"),
+                                    ),
+                                }
+                            }
+                        }
+                    }
+                    Err(e) if is_listing_overflow(&e) => {
+                        push_quarantine(
+                            &mut writer_quarantined,
+                            did.clone(),
+                            QuarantineReason::RepositoryOverflow,
+                            e.to_string(),
+                        );
+                    }
+                    Err(e) => return Err(e),
+                }
+                let filtered = batches
+                    .into_iter()
+                    .filter(|batch| {
+                        batch.value.thread_id == thread_id
+                            && batch
+                                .value
+                                .items
+                                .iter()
+                                .any(|item| range.contains(item.timestamp))
+                    })
+                    .collect();
+                Ok((filtered, writer_quarantined))
+            },
+        )
+        .await?;
+        let mut out = Vec::new();
+        let mut quarantined = Vec::new();
+        for (batches, writer_quarantined) in per_writer {
+            out.extend(batches);
+            quarantined.extend(writer_quarantined);
         }
         Ok((out, quarantined))
     }
