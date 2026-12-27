@@ -1,0 +1,212 @@
+name: Release Services
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  # Explicit sibling repository pins matching .github/workflows/ci.yml.
+  PETREL_REV: bda23aaafbfed16454bc1f70c389302b42d8d1ae
+  CATBIRD_ATPROTO_REV: a6ab4f711d22f492602930ec107bb8936f7fd9ab
+
+jobs:
+  build:
+    name: Build & Push ${{ matrix.service }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        service:
+          - labyrinth-witness
+          - labyrinth-recovery
+
+    steps:
+      - name: Checkout labyrinth
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out pinned sibling repositories
+        run: |
+          set -euo pipefail
+          git init -q ../Petrel
+          git -C ../Petrel fetch -q --depth 1 https://github.com/joshlacal/Petrel "${PETREL_REV}"
+          git -C ../Petrel checkout -q FETCH_HEAD
+          git init -q ../catbird-atproto
+          git -C ../catbird-atproto fetch -q --depth 1 https://github.com/joshlacal/catbird-atproto "${CATBIRD_ATPROTO_REV}"
+          git -C ../catbird-atproto checkout -q FETCH_HEAD
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2 # v3.10.0
+
+      - name: Log in to Container Registry
+        uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract image metadata
+        id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ github.repository }}/${{ matrix.service }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-
+
+      - name: Build and push Docker image
+        id: build
+        uses: docker/build-push-action@14487ce63c7a62a4a324b0bfb37086795e31c6c1 # v6.14.0
+        with:
+          context: .
+          file: ./${{ matrix.service }}/Dockerfile
+          build-contexts: |
+            petrel=../Petrel/rust
+            catbird-atproto=../catbird-atproto
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+          platforms: linux/amd64
+
+      - name: Record immutable image reference
+        id: image_ref
+        run: echo "ref=${REGISTRY}/${GITHUB_REPOSITORY}/${{ matrix.service }}@${{ steps.build.outputs.digest }}" >> "$GITHUB_OUTPUT"
+
+      - name: Attest image provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ github.repository }}/${{ matrix.service }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      - name: Write release manifest
+        env:
+          SERVICE: ${{ matrix.service }}
+          IMAGE_REF: ${{ steps.image_ref.outputs.ref }}
+        run: |
+          set -euo pipefail
+          docker pull --quiet "${IMAGE_REF}"
+          cid="$(docker create "${IMAGE_REF}")"
+          docker cp "${cid}:/usr/local/bin/${SERVICE}" "${RUNNER_TEMP}/${SERVICE}"
+          docker rm "${cid}" > /dev/null
+          binary_sha="$(sha256sum "${RUNNER_TEMP}/${SERVICE}" | cut -d' ' -f1)"
+          runtime_id="$(docker run --rm --entrypoint id "${IMAGE_REF}")"
+          mkdir -p release
+          jq -n \
+            --arg service "${SERVICE}" \
+            --arg repository "${GITHUB_REPOSITORY}" \
+            --arg commit "${GITHUB_SHA}" \
+            --arg image "${IMAGE_REF}" \
+            --arg binary_sha256 "${binary_sha}" \
+            --arg runtime_id "${runtime_id}" \
+            --arg petrel "${PETREL_REV}" \
+            --arg catbird_atproto "${CATBIRD_ATPROTO_REV}" \
+            --arg run "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            '{schema: 1, service: $service, repository: $repository, commit: $commit,
+              image: $image, binary_sha256: $binary_sha256, runtime_id: $runtime_id,
+              siblings: {petrel: $petrel, catbird_atproto: $catbird_atproto},
+              run: $run}' > "release/${SERVICE}-release-manifest.json"
+          cat "release/${SERVICE}-release-manifest.json"
+
+      - name: Generate SBOM
+        uses: anchore/sbom-action@f325610c9f50a54015d37c8d16cb3b0e2c8f4de0 # v0.18.0
+        with:
+          image: ${{ steps.image_ref.outputs.ref }}
+          format: spdx-json
+          output-file: release/${{ matrix.service }}.sbom.spdx.json
+
+      - name: Upload service release bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.service }}
+          path: |
+            release/${{ matrix.service }}-release-manifest.json
+            release/${{ matrix.service }}.sbom.spdx.json
+
+  release:
+    name: Publish GitHub Release
+    needs: [build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+
+    steps:
+      - name: Download service artifacts and compute checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          gh run download "${GITHUB_RUN_ID}" --repo "${GITHUB_REPOSITORY}" --name release-labyrinth-witness --dir dist
+          gh run download "${GITHUB_RUN_ID}" --repo "${GITHUB_REPOSITORY}" --name release-labyrinth-recovery --dir dist
+          (
+            cd dist
+            sha256sum \
+              labyrinth-witness-release-manifest.json \
+              labyrinth-witness.sbom.spdx.json \
+              labyrinth-recovery-release-manifest.json \
+              labyrinth-recovery.sbom.spdx.json > SHA256SUMS.txt
+          )
+          cat dist/SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          witness_img="$(jq -er '.image' dist/labyrinth-witness-release-manifest.json)"
+          recovery_img="$(jq -er '.image' dist/labyrinth-recovery-release-manifest.json)"
+          cat > release-notes.md <<EOF
+          ## labyrinth ${GITHUB_REF_NAME}
+
+          ### Immutable GHCR Container Images
+          - \`labyrinth-witness\`: \`${witness_img}\`
+          - \`labyrinth-recovery\`: \`${recovery_img}\`
+
+          ### SHA-256 Checksums
+          \`\`\`
+          $(cat dist/SHA256SUMS.txt)
+          \`\`\`
+          EOF
+
+          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --clobber \
+              dist/labyrinth-witness-release-manifest.json \
+              dist/labyrinth-witness.sbom.spdx.json \
+              dist/labyrinth-recovery-release-manifest.json \
+              dist/labyrinth-recovery.sbom.spdx.json \
+              dist/SHA256SUMS.txt
+            gh release edit "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --notes-file release-notes.md
+          else
+            gh release create "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" \
+              --title "labyrinth ${GITHUB_REF_NAME}" \
+              --notes-file release-notes.md \
+              --verify-tag \
+              dist/labyrinth-witness-release-manifest.json \
+              dist/labyrinth-witness.sbom.spdx.json \
+              dist/labyrinth-recovery-release-manifest.json \
+              dist/labyrinth-recovery.sbom.spdx.json \
+              dist/SHA256SUMS.txt
+          fi
