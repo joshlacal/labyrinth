@@ -12,7 +12,7 @@ labyrinth-service-auth = { path = "../labyrinth-service-auth" }
 axum = "0.8"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
 hex = "0.4"
 multibase = "0.9"
 rand = "0.8"
@@ -24,6 +24,7 @@ thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zeroize = { version = "1.8", features = ["derive"] }
 
 [dev-dependencies]
 labyrinth-service-auth = { path = "../labyrinth-service-auth", features = ["test-support"] }

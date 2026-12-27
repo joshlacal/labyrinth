@@ -37,6 +37,16 @@ See [Caller authentication](../README.md#caller-authentication) for what this do
 
 `putRecoveryShare` checks for a deletion again inside its database transaction, so a store that overlaps a delete of the same share cannot bring it back.
 
+## Configuration & Key Management
+
+- `LABYRINTH_RECOVERY_BIND` (default `127.0.0.1:8082`): local socket bind address. Binding to loopback does **not** overwrite the published DID document endpoint.
+- `LABYRINTH_RECOVERY_DID` (default `did:web:recovery.catbird.blue`): service DID. By default, `/.well-known/did.json` advertises the derived `https://` origin.
+- `LABYRINTH_RECOVERY_PUBLIC_ENDPOINT` (optional): explicit `https://` override for the DID document `serviceEndpoint`. Non-HTTPS values are rejected at startup.
+- `LABYRINTH_RECOVERY_SIGNING_KEY_FILE` and `LABYRINTH_RECOVERY_KEM_KEY_FILE`: paths to regular files with `0600` permissions on Unix containing the 32-byte Ed25519 signing seed and X25519 KEM static secret (raw 32 bytes or 64 hex chars). Private keys are never written to SQLite.
+- `LABYRINTH_RECOVERY_SHARE_KEK_FILE` and `LABYRINTH_RECOVERY_SHARE_KEK_ID`: 32-byte share-encryption KEK file (`0600` enforced on Unix) and key identifier.
+- `LABYRINTH_RECOVERY_DB` (optional): SQLite database path. Newly created files use `0600` permissions on Unix; existing files permitting group or world access fail startup.
+- **Legacy key migration (`LABYRINTH_RECOVERY_SCRUB_LEGACY_KEYS=1`):** Startup fails closed if an existing SQLite database contains plaintext rows in the legacy `recovery_config` table. Export the Ed25519 and X25519 keys to `0600` key files, then restart once with `LABYRINTH_RECOVERY_SCRUB_LEGACY_KEYS=1` to delete and drop `recovery_config`, run `VACUUM`, and truncate the WAL.
+
 ## Embedding & Testing
 
 `RecoveryServer::start_ephemeral(service_did, db_path_or_mem, tombstone_path, key_resolver)` starts an in-process loopback server on `127.0.0.1:0` (`cargo test -p labyrinth-recovery`). `key_resolver` supplies the accounts' signing keys. Tests get a fixed one, and matching tokens, from the `test-support` feature of `labyrinth-service-auth`.
