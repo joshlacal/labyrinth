@@ -562,10 +562,13 @@ fn acf_c9478a11_lying_space_apply_writes_rejected_before_outbox_eviction() {
     assert!(block_on(alice.flush()).is_err());
     assert_eq!(alice.pending(THREAD), 1);
 
-    // Once host stops lying, flush succeeds, advances writer floor, and Bob reads the message.
+    // Once host stops lying, flush succeeds via record-MAC verification, an authenticated
+    // thread read advances Alice's writer floor, and Bob reads the message.
     *drop_batches.lock().unwrap() = false;
     assert_eq!(block_on(alice.flush()).unwrap().len(), 1);
     assert_eq!(alice.pending(THREAD), 0);
+    let alice_hist = block_on(alice.load_thread(THREAD, TimeRange::ALL)).unwrap();
+    assert_eq!(alice_hist.messages.len(), 1);
     assert!(
         alice
             .writer_rev_floor(&conv_space.to_string(), ALICE)
