@@ -2,7 +2,7 @@
 name = "labyrinth-recovery"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 description = "Standalone rate-limited, hybrid-PQ sealed v3 Partridge recovery-share custodian (#labyrinth_recovery)"
 
@@ -11,14 +11,14 @@ aes-gcm = "0.10"
 axum = "0.8"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
 hex = "0.4"
 hmac = "0.12"
 labyrinth-protocol = { path = "../labyrinth-protocol" }
 labyrinth-service-auth = { path = "../labyrinth-service-auth" }
 multibase = "0.9"
 rand = "0.8"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

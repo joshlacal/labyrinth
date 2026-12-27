@@ -25,7 +25,15 @@ impl Fixture {
         let victim = TestCaller::new(VICTIM_DID);
         let attacker = TestCaller::new(ATTACKER_DID);
         let keys = TestCaller::key_resolver(&[&victim, &attacker]);
-        let state = WitnessState::open(SERVICE_DID, None, None, keys).unwrap();
+        let state = WitnessState::open(WitnessConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: None,
+            signing_seed: Zeroizing::new([0x33; 32]),
+            scrub_legacy_keys: false,
+            key_resolver: keys,
+        })
+        .unwrap();
         Self {
             state,
             victim,
@@ -72,7 +80,7 @@ impl Fixture {
 
     /// Row counts for epoch heads, purge floors and custodian bindings.
     pub(super) fn snapshot(&self) -> [i64; 3] {
-        let conn = self.state.db.lock().unwrap();
+        let conn = self.state.db.writer_lock();
         ["epoch_heads", "epoch_head_floors", "custodian_bindings"].map(|table| {
             conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
                 row.get(0)
