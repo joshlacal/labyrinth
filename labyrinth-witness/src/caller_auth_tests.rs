@@ -80,7 +80,7 @@ impl Fixture {
 
     /// Row counts for epoch heads, purge floors and custodian bindings.
     pub(super) fn snapshot(&self) -> [i64; 3] {
-        let conn = self.state.db.lock().unwrap();
+        let conn = self.state.db.writer_lock();
         ["epoch_heads", "epoch_head_floors", "custodian_bindings"].map(|table| {
             conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
                 row.get(0)

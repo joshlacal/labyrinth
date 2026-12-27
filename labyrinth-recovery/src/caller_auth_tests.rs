@@ -173,7 +173,7 @@ impl Fixture {
     }
 
     pub(super) fn snapshot(&self) -> Snapshot {
-        let conn = self.state.db.lock().unwrap();
+        let conn = self.state.db.writer_lock();
         let mut stmt = conn
             .prepare("SELECT did, vdevice_id, fetch_count FROM recovery_shares ORDER BY 1, 2")
             .unwrap();
