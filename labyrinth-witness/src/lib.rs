@@ -5,8 +5,10 @@
 
 mod db;
 
+use std::fs::OpenOptions;
+use std::io::ErrorKind;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use axum::{
@@ -31,6 +33,7 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
+use zeroize::Zeroizing;
 
 pub const WITNESS_EPOCH_DOMAIN_V1: &[u8] = b"CATBIRD-LABYRINTH-WITNESS-EPOCH-V1\0";
 pub const WITNESS_CUSTODIAN_DOMAIN_V1: &[u8] = b"CATBIRD-LABYRINTH-WITNESS-CUSTODIAN-V1\0";
@@ -56,6 +59,8 @@ pub enum WitnessError {
     Sqlite(#[from] rusqlite::Error),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("configuration error: {0}")]
+    Config(String),
 }
 
 impl WitnessError {
@@ -95,7 +100,7 @@ impl IntoResponse for WitnessError {
                 code,
                 message,
             } => (status, Json(json!({ "error": code, "message": message }))).into_response(),
-            Self::Sqlite(_) | Self::Io(_) => (
+            Self::Sqlite(_) | Self::Io(_) | Self::Config(_) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({
                     "error": "InternalServerError",
@@ -341,6 +346,142 @@ fn map_protocol_err(err: ProtocolError) -> WitnessError {
     }
 }
 
+fn validate_private_file_permissions(path: &Path, label: &str) -> Result<()> {
+    let metadata = std::fs::metadata(path)
+        .map_err(|e| WitnessError::Config(format!("read {label} metadata: {e}")))?;
+    if !metadata.is_file() {
+        return Err(WitnessError::Config(format!(
+            "{label} path is not a regular file"
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(WitnessError::Config(format!(
+                "{label} permits group/other access"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn prepare_sqlite_file(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(path) {
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            validate_private_file_permissions(path, "SQLite database file")
+        }
+        Err(err) => Err(WitnessError::Io(err)),
+    }
+}
+
+/// Decode a 32-byte Ed25519 signing seed from a 64-character hex string into zeroizing memory.
+pub fn parse_signing_key_hex(hex_str: &str) -> Result<Zeroizing<[u8; 32]>> {
+    let decoded = Zeroizing::new(
+        hex::decode(hex_str.trim())
+            .map_err(|_| WitnessError::Config("signing key must be valid hex".into()))?,
+    );
+    if decoded.len() != 32 {
+        return Err(WitnessError::Config("signing key must be 32 bytes".into()));
+    }
+    let mut seed = Zeroizing::new([0u8; 32]);
+    seed.copy_from_slice(&decoded);
+    Ok(seed)
+}
+
+/// Load a 32-byte Ed25519 signing seed from an operator-managed `0600` file (raw 32 bytes or 64-char hex).
+pub fn load_signing_key_file(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
+    validate_private_file_permissions(path, "signing key file")?;
+    let raw = Zeroizing::new(
+        std::fs::read(path)
+            .map_err(|e| WitnessError::Config(format!("read signing key file: {e}")))?,
+    );
+    if raw.len() == 32 {
+        let mut seed = Zeroizing::new([0u8; 32]);
+        seed.copy_from_slice(&raw);
+        return Ok(seed);
+    }
+    let as_str = std::str::from_utf8(&raw).map_err(|_| {
+        WitnessError::Config("signing key file must contain 32 raw bytes or 64 hex chars".into())
+    })?;
+    parse_signing_key_hex(as_str)
+}
+
+fn validate_https_endpoint(url: &str) -> Result<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(WitnessError::Config(
+            "public service endpoint must be a valid https:// URL without whitespace".into(),
+        ));
+    }
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return Err(WitnessError::Config(
+            "public service endpoint must use the https:// scheme".into(),
+        ));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(WitnessError::Config(
+            "public service endpoint must include a valid host".into(),
+        ));
+    }
+    if let Some((host, port)) = authority.rsplit_once(':')
+        && !authority.ends_with(']')
+        && (host.is_empty() || port.parse::<u16>().is_err())
+    {
+        return Err(WitnessError::Config(
+            "public service endpoint has an invalid host or port".into(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn resolve_service_endpoint(service_did: &str, explicit: Option<&str>) -> Result<String> {
+    if let Some(override_url) = explicit {
+        return validate_https_endpoint(override_url);
+    }
+    let derived = service_did
+        .strip_prefix("did:web:")
+        .map(|h| {
+            format!(
+                "https://{}",
+                h.replace(':', "/").replace("%3A", ":").replace("%3a", ":")
+            )
+        })
+        .ok_or_else(|| {
+            WitnessError::Config(
+                "non-did:web service_did requires an explicit https:// service_endpoint".into(),
+            )
+        })?;
+    validate_https_endpoint(&derived)
+}
+
+pub struct WitnessConfig {
+    pub service_did: String,
+    /// Optional explicit `https://` public endpoint override when different from the `did:web` origin.
+    pub service_endpoint: Option<String>,
+    pub db_path: Option<PathBuf>,
+    /// 32-byte Ed25519 signing seed, zeroized in memory after constructing the signing key.
+    pub signing_seed: Zeroizing<[u8; 32]>,
+    /// When `true`, scrubs and drops any legacy `witness_config` plaintext key rows and vacuums the DB.
+    pub scrub_legacy_keys: bool,
+    /// Finds the signing keys that prove which account is calling.
+    pub key_resolver: Arc<dyn ServiceAuthKeyResolver>,
+}
+
 pub struct WitnessState {
     service_did: String,
     key_id: String,
@@ -351,25 +492,56 @@ pub struct WitnessState {
 }
 
 impl WitnessState {
-    /// `key_resolver` finds the signing keys that prove which account is calling.
-    pub fn open(
-        service_did: impl Into<String>,
-        db_path: Option<&Path>,
-        signing_seed: Option<[u8; 32]>,
-        key_resolver: Arc<dyn ServiceAuthKeyResolver>,
-    ) -> Result<Arc<Self>> {
-        let service_did = service_did.into();
+    /// Open a configured [`WitnessState`] without storing private key material in SQLite.
+    pub fn open(config: WitnessConfig) -> Result<Arc<Self>> {
+        let WitnessConfig {
+            service_did,
+            service_endpoint,
+            db_path,
+            signing_seed,
+            scrub_legacy_keys,
+            key_resolver,
+        } = config;
         validate_did(&service_did, "service_did")?;
+        let resolved_endpoint =
+            resolve_service_endpoint(&service_did, service_endpoint.as_deref())?;
         let key_id = format!("{service_did}#labyrinth-witness-1");
 
-        let mut seed_out = [0u8; 32];
-        let db = db::DbPool::open(db_path, |conn| {
+        if let Some(path) = db_path.as_deref()
+            && path != Path::new(":memory:")
+        {
+            prepare_sqlite_file(path)?;
+        }
+
+        let db = db::DbPool::open(db_path.as_deref(), |conn| {
+            let legacy_table_exists: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'witness_config')",
+                [],
+                |row| row.get(0),
+            )?;
+            if legacy_table_exists {
+                let legacy_rows: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM witness_config", [], |row| row.get(0))?;
+                if legacy_rows > 0 {
+                    if !scrub_legacy_keys {
+                        return Err(WitnessError::Config(
+                            "legacy plaintext signing key found in witness_config table; migrate the key to a 0600 key file and restart with LABYRINTH_WITNESS_SCRUB_LEGACY_KEYS=1 (or scrub_legacy_keys = true) to scrub legacy rows".into(),
+                        ));
+                    }
+                    conn.execute_batch(
+                        "PRAGMA secure_delete = ON;
+                         DELETE FROM witness_config;
+                         DROP TABLE witness_config;
+                         VACUUM;
+                         PRAGMA wal_checkpoint(TRUNCATE);",
+                    )?;
+                } else {
+                    conn.execute_batch("DROP TABLE witness_config;")?;
+                }
+            }
+
             conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS witness_config (
-                    id INTEGER PRIMARY KEY CHECK (id = 1),
-                    signing_seed BLOB NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS epoch_heads (
+                "CREATE TABLE IF NOT EXISTS epoch_heads (
                     did TEXT NOT NULL,
                     epoch_number INTEGER NOT NULL,
                     epoch_head BLOB NOT NULL,
@@ -398,47 +570,17 @@ impl WitnessState {
                     PRIMARY KEY (account_did, share_generation)
                 );",
             )?;
-
-            seed_out = if let Some(explicit) = signing_seed {
-                conn.execute(
-                    "INSERT OR IGNORE INTO witness_config (id, signing_seed) VALUES (1, ?1)",
-                    params![explicit.as_slice()],
-                )?;
-                explicit
-            } else {
-                let stored: Option<Vec<u8>> = conn
-                    .query_row(
-                        "SELECT signing_seed FROM witness_config WHERE id = 1",
-                        [],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                if let Some(bytes) = stored {
-                    bytes.try_into().map_err(|_| WitnessError::internal())?
-                } else {
-                    let mut generated = [0u8; 32];
-                    rand::rngs::OsRng.fill_bytes(&mut generated);
-                    conn.execute(
-                        "INSERT INTO witness_config (id, signing_seed) VALUES (1, ?1)",
-                        params![generated.as_slice()],
-                    )?;
-                    generated
-                }
-            };
             Ok(())
         })?;
 
-        let signing_key = SigningKey::from_bytes(&seed_out);
-        let default_endpoint = service_did
-            .strip_prefix("did:web:")
-            .map(|h| format!("https://{}", h.replace(':', "/")))
-            .unwrap_or_else(|| "http://127.0.0.1".to_owned());
+        let signing_key = SigningKey::from_bytes(&signing_seed);
+        drop(signing_seed);
 
         Ok(Arc::new(Self {
             caller_auth: CallerAuth::new(&service_did, SERVICE_ID, key_resolver),
             service_did,
             key_id,
-            service_endpoint: Mutex::new(default_endpoint),
+            service_endpoint: Mutex::new(resolved_endpoint),
             signing_key,
             db,
         }))
@@ -456,8 +598,14 @@ impl WitnessState {
         self.signing_key.verifying_key()
     }
 
-    pub fn set_service_endpoint(&self, url: impl Into<String>) {
-        *self.service_endpoint.lock().expect("endpoint lock") = url.into();
+    pub fn set_service_endpoint(&self, url: impl Into<String>) -> Result<()> {
+        let validated = validate_https_endpoint(&url.into())?;
+        *self.service_endpoint.lock().expect("endpoint lock") = validated;
+        Ok(())
+    }
+
+    fn set_ephemeral_service_endpoint(&self, url: String) {
+        *self.service_endpoint.lock().expect("endpoint lock") = url;
     }
 
     fn sign_epoch(&self, account_did: &str, header: &EpochPublicHeader) -> [u8; 64] {
@@ -487,16 +635,42 @@ impl WitnessServer {
         db_path_or_mem: Option<&Path>,
         key_resolver: Arc<dyn ServiceAuthKeyResolver>,
     ) -> Result<Self> {
-        let state = WitnessState::open(service_did, db_path_or_mem, None, key_resolver)?;
-        Self::serve_on("127.0.0.1:0", state).await
+        let mut signing_seed = Zeroizing::new([0u8; 32]);
+        rand::rngs::OsRng.fill_bytes(&mut *signing_seed);
+        let state = WitnessState::open(WitnessConfig {
+            service_did: service_did.into(),
+            service_endpoint: None,
+            db_path: db_path_or_mem.map(Path::to_path_buf),
+            signing_seed,
+            scrub_legacy_keys: false,
+            key_resolver,
+        })?;
+        Self::serve_on_inner("127.0.0.1:0", state, true).await
     }
 
     /// Start a server bound to `bind_addr` with an already-initialized [`WitnessState`].
+    /// Preserves the configured HTTPS `service_endpoint` on `state`.
     pub async fn serve_on(bind_addr: &str, state: Arc<WitnessState>) -> Result<Self> {
+        let current_endpoint = state
+            .service_endpoint
+            .lock()
+            .expect("endpoint lock")
+            .clone();
+        validate_https_endpoint(&current_endpoint)?;
+        Self::serve_on_inner(bind_addr, state, false).await
+    }
+
+    async fn serve_on_inner(
+        bind_addr: &str,
+        state: Arc<WitnessState>,
+        advertise_loopback_endpoint: bool,
+    ) -> Result<Self> {
         let listener = tokio::net::TcpListener::bind(bind_addr).await?;
         let addr = listener.local_addr()?;
         let base_url = format!("http://{addr}");
-        state.set_service_endpoint(base_url.clone());
+        if advertise_loopback_endpoint {
+            state.set_ephemeral_service_endpoint(base_url.clone());
+        }
         let app = router(Arc::clone(&state));
         let (tx, rx) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
@@ -1228,6 +1402,7 @@ mod tests {
         transcripts::{EPOCH_ATTEST_PREFIX, EPOCH_PREV_SIG_PREFIX, EPOCH_SELF_SIG_PREFIX},
     };
     use labyrinth_service_auth::test_support::TestCaller;
+    use rusqlite::Connection;
     use sha2::{Digest as _, Sha512};
 
     const SERVICE_DID: &str = "did:web:witness.catbird.blue";
@@ -1708,18 +1883,27 @@ mod tests {
     #[tokio::test]
     async fn witness_pool_configures_wal_full_sync_busy_timeout_and_query_only() {
         let alice = TestCaller::new(ALICE_DID);
-        let mem = WitnessState::open(SERVICE_DID, None, None, TestCaller::key_resolver(&[&alice]))
-            .unwrap();
+        let mem = WitnessState::open(WitnessConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: None,
+            signing_seed: Zeroizing::new([0x11; 32]),
+            scrub_legacy_keys: false,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        })
+        .unwrap();
         assert_eq!(mem.db.reader_count(), 0);
 
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("witness.db");
-        let file = WitnessState::open(
-            SERVICE_DID,
-            Some(&db_path),
-            None,
-            TestCaller::key_resolver(&[&alice]),
-        )
+        let file = WitnessState::open(WitnessConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: Some(db_path),
+            signing_seed: Zeroizing::new([0x22; 32]),
+            scrub_legacy_keys: false,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        })
         .unwrap();
         assert!(file.db.reader_count() >= 4);
 
@@ -1851,5 +2035,269 @@ mod tests {
         release_tx.send(()).unwrap();
         writer_thread.join().unwrap();
         server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn serve_on_preserves_did_web_https_endpoint_and_supports_https_override() {
+        let alice = TestCaller::new(ALICE_DID);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // Default derived did:web HTTPS endpoint preserved when bound to 127.0.0.1.
+        let state = WitnessState::open(WitnessConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: None,
+            signing_seed: Zeroizing::new([0x11; 32]),
+            scrub_legacy_keys: false,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        })
+        .unwrap();
+        let server = WitnessServer::serve_on("127.0.0.1:0", state).await.unwrap();
+        let did_doc: Value = client
+            .get(format!("{}/.well-known/did.json", server.base_url()))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            did_doc["service"][0]["serviceEndpoint"],
+            "https://witness.catbird.blue"
+        );
+        server.shutdown().await;
+
+        // Explicit HTTPS override updates /.well-known/did.json.
+        let override_url = "https://edge.catbird.blue/witness";
+        let state_override = WitnessState::open(WitnessConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: Some(override_url.to_owned()),
+            db_path: None,
+            signing_seed: Zeroizing::new([0x22; 32]),
+            scrub_legacy_keys: false,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        })
+        .unwrap();
+        let server_override = WitnessServer::serve_on("127.0.0.1:0", state_override)
+            .await
+            .unwrap();
+        let did_doc_override: Value = client
+            .get(format!(
+                "{}/.well-known/did.json",
+                server_override.base_url()
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            did_doc_override["service"][0]["serviceEndpoint"],
+            override_url
+        );
+        server_override.shutdown().await;
+
+        // HTTP override fails startup.
+        let err = WitnessState::open(WitnessConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: Some("http://127.0.0.1:8081".to_owned()),
+            db_path: None,
+            signing_seed: Zeroizing::new([0x33; 32]),
+            scrub_legacy_keys: false,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        });
+        assert!(matches!(err, Err(WitnessError::Config(_))));
+
+        // Ephemeral helper still advertises its loopback http:// URL.
+        let eph =
+            WitnessServer::start_ephemeral(SERVICE_DID, None, TestCaller::key_resolver(&[&alice]))
+                .await
+                .unwrap();
+        let eph_doc: Value = client
+            .get(format!("{}/.well-known/did.json", eph.base_url()))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(eph_doc["service"][0]["serviceEndpoint"], eph.base_url());
+        eph.shutdown().await;
+    }
+
+    #[test]
+    fn fresh_sqlite_db_contains_no_private_key_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("witness.db");
+        let seed_bytes: [u8; 32] = *b"WITNESS-SECRET-SEED-DO-NOT-STORE";
+        let alice = TestCaller::new(ALICE_DID);
+        let state = WitnessState::open(WitnessConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: Some(db_path.clone()),
+            signing_seed: Zeroizing::new(seed_bytes),
+            scrub_legacy_keys: false,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        })
+        .unwrap();
+        {
+            let conn = state.db.writer_lock();
+            let has_config_table: bool = conn
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'witness_config')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(!has_config_table);
+        }
+        drop(state);
+
+        let raw = std::fs::read(&db_path).unwrap();
+        assert!(
+            !raw.windows(seed_bytes.len()).any(|w| w == seed_bytes),
+            "signing seed bytes must never appear in SQLite database file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_0600_enforced_for_key_file_and_sqlite_db() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let raw_key_path = dir.path().join("witness.key");
+        let seed = [0xab_u8; 32];
+        std::fs::write(&raw_key_path, seed).unwrap();
+
+        // 0644 key file must be rejected.
+        std::fs::set_permissions(&raw_key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            load_signing_key_file(&raw_key_path),
+            Err(WitnessError::Config(_))
+        ));
+
+        // 0600 key file (raw 32 bytes) succeeds.
+        std::fs::set_permissions(&raw_key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let loaded = load_signing_key_file(&raw_key_path).unwrap();
+        assert_eq!(*loaded, seed);
+
+        // 0600 key file (64-char hex with trailing newline) succeeds.
+        let hex_key_path = dir.path().join("witness.hex");
+        std::fs::write(&hex_key_path, format!("{}\n", hex::encode(seed))).unwrap();
+        std::fs::set_permissions(&hex_key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let loaded_hex = load_signing_key_file(&hex_key_path).unwrap();
+        assert_eq!(*loaded_hex, seed);
+
+        // 0644 SQLite database file must be rejected.
+        let db_path = dir.path().join("witness.db");
+        let conn = Connection::open(&db_path).unwrap();
+        drop(conn);
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let alice = TestCaller::new(ALICE_DID);
+        let err = WitnessState::open(WitnessConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: Some(db_path.clone()),
+            signing_seed: Zeroizing::new(seed),
+            scrub_legacy_keys: false,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        });
+        assert!(matches!(err, Err(WitnessError::Config(_))));
+
+        // Tightening DB file to 0600 allows startup.
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        WitnessState::open(WitnessConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: Some(db_path),
+            signing_seed: Zeroizing::new(seed),
+            scrub_legacy_keys: false,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn legacy_witness_config_fails_closed_until_scrubbed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy-witness.db");
+        let legacy_seed: [u8; 32] = *b"LEGACY-WITNESS-PLAINTEXT-KEY-001";
+
+        prepare_sqlite_file(&db_path).unwrap();
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE witness_config (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    signing_seed BLOB NOT NULL
+                );
+                CREATE TABLE epoch_head_floors (
+                    did TEXT PRIMARY KEY,
+                    max_epoch_number INTEGER NOT NULL
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO witness_config (id, signing_seed) VALUES (1, ?1)",
+                params![legacy_seed.as_slice()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO epoch_head_floors (did, max_epoch_number) VALUES (?1, 7)",
+                params![ALICE_DID],
+            )
+            .unwrap();
+        }
+
+        let alice = TestCaller::new(ALICE_DID);
+        // Default open fails closed.
+        let err = WitnessState::open(WitnessConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: Some(db_path.clone()),
+            signing_seed: Zeroizing::new([0x55; 32]),
+            scrub_legacy_keys: false,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        });
+        assert!(matches!(err, Err(WitnessError::Config(_))));
+
+        // Opening with scrub_legacy_keys = true removes the table and vacuums key bytes while preserving state.
+        let state = WitnessState::open(WitnessConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: Some(db_path.clone()),
+            signing_seed: Zeroizing::new([0x55; 32]),
+            scrub_legacy_keys: true,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        })
+        .unwrap();
+        {
+            let conn = state.db.writer_lock();
+            let has_legacy: bool = conn
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'witness_config')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(!has_legacy);
+            let floor: i64 = conn
+                .query_row(
+                    "SELECT max_epoch_number FROM epoch_head_floors WHERE did = ?1",
+                    params![ALICE_DID],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(floor, 7);
+        }
+        drop(state);
+
+        let raw = std::fs::read(&db_path).unwrap();
+        assert!(
+            !raw.windows(legacy_seed.len()).any(|w| w == legacy_seed),
+            "legacy plaintext key bytes must be scrubbed from disk after vacuum"
+        );
     }
 }

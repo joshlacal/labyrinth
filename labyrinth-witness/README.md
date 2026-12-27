@@ -46,6 +46,15 @@ The epoch-head and custodian-binding signature checks still apply in addition to
 | `/xrpc/blue.catbird.partridge.publishCustodianBinding` | `POST` | Account token | Verifies the latest epoch, monotonic `share_generation` + `prev_custodian_did` and account-device Ed25519 signature, returning `witnessSignature` |
 | `/xrpc/blue.catbird.partridge.getCustodianBinding` | `GET` | Public | Returns the latest witnessed `RecoveryCustodianBinding` and `witnessSignature` |
 
+## Configuration & Key Management
+
+- `LABYRINTH_WITNESS_BIND` (default `127.0.0.1:8081`): local socket bind address. Binding to loopback does **not** overwrite the published DID document endpoint.
+- `LABYRINTH_WITNESS_DID` (default `did:web:witness.catbird.blue`): service DID. By default, `/.well-known/did.json` advertises the derived `https://` origin.
+- `LABYRINTH_WITNESS_PUBLIC_ENDPOINT` (optional): explicit `https://` override for the DID document `serviceEndpoint`. Non-HTTPS values are rejected at startup.
+- `LABYRINTH_WITNESS_SIGNING_KEY_FILE`: path to a regular file with `0600` permissions on Unix containing the 32-byte Ed25519 signing seed (raw 32 bytes or 64 hex chars). `LABYRINTH_WITNESS_SIGNING_KEY_HEX` is accepted as an alternative when no key file is set, and is never written to SQLite.
+- `LABYRINTH_WITNESS_DB` (optional): SQLite database path. Newly created files use `0600` permissions on Unix; existing files permitting group or world access fail startup.
+- **Legacy key migration (`LABYRINTH_WITNESS_SCRUB_LEGACY_KEYS=1`):** Startup fails closed if an existing SQLite database contains plaintext rows in the legacy `witness_config` table. Export the key to a `0600` key file, then restart once with `LABYRINTH_WITNESS_SCRUB_LEGACY_KEYS=1` to delete and drop `witness_config`, run `VACUUM`, and truncate the WAL.
+
 ## Embedding & Testing
 
 `WitnessServer::start_ephemeral(service_did, db_path_or_mem, key_resolver)` launches an in-process loopback server on `127.0.0.1:0` for integration and fault-injection suites (`cargo test -p labyrinth-witness`). `key_resolver` supplies the accounts' signing keys. Tests get a fixed one, and matching tokens, from the `test-support` feature of `labyrinth-service-auth`.
