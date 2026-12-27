@@ -335,3 +335,32 @@ fn removing_a_method_deletes_its_share_first() {
             .is_none()
     );
 }
+
+/// Known limitation, older than the recovery-share journal: a rotation that
+/// listed members before a setup committed still drops that method, even though
+/// the setup already returned its code.
+#[test]
+fn a_rotation_already_in_flight_still_drops_a_new_code() {
+    let net = MemoryBackend::new();
+    let clock = TestClock::default();
+    let store = MemoryShares::new(A);
+    let mut phone = init(&net, &clock, A, 1);
+    let faulty = net::Faulty::new(net.mailbox(A));
+    let mut laptop = net::sibling_with(&net, &clock, &mut phone, 3, Box::new(faulty.clone()));
+    block_on(phone.sync_epochs()).unwrap();
+    phone.set_recovery_shares(Some(RecoveryShares::read_write(store.boxed())));
+    *faulty.setup_during_epoch_write.lock().unwrap() = Some(Box::new(phone));
+
+    block_on(laptop.rotate_epoch()).unwrap();
+
+    let code = faulty.code_from_setup.lock().unwrap().clone().unwrap();
+    net.register_chat_device(A, tpub(9));
+    let restored = block_on(Labyrinth::restore_with_recovery_code_shared(
+        A,
+        &code,
+        Box::new(signer(9)),
+        backends(&net, &clock, A),
+        Some(RecoveryShares::read_write(store.boxed())),
+    ));
+    assert_eq!(restored.err(), Some(Error::NotEpochMember));
+}

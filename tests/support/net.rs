@@ -119,6 +119,10 @@ pub struct Faulty {
     pub omit: Arc<std::sync::Mutex<Option<XVerifyingKey>>>,
     pub omit_skip: Arc<AtomicU64>,
     pub fail_epochs: Arc<AtomicBool>,
+    /// A client that creates a recovery code while the next epoch write is in
+    /// flight, and the code it was given.
+    pub setup_during_epoch_write: Arc<std::sync::Mutex<Option<Box<Labyrinth>>>>,
+    pub code_from_setup: Arc<std::sync::Mutex<Option<String>>>,
     pub lose_epoch_reply: Arc<AtomicBool>,
     pub fail_next_bundle_read: Arc<AtomicBool>,
     fail_next_epoch_read: Arc<AtomicBool>,
@@ -132,6 +136,8 @@ impl Faulty {
             omit: Arc::default(),
             omit_skip: Arc::default(),
             fail_epochs: Arc::default(),
+            setup_during_epoch_write: Arc::default(),
+            code_from_setup: Arc::default(),
             lose_epoch_reply: Arc::default(),
             fail_next_bundle_read: Arc::default(),
             fail_next_epoch_read: Arc::default(),
@@ -166,6 +172,13 @@ impl MailboxStore for Faulty {
         self.inner.list_devices().await
     }
     async fn create_epoch(&self, e: &Epoch, m: &[EpochMember]) -> labyrinth::Result<String> {
+        let pending = self.setup_during_epoch_write.lock().unwrap().take();
+        if let Some(mut client) = pending {
+            let setup = client
+                .create_recovery_code(labyrinth::virtual_device::Mechanism::Code)
+                .await?;
+            *self.code_from_setup.lock().unwrap() = Some(setup.code.as_str().to_owned());
+        }
         if self.fail_epochs.load(Ordering::Relaxed) {
             return Err(Error::Backend("injected outage".into()));
         }
