@@ -405,35 +405,30 @@ impl Labyrinth {
 
         // Store and verify the V3 erasable recovery share on the home delivery
         // service BEFORE publishing the bundle or returning the code to the user.
-        if let (Some(shares), Some(share)) = (&self.shares, &share) {
+        if let Some(share) = &share {
             let d = code.derive_v3(&self.did)?;
             let verifier = d.fetch_verifier(&self.did);
-            self.staged_recovery_shares.insert(d.vdevice_id);
-            if let Err(err) = shares
-                .store
-                .put_share(&d.vdevice_id, share, &verifier, mechanism)
-                .await
-            {
-                if shares.store.delete_share(&d.vdevice_id).await.is_ok() {
-                    self.staged_recovery_shares.remove(&d.vdevice_id);
+            // Codes join the current epoch. A failed setup must be
+            // cleanable without requiring another device rotation first.
+            let shares = self.stage_recovery_share(d.vdevice_id, current.seq())?;
+            let upload = async {
+                shares
+                    .store
+                    .put_share(&d.vdevice_id, share, &verifier, mechanism)
+                    .await?;
+                match shares
+                    .store
+                    .get_share(&d.vdevice_id, &d.fetch_token)
+                    .await?
+                {
+                    Some(got) if got == *share => Ok(()),
+                    _ => Err(Error::RecoveryShareUnavailable),
                 }
-                return Err(err);
             }
-            let readback = shares.store.get_share(&d.vdevice_id, &d.fetch_token).await;
-            match readback {
-                Ok(Some(got)) if got == *share => {}
-                Ok(_) => {
-                    if shares.store.delete_share(&d.vdevice_id).await.is_ok() {
-                        self.staged_recovery_shares.remove(&d.vdevice_id);
-                    }
-                    return Err(Error::RecoveryShareUnavailable);
-                }
-                Err(err) => {
-                    if shares.store.delete_share(&d.vdevice_id).await.is_ok() {
-                        self.staged_recovery_shares.remove(&d.vdevice_id);
-                    }
-                    return Err(err);
-                }
+            .await;
+            if let Err(err) = upload {
+                self.rollback_staged_recovery(&[], &[d.vdevice_id]).await;
+                return Err(err);
             }
         }
 
@@ -445,11 +440,8 @@ impl Labyrinth {
             .create_recovery_bundle(&device, &bundle, &epoch_member)
             .await
         {
-            if share.is_some()
-                && let Some(shares) = &self.shares
-                && shares.store.delete_share(&rec.vdevice_id).await.is_ok()
-            {
-                self.staged_recovery_shares.remove(&rec.vdevice_id);
+            if share.is_some() {
+                self.rollback_staged_recovery(&[], &[rec.vdevice_id]).await;
             }
             return Err(err);
         }
@@ -492,16 +484,12 @@ impl Labyrinth {
         }
         .await;
         if let Err(err) = verify_persisted {
-            let _ = mb.delete_virtual_device(&rec.vdevice_id).await;
-            if share.is_some()
-                && let Some(shares) = &self.shares
-                && shares.store.delete_share(&rec.vdevice_id).await.is_ok()
-            {
-                self.staged_recovery_shares.remove(&rec.vdevice_id);
-            }
+            let ids = [rec.vdevice_id];
+            self.rollback_staged_recovery(&ids, if share.is_some() { &ids } else { &[] })
+                .await;
             return Err(err);
         }
-        self.staged_recovery_shares.remove(&rec.vdevice_id);
+        let _ = self.retire_staged_share(rec.vdevice_id);
         Ok(RecoverySetup {
             code,
             vdevice_id: rec.vdevice_id,

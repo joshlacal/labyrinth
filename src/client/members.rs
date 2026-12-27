@@ -572,6 +572,16 @@ impl Labyrinth {
         &mut self,
         chat_key: &[u8; 32],
     ) -> Result<Vec<super::RotationReport>> {
+        self.revoke_chat_device_with_plan(chat_key, &super::RecoveryRekeyPlan::default())
+            .await
+    }
+
+    /// Revoke every linked archive device with the caller's recovery choices.
+    pub async fn revoke_chat_device_with_plan(
+        &mut self,
+        chat_key: &[u8; 32],
+        plan: &super::RecoveryRekeyPlan,
+    ) -> Result<Vec<super::RotationReport>> {
         let me = self.device.public().device_key_pub;
         let targets: Vec<XVerifyingKey> = self
             .devices_bound_to(chat_key)
@@ -581,7 +591,7 @@ impl Labyrinth {
             .collect();
         let mut out = Vec::with_capacity(targets.len());
         for k in &targets {
-            out.push(self.revoke_device(k).await?);
+            out.push(self.revoke_device_with_plan(k, plan).await?);
         }
         Ok(out)
     }

@@ -7,7 +7,7 @@
 //! 3. Atomic `create_passkey_recovery_with_rp_id` staging and rollback on epoch commit
 //!    failure, including 40 repeated failed attempts + 1 valid attempt against a 32-share
 //!    custodian cap (`MAX_SHARES_PER_DID`).
-//! 4. `Labyrinth::reconcile_recovery_shares` cleaning up locally tracked and unreferenced
+//! 4. `Labyrinth::reconcile_recovery_shares` cleaning only locally tracked
 //!    virtual device shares/bundles after interrupted setups.
 
 #[path = "support/net.rs"]
@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use futures::executor::block_on;
 use labyrinth::Error;
 use labyrinth::client::{
-    Clock as _, Labyrinth, PasskeyRekeyMaterial, RecoveryRekeyAction, RecoveryRekeyPlan,
+    Clock as _, Labyrinth, PasskeyRekeyMaterial, RecoveryRekeyAction, RecoveryRekeyPlan, StateSink,
 };
 use labyrinth::records::MailboxKeysRecord;
 use labyrinth::recovery_share::{RecoveryShare, RecoveryShares, ShareStore};
@@ -34,6 +34,35 @@ use net::{A, B, Faulty, T, TestClock, backends, backends_with, init, sibling, si
 use shares::MemoryShares;
 
 const MAX_SHARES_PER_DID: usize = 32;
+
+#[derive(Clone, Default)]
+struct Journal {
+    entries: Arc<Mutex<BTreeMap<[u8; 16], u64>>>,
+    fail: Arc<AtomicBool>,
+}
+
+impl StateSink for Journal {
+    fn save_state(&self, _: &[u8]) -> labyrinth::Result<()> {
+        Ok(())
+    }
+
+    fn staged_recovery_shares(&self) -> labyrinth::Result<BTreeMap<[u8; 16], u64>> {
+        Ok(self.entries.lock().unwrap().clone())
+    }
+
+    fn checkpoint_recovery_share(&self, id: [u8; 16], epoch: Option<u64>) -> labyrinth::Result<()> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(Error::Backend("journal unavailable".into()));
+        }
+        let mut entries = self.entries.lock().unwrap();
+        if let Some(epoch) = epoch {
+            entries.insert(id, epoch);
+        } else {
+            entries.remove(&id);
+        }
+        Ok(())
+    }
+}
 
 /// `ShareStore` enforcing the exact `MAX_SHARES_PER_DID` (32) custodian limit
 /// from `labyrinth-recovery` (`HTTP 429 RecoveryShareLimitReached`) and
@@ -178,6 +207,23 @@ fn physical_revocation_preserves_passkey_and_keychain_and_fails_loudly_without_p
         block_on(laptop.revoke_device(&phone_key)).unwrap_err(),
         Error::RecoveryRekeyRequired
     );
+    // The SDK's printable receipt cannot deliver a Keychain secret.
+    assert_eq!(
+        block_on(
+            laptop.revoke_device_with_plan(
+                &phone_key,
+                &RecoveryRekeyPlan::single_code_with_receipt()
+            )
+        )
+        .unwrap_err(),
+        Error::RecoveryRekeyRequired
+    );
+    // Missing material is a preflight error, not an interrupted revocation.
+    assert_eq!(laptop.pending_revocation_devices().count(), 0);
+    let record = block_on(net.mailbox(A).get_device(&phone_key))
+        .unwrap()
+        .unwrap();
+    assert!(record.revoked_at.is_none() && record.revocation.is_none());
     // Old recovery methods and shares MUST remain untouched on loud failure.
     assert!(shares.has_share(&old_passkey.vdevice_id));
     assert_eq!(shares.count(), 1);
@@ -492,7 +538,7 @@ fn failed_passkey_setup_rolls_back_and_survives_40_failures_under_32_share_cap()
 }
 
 #[test]
-fn reconcile_recovery_shares_cleans_tracked_and_unreferenced_shares() {
+fn reconcile_only_deletes_shares_owned_by_an_interrupted_setup() {
     let net = MemoryBackend::new();
     let clock = TestClock::default();
     let shares = CappedShareStore::new(A, true);
@@ -509,14 +555,14 @@ fn reconcile_recovery_shares_cleans_tracked_and_unreferenced_shares() {
     .unwrap();
     assert_eq!(shares.count(), 1);
 
-    // Simulate two orphaned shares left behind by an interrupted setup:
+    // Only one failed setup belongs to this client.
     // 1. A locally tracked staged share ID (e.g. rollback failed during outage).
     let tracked_orphan = [0xAAu8; 16];
     let share_a = RecoveryShare::generate().unwrap();
     block_on(shares.put_share(&tracked_orphan, &share_a, &[1u8; 32], Mechanism::Passkey)).unwrap();
-    phone.track_staged_recovery_share(tracked_orphan);
+    phone.track_staged_recovery_share(tracked_orphan).unwrap();
 
-    // 2. An unreferenced share on the custodian that isn't even locally tracked.
+    // 2. An unknown share could be another device's in-progress enrollment.
     let unreferenced_orphan = [0xBBu8; 16];
     let share_b = RecoveryShare::generate().unwrap();
     block_on(shares.put_share(
@@ -528,13 +574,13 @@ fn reconcile_recovery_shares_cleans_tracked_and_unreferenced_shares() {
     .unwrap();
     assert_eq!(shares.count(), 3);
 
-    // Reconcile: both orphans are deleted, active passkey share stays intact.
+    // Reconciliation must not race with enrollment on another device.
     let removed = block_on(phone.reconcile_recovery_shares()).unwrap();
-    assert_eq!(removed, 2);
-    assert_eq!(shares.count(), 1);
+    assert_eq!(removed, 1);
+    assert_eq!(shares.count(), 2);
     assert!(shares.has_share(&active_pk.vdevice_id));
     assert!(!shares.has_share(&tracked_orphan));
-    assert!(!shares.has_share(&unreferenced_orphan));
+    assert!(shares.has_share(&unreferenced_orphan));
     assert!(phone.staged_recovery_shares().is_empty());
 }
 
@@ -574,4 +620,296 @@ fn explicit_drop_without_replacement_records_unreplaced_method() {
     assert!(rot.rekeyed_recoveries.is_empty());
     assert!(rot.rekeyed_recovery.is_none());
     assert_eq!(shares.count(), 0);
+}
+
+#[test]
+fn reconciliation_preserves_a_siblings_newly_committed_passkey() {
+    let net = MemoryBackend::new();
+    let clock = TestClock::default();
+    let shares = CappedShareStore::new(A, true);
+    let mut phone = init(&net, &clock, A, 1);
+    phone.set_recovery_shares(Some(RecoveryShares::read_write(Box::new(shares.clone()))));
+    let mut laptop = sibling(&net, &clock, &mut phone, 2);
+    laptop.set_recovery_shares(Some(RecoveryShares::read_write(Box::new(shares.clone()))));
+    block_on(phone.sync_epochs()).unwrap();
+    let setup = block_on(laptop.create_passkey_recovery(&[12; 32], b"laptop")).unwrap();
+    assert!(phone.latest_epoch() < laptop.latest_epoch());
+    assert_eq!(block_on(phone.reconcile_recovery_shares()).unwrap(), 0);
+    assert!(shares.has_share(&setup.vdevice_id));
+    block_on(phone.sync_epochs()).unwrap();
+    assert!(
+        block_on(phone.list_recovery_methods())
+            .unwrap()
+            .iter()
+            .any(|m| m.vdevice_id == setup.vdevice_id)
+    );
+}
+
+#[test]
+fn receipt_plan_reports_every_passkey_and_only_one_replacement_code() {
+    let net = MemoryBackend::new();
+    let clock = TestClock::default();
+    let shares = CappedShareStore::new(A, true);
+    let mut phone = init(&net, &clock, A, 1);
+    phone.set_recovery_shares(Some(RecoveryShares::read_write(Box::new(shares.clone()))));
+    let one = block_on(phone.create_passkey_recovery(&[11; 32], b"one")).unwrap();
+    let two = block_on(phone.create_passkey_recovery(&[22; 32], b"two")).unwrap();
+    block_on(phone.create_recovery_code(Mechanism::Code)).unwrap();
+    let mut laptop = sibling(&net, &clock, &mut phone, 3);
+    laptop.set_recovery_shares(Some(RecoveryShares::read_write(Box::new(shares.clone()))));
+    net.remove_chat_device(A, tpub(1), clock.now_ms() + 1);
+    clock.advance(10);
+    let plan = RecoveryRekeyPlan::single_code_with_receipt();
+    shares.inner.fail_put(true);
+    assert!(block_on(laptop.revoke_chat_device_with_plan(&tpub(1), &plan)).is_err());
+    assert_eq!(laptop.pending_revocation_devices().count(), 1);
+    assert_eq!(shares.count(), 3);
+    shares.inner.fail_put(false);
+    let report = block_on(laptop.finish_pending_revocations_with_plan(&plan))
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.rekeyed_recoveries.len(), 1);
+    assert_eq!(report.rekeyed_recoveries[0].mechanism, Mechanism::Code);
+    assert_eq!(
+        report.rekeyed_recovery.as_ref(),
+        Some(&report.rekeyed_recoveries[0].setup)
+    );
+    for id in [one.vdevice_id, two.vdevice_id] {
+        assert!(
+            report
+                .invalidated_recovery_methods
+                .iter()
+                .any(|m| m.vdevice_id == id)
+        );
+        assert!(
+            report
+                .unreplaced_recovery_methods
+                .iter()
+                .any(|m| m.vdevice_id == id)
+        );
+        assert!(!shares.has_share(&id));
+    }
+    assert_eq!(shares.count(), 1);
+    assert_eq!(laptop.pending_revocation_devices().count(), 0);
+    let code = report.rekeyed_recovery.as_ref().unwrap().code.as_str();
+    net.register_chat_device(A, tpub(4));
+    block_on(Labyrinth::restore_with_recovery_code_shared(
+        A,
+        code,
+        Box::new(signer(4)),
+        backends(&net, &clock, A),
+        Some(RecoveryShares::read_write(Box::new(shares))),
+    ))
+    .unwrap();
+}
+
+#[test]
+fn enrollment_survives_lost_commit_reply_and_unavailable_readback() {
+    let net = MemoryBackend::new();
+    let clock = TestClock::default();
+    let shares = CappedShareStore::new(A, true);
+    let faulty = Faulty::new(net.mailbox(A));
+    net.register_chat_device(A, tpub(1));
+    let mut phone = block_on(Labyrinth::initialize(
+        A,
+        Box::new(signer(1)),
+        backends_with(&net, &clock, A, Box::new(faulty.clone()), vec![]),
+    ))
+    .unwrap();
+    phone.set_recovery_shares(Some(RecoveryShares::read_write(Box::new(shares.clone()))));
+    let journal = Journal::default();
+    phone.set_state_sink(Box::new(journal.clone()));
+    let saved = phone.export_state().unwrap();
+    faulty.lose_epoch_reply.store(true, Ordering::SeqCst);
+    let result = block_on(phone.create_passkey_recovery(&[32; 32], b"committed"));
+    assert!(matches!(result, Err(Error::Backend(_))));
+    assert_eq!(phone.staged_recovery_shares().len(), 1);
+    assert_eq!(journal.staged_recovery_shares().unwrap().len(), 1);
+    let mut phone = block_on(Labyrinth::from_state(
+        &saved,
+        A,
+        Box::new(signer(1)),
+        backends(&net, &clock, A),
+    ))
+    .unwrap();
+    phone.set_state_sink(Box::new(journal.clone()));
+    phone.set_recovery_shares(Some(RecoveryShares::read_write(Box::new(shares.clone()))));
+    assert_eq!(block_on(phone.reconcile_recovery_shares()).unwrap(), 0);
+    assert!(journal.staged_recovery_shares().unwrap().is_empty());
+    assert!(phone.staged_recovery_shares().is_empty());
+    assert_eq!(shares.count(), 1);
+    net.register_chat_device(A, tpub(2));
+    block_on(Labyrinth::restore_with_passkey_shared(
+        A,
+        &[32; 32],
+        b"committed",
+        Box::new(signer(2)),
+        backends(&net, &clock, A),
+        Some(RecoveryShares::read_write(Box::new(shares))),
+    ))
+    .unwrap();
+}
+
+#[test]
+fn unanchored_passkey_setup_is_reported_on_directory_outage() {
+    let net = MemoryBackend::new();
+    let clock = TestClock::default();
+    let shares = CappedShareStore::new(A, true);
+    let fail_publish = Arc::new(AtomicBool::new(false));
+    let publisher = FailPublisher {
+        fail_publish: fail_publish.clone(),
+    };
+    net.register_chat_device(A, tpub(1));
+    let mut phone = block_on(Labyrinth::initialize(
+        A,
+        Box::new(signer(1)),
+        backends_with(
+            &net,
+            &clock,
+            A,
+            Box::new(net.mailbox(A)),
+            vec![Box::new(publisher)],
+        ),
+    ))
+    .unwrap();
+    phone.set_recovery_shares(Some(RecoveryShares::read_write(Box::new(shares.clone()))));
+    fail_publish.store(true, Ordering::SeqCst);
+    let err =
+        block_on(phone.create_passkey_recovery(&[19; 32], b"awaiting-directory")).unwrap_err();
+    let Error::EpochUnanchored { seq, report, .. } = err else {
+        panic!("expected committed epoch")
+    };
+    assert_eq!(seq, phone.latest_epoch());
+    let setup = report.staged_passkey_recovery.as_ref().unwrap();
+    assert!(shares.has_share(&setup.vdevice_id));
+    assert_eq!(phone.last_unanchored_rotation(), Some(report.as_ref()));
+    fail_publish.store(false, Ordering::SeqCst);
+    block_on(phone.retry_pending_directory_publication()).unwrap();
+    assert_eq!(shares.count(), 1);
+    assert_eq!(phone.latest_epoch(), seq);
+}
+
+#[test]
+fn cleanup_requires_a_share_store_and_retains_the_bundle_until_deletion_succeeds() {
+    let net = MemoryBackend::new();
+    let clock = TestClock::default();
+    let shares = CappedShareStore::new(A, true);
+    let faulty = Faulty::new(net.mailbox(A));
+    net.register_chat_device(A, tpub(1));
+    let mut phone = block_on(Labyrinth::initialize(
+        A,
+        Box::new(signer(1)),
+        backends_with(&net, &clock, A, Box::new(faulty.clone()), vec![]),
+    ))
+    .unwrap();
+    phone.set_recovery_shares(Some(RecoveryShares::read_write(Box::new(shares.clone()))));
+    let journal = Journal::default();
+    phone.set_state_sink(Box::new(journal.clone()));
+    let saved = phone.export_state().unwrap();
+    journal.fail.store(true, Ordering::SeqCst);
+    assert!(block_on(phone.create_passkey_recovery(&[23; 32], b"blocked")).is_err());
+    assert!(shares.inner.log().is_empty());
+    journal.fail.store(false, Ordering::SeqCst);
+    faulty.fail_epochs.store(true, Ordering::SeqCst);
+    shares.inner.fail_delete(true);
+    assert!(block_on(phone.create_passkey_recovery(&[23; 32], b"interrupted")).is_err());
+    let id = *phone.staged_recovery_shares().iter().next().unwrap();
+    assert!(shares.has_share(&id));
+    assert!(
+        block_on(net.mailbox(A).get_virtual_device(&id))
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(journal.staged_recovery_shares().unwrap().get(&id), Some(&0));
+    let mut phone = block_on(Labyrinth::from_state(
+        &saved,
+        A,
+        Box::new(signer(1)),
+        backends(&net, &clock, A),
+    ))
+    .unwrap();
+    phone.set_state_sink(Box::new(journal.clone()));
+    assert_eq!(
+        block_on(phone.reconcile_recovery_shares()).unwrap_err(),
+        Error::RecoveryShareUnavailable
+    );
+    assert!(
+        block_on(net.mailbox(A).get_virtual_device(&id))
+            .unwrap()
+            .is_some()
+    );
+    shares.inner.fail_delete(false);
+    phone.set_recovery_shares(Some(RecoveryShares::read_write(Box::new(shares.clone()))));
+    assert_eq!(block_on(phone.reconcile_recovery_shares()).unwrap(), 1);
+    assert!(!shares.has_share(&id));
+    assert!(
+        block_on(net.mailbox(A).get_virtual_device(&id))
+            .unwrap()
+            .is_none()
+    );
+    assert!(phone.staged_recovery_shares().is_empty());
+    assert_eq!(block_on(phone.reconcile_recovery_shares()).unwrap(), 0);
+    assert!(journal.staged_recovery_shares().unwrap().is_empty());
+}
+
+#[test]
+fn receipt_plan_never_turns_a_one_time_code_into_a_permanent_code() {
+    let net = MemoryBackend::new();
+    let clock = TestClock::default();
+    let mut phone = init(&net, &clock, A, 1);
+    block_on(phone.create_recovery_code(Mechanism::Otc)).unwrap();
+    let mut laptop = sibling(&net, &clock, &mut phone, 3);
+    net.remove_chat_device(A, tpub(1), clock.now_ms() + 1);
+    clock.advance(10);
+    let reports = block_on(
+        laptop
+            .revoke_chat_device_with_plan(&tpub(1), &RecoveryRekeyPlan::single_code_with_receipt()),
+    )
+    .unwrap();
+    assert_eq!(reports.len(), 1);
+    assert!(reports[0].rekeyed_recovery.is_none());
+    assert!(reports[0].rekeyed_recoveries.is_empty());
+}
+
+#[test]
+fn code_rollback_retries_without_a_rotation_and_deletes_the_share_first() {
+    let net = MemoryBackend::new();
+    let clock = TestClock::default();
+    let shares = CappedShareStore::new(A, true);
+    let faulty = Faulty::new(net.mailbox(A));
+    net.register_chat_device(A, tpub(1));
+    let mut phone = block_on(Labyrinth::initialize(
+        A,
+        Box::new(signer(1)),
+        backends_with(&net, &clock, A, Box::new(faulty.clone()), vec![]),
+    ))
+    .unwrap();
+    block_on(phone.rotate_epoch()).unwrap();
+    let epoch = phone.latest_epoch();
+    let journal = Journal::default();
+    phone.set_state_sink(Box::new(journal.clone()));
+    phone.set_recovery_shares(Some(RecoveryShares::read_write(Box::new(shares.clone()))));
+    shares.inner.fail_put(true);
+    shares.inner.fail_delete(true);
+    assert!(block_on(phone.create_recovery_code(Mechanism::Code)).is_err());
+    let id = *phone.staged_recovery_shares().iter().next().unwrap();
+    assert_eq!(journal.staged_recovery_shares().unwrap().get(&id), Some(&0));
+    shares.inner.fail_put(false);
+    shares.inner.fail_delete(false);
+    assert_eq!(block_on(phone.reconcile_recovery_shares()).unwrap(), 1);
+    assert_eq!(phone.latest_epoch(), epoch);
+    assert!(journal.staged_recovery_shares().unwrap().is_empty());
+
+    faulty.fail_next_bundle_read.store(true, Ordering::SeqCst);
+    shares.inner.fail_delete(true);
+    assert!(block_on(phone.create_recovery_code(Mechanism::Code)).is_err());
+    let id = *phone.staged_recovery_shares().iter().next().unwrap();
+    assert_eq!(journal.staged_recovery_shares().unwrap().get(&id), Some(&0));
+    assert!(shares.has_share(&id));
+    assert!(
+        block_on(net.mailbox(A).get_virtual_device(&id))
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(phone.latest_epoch(), epoch);
 }

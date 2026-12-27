@@ -413,3 +413,13 @@ Replaced recovery shares are now deleted after the epoch commits instead of befo
 A client can now finish a revocation that stopped before its epoch committed. The strict `sync_epochs` refuses an epoch that lists a revoked device, so `sync_epochs_for_archive` is public for reopening, and `finish_pending_revocations` completes the rotation. Epochs opened by a revoked or pending device, and committed revocations, are still refused.
 
 A pending revocation of a physical device is complete only when the recovery methods from the device's last epoch are gone too. A sibling can rotate the device out without replacing them, for example by restoring with the old code, and the device could have known that code. Only the client that made the decision tracks this. Without a configured share store, `finish_revoked_recovery_deletions` keeps the bundle and returns an error, because the bundle is the only record that a share remains.
+
+## 2026-12-27 · CB-30 and CB-39 · Keep recovery setup and removal safe across a restart
+
+A device can stop after uploading a recovery share and before learning whether the mailbox accepted the new keys. The provisional choice for [recovery setup and rotation](https://github.com/joshlacal/labyrinth/pull/55) is a device-specific journal in the client's existing encrypted vault. It records only the staged identifier and the earliest epoch for reconciliation. Clients using durable storage implement both staging callbacks on `StateSink`. Clients without a durable sink can reconcile only while their process survives.
+
+Extending the exported client state would break older readers of the version 4 and version 5 layouts. Cleaning every share missing from a local snapshot could erase another device's setup. A confirmed rollback retries deletion of the share before deleting the bundle. An uncertain epoch write waits for a verified mailbox view, which can delay cleanup until the mailbox advances.
+
+A client that can display one replacement code can explicitly choose `single_code_with_receipt`. It must display the code or save a reminder and identify passkeys that need registering again. One-time codes never produce a reusable code. This plan refuses an active Keychain method before recording a new removal because it cannot deliver a replacement Keychain secret. Clients that can supply new passkey or Keychain material use their own recovery plan.
+
+This decision is reversible before the paired library and client changes merge. Override it by updating the staging callbacks or the selected recovery plan in both repositories and rerunning the restart, recovery receipt and mixed-version tests.

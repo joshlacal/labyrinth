@@ -1201,6 +1201,15 @@ fn clear_squatted_epoch_preserves_valid_sibling_epoch() {
 
 #[test]
 fn unanchored_revocation_reports_error_and_recovers_losing_fork() {
+    recover_losing_fork(false);
+}
+
+#[test]
+fn competing_fork_with_a_passkey_requires_a_plan_before_adoption() {
+    recover_losing_fork(true);
+}
+
+fn recover_losing_fork(with_passkey: bool) {
     let net = MemoryBackend::new();
     let clock = TestClock::default();
     let mut phone = init(&net, &clock, A, 1);
@@ -1253,8 +1262,12 @@ fn unanchored_revocation_reports_error_and_recovers_losing_fork() {
     // Meanwhile on the shared mailbox, `tablet` opens and anchors a competing epoch 3
     // that still carries `phone`, then `tpub(1)` is removed again.
     net.register_chat_device(A, tpub(1));
-    let tablet_rot = block_on(tablet.rotate_epoch()).unwrap();
-    assert_eq!(tablet_rot.new_epoch, 3);
+    if with_passkey {
+        block_on(tablet.create_passkey_recovery(&[42; 32], b"winning-fork")).unwrap();
+    } else {
+        block_on(tablet.rotate_epoch()).unwrap();
+    }
+    assert_eq!(tablet.latest_epoch(), 3);
     net.remove_chat_device(A, tpub(1), clock.now_ms() + 1);
     clock.advance(5);
 
@@ -1270,9 +1283,24 @@ fn unanchored_revocation_reports_error_and_recovers_losing_fork() {
         backends(&net, &clock, A),
     ))
     .unwrap();
-    let recovery_rot = block_on(laptop_recovered.recover_unanchored_fork())
-        .unwrap()
-        .expect("must rotate immediately to evict locally revoked phone on winning fork");
+    let recovery_rot = if with_passkey {
+        assert_eq!(
+            block_on(laptop_recovered.recover_unanchored_fork()).unwrap_err(),
+            Error::RecoveryRekeyRequired
+        );
+        assert_eq!(laptop_recovered.export_state().unwrap(), unanchored_state);
+        let plan = labyrinth::client::RecoveryRekeyPlan::single_code_with_receipt();
+        let result = block_on(laptop_recovered.recover_unanchored_fork_with_plan(&plan))
+            .unwrap()
+            .unwrap();
+        assert!(result.rekeyed_recovery.is_some());
+        assert_eq!(result.unreplaced_recovery_methods.len(), 1);
+        result
+    } else {
+        block_on(laptop_recovered.recover_unanchored_fork())
+            .unwrap()
+            .expect("must rotate immediately to evict locally revoked phone on winning fork")
+    };
     assert_eq!(recovery_rot.new_epoch, 4);
     assert_eq!(laptop_recovered.latest_epoch(), 4);
     assert!(!block_on(laptop_recovered.retry_pending_directory_publication()).unwrap());

@@ -170,8 +170,8 @@ pub trait ShareStore: MaybeSend + MaybeSync {
     async fn delete_share(&self, vdevice_id: &[u8; 16]) -> Result<()>;
 
     /// Optionally list all `vdevice_id`s currently held by the share store for
-    /// this account, enabling [`crate::client::Labyrinth::reconcile_recovery_shares`]
-    /// to clean up unreferenced shares after an interrupted setup.
+    /// this account for diagnostics. An unrecognized share alone is never
+    /// sufficient evidence that a pending setup can be discarded.
     ///
     /// Returns `Ok(None)` when the backend does not expose share listing.
     async fn list_shares(&self) -> Result<Option<Vec<[u8; 16]>>> {

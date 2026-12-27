@@ -119,6 +119,9 @@ pub struct Faulty {
     pub omit: Arc<std::sync::Mutex<Option<XVerifyingKey>>>,
     pub omit_skip: Arc<AtomicU64>,
     pub fail_epochs: Arc<AtomicBool>,
+    pub lose_epoch_reply: Arc<AtomicBool>,
+    pub fail_next_bundle_read: Arc<AtomicBool>,
+    fail_next_epoch_read: Arc<AtomicBool>,
 }
 
 impl Faulty {
@@ -129,6 +132,9 @@ impl Faulty {
             omit: Arc::default(),
             omit_skip: Arc::default(),
             fail_epochs: Arc::default(),
+            lose_epoch_reply: Arc::default(),
+            fail_next_bundle_read: Arc::default(),
+            fail_next_epoch_read: Arc::default(),
         }
     }
 }
@@ -163,7 +169,12 @@ impl MailboxStore for Faulty {
         if self.fail_epochs.load(Ordering::Relaxed) {
             return Err(Error::Backend("injected outage".into()));
         }
-        self.inner.create_epoch(e, m).await
+        let id = self.inner.create_epoch(e, m).await?;
+        if self.lose_epoch_reply.swap(false, Ordering::SeqCst) {
+            self.fail_next_epoch_read.store(true, Ordering::SeqCst);
+            return Err(Error::Backend("lost epoch acknowledgement".into()));
+        }
+        Ok(id)
     }
     async fn atomic_enroll(&self, bundle: &AtomicEnrollBundle) -> labyrinth::Result<String> {
         if self.fail_epochs.load(Ordering::Relaxed) {
@@ -172,6 +183,9 @@ impl MailboxStore for Faulty {
         self.inner.atomic_enroll(bundle).await
     }
     async fn get_epoch(&self, s: u64) -> labyrinth::Result<Option<Stored<Epoch>>> {
+        if self.fail_next_epoch_read.swap(false, Ordering::SeqCst) {
+            return Err(Error::Backend("readback unavailable".into()));
+        }
         self.inner.get_epoch(s).await
     }
     async fn list_epochs(&self) -> labyrinth::Result<Vec<Stored<Epoch>>> {
@@ -213,6 +227,9 @@ impl MailboxStore for Faulty {
         self.inner.create_virtual_device(v).await
     }
     async fn get_virtual_device(&self, id: &[u8; 16]) -> labyrinth::Result<Option<VirtualDevice>> {
+        if self.fail_next_bundle_read.swap(false, Ordering::SeqCst) {
+            return Err(Error::Backend("bundle readback unavailable".into()));
+        }
         self.inner.get_virtual_device(id).await
     }
     async fn list_virtual_devices(&self) -> labyrinth::Result<Vec<VirtualDevice>> {

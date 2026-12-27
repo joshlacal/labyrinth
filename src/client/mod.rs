@@ -105,6 +105,19 @@ pub trait StateSink: MaybeSend + MaybeSync {
     }
 
     fn save_state(&self, exported_state: &[u8]) -> Result<()>;
+
+    /// Device-scoped staging journal, stored separately from the frozen v4/v5
+    /// state layouts. Durable callers implement both methods. A pending share
+    /// cannot be treated as abandoned before the indicated epoch settles.
+    fn staged_recovery_shares(&self) -> Result<BTreeMap<[u8; 16], u64>> {
+        Ok(BTreeMap::new())
+    }
+
+    /// Save one entry before uploading a share. None removes that entry.
+    /// Implementations must preserve other concurrent writers' entries.
+    fn checkpoint_recovery_share(&self, _id: [u8; 16], _after_epoch: Option<u64>) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// [`Clock`] backed by [`web_time::SystemTime`] (native + `wasm32`-compatible).
@@ -160,7 +173,7 @@ pub struct Labyrinth {
     /// the custodian before the corresponding epoch/bundle commit finished.
     /// Cleared on commit or successful rollback; remaining entries are cleaned
     /// up by [`Labyrinth::reconcile_recovery_shares`].
-    staged_recovery_shares: BTreeSet<[u8; 16]>,
+    staged_recovery_shares: BTreeMap<[u8; 16], u64>,
     /// An epoch head which must still reach every configured directory.
     pending_directory_publication: Option<u64>,
     /// Epoch secrets this device holds, by sequence number.
@@ -311,7 +324,7 @@ impl Labyrinth {
             b,
             state_sink: None,
             shares: None,
-            staged_recovery_shares: BTreeSet::new(),
+            staged_recovery_shares: BTreeMap::new(),
             pending_directory_publication: None,
             epochs,
             mailbox_keys_cache: HashMap::new(),
