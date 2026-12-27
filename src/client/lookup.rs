@@ -1,10 +1,13 @@
 //! Lookups beyond a time range (gap audit 2.2, 2.3, 1.3): one message by
 //! id, newest-first pages, and the threads this account has history in.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::Labyrinth;
-use super::read::{MessageSource, ThreadHistory, detect_receipt_seq_gaps, finish};
+use super::read::{
+    DecodedOwnerBatch, DecodedSenderBatch, OwnerReadMode, ReadDirectoryCache, ThreadHistory,
+    detect_receipt_seq_gaps, finish,
+};
 use crate::records::{Batch, OwnerBatch};
 use crate::store::{Stored, TimeRange};
 use crate::{Error, Result};
@@ -153,9 +156,6 @@ impl Labyrinth {
         control_seq_window: Option<(u64, u64)>,
         mut h: ThreadHistory,
     ) -> Result<ThreadHistory> {
-        let receipts_required = self
-            .compute_receipts_required(thread_id, &batches, &owner)
-            .await?;
         let mut decrypt_ids =
             Self::expand_ids_for_receipt_collisions(thread_id, &batches, &owner, selected_ids);
         let mut control_ids: HashSet<String> = HashSet::new();
@@ -182,16 +182,38 @@ impl Labyrinth {
                 }
             }
         }
+        let mut decoded_batches: Vec<DecodedSenderBatch> = batches
+            .into_iter()
+            .map(DecodedSenderBatch::from_stored)
+            .collect();
+        let mut decoded_owner: Vec<DecodedOwnerBatch> = owner
+            .into_iter()
+            .map(DecodedOwnerBatch::from_stored)
+            .collect();
+        let mut dir_cache =
+            ReadDirectoryCache::for_thread(self.member_device_bindings.get(thread_id));
+        let mut roster_membership = HashMap::new();
+        let receipts_required = self
+            .compute_receipts_required(
+                thread_id,
+                &mut decoded_batches,
+                &mut decoded_owner,
+                &mut dir_cache,
+                &mut roster_membership,
+            )
+            .await?;
         let keep_id = |id: &str| decrypt_ids.contains(id);
         let keep = |id: &str, _: u64| decrypt_ids.contains(id);
         self.open_batches(
             thread_id,
-            batches,
+            decoded_batches,
             &keep,
             Some(&keep_id),
             &mut h,
             true,
             receipts_required,
+            &mut dir_cache,
+            &mut roster_membership,
         )
         .await?;
         let space_gaps = detect_receipt_seq_gaps(&h.messages, &h.control_markers);
@@ -199,30 +221,28 @@ impl Labyrinth {
             h.messages.iter().map(|m| m.message_id.clone()).collect();
         let space_control_seqs: HashSet<u64> =
             h.control_markers.iter().map(|c| c.marker.seq).collect();
+        let owner_mode = if !h.space_readable {
+            OwnerReadMode::Full
+        } else if space_gaps.is_empty() && h.quarantined.is_empty() {
+            OwnerReadMode::TombstonesOnly
+        } else {
+            OwnerReadMode::FillSpaceGaps {
+                space_message_ids: &space_message_ids,
+                space_control_seqs: &space_control_seqs,
+            }
+        };
         let tombstones = self
             .open_owner_batches(
                 thread_id,
-                owner,
+                decoded_owner,
                 &keep,
                 Some(&keep_id),
                 &mut h,
                 receipts_required,
+                &mut dir_cache,
+                owner_mode,
             )
             .await?;
-        if h.space_readable {
-            if space_gaps.is_empty() && h.quarantined.is_empty() {
-                h.messages.retain(|m| m.source != MessageSource::Owner);
-                h.control_markers
-                    .retain(|c| c.source != MessageSource::Owner);
-            } else {
-                h.messages.retain(|m| {
-                    m.source != MessageSource::Owner || !space_message_ids.contains(&m.message_id)
-                });
-                h.control_markers.retain(|c| {
-                    c.source != MessageSource::Owner || !space_control_seqs.contains(&c.marker.seq)
-                });
-            }
-        }
         self.sync_store_writer_floors()?;
         finish(&mut h, &tombstones);
         project_history(
