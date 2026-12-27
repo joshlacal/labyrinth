@@ -20,6 +20,7 @@ use futures::executor::block_on;
 use labyrinth::Error;
 use labyrinth::client::{
     AUTO_RECOVERY_TTL_MS, Backends, Clock as _, ExclusionReason, Labyrinth, QuarantineReason,
+    RecoveryRekeyPlan,
 };
 use labyrinth::device::{DeviceRevocation, DeviceSecrets};
 use labyrinth::epoch::{EpochSecret, space_epoch_id};
@@ -659,9 +660,20 @@ fn physical_device_revocation_atomically_rekeys_all_recovery_methods() {
     net.remove_chat_device(A, tpub(1), clock.now_ms() + 1);
     clock.advance(10);
     let phone_key = phone.device_public().device_key_pub;
-    let rot = block_on(laptop.revoke_device(&phone_key)).unwrap();
+    // Without passkey re-key material or explicit downgrade approval, revocation fails loudly.
+    assert_eq!(
+        block_on(laptop.revoke_device(&phone_key)).unwrap_err(),
+        Error::RecoveryRekeyRequired
+    );
+    let plan = RecoveryRekeyPlan::new().with_allow_passkey_downgrade(true);
+    let rot = block_on(laptop.revoke_device_with_plan(&phone_key, &plan)).unwrap();
 
     assert_eq!(rot.invalidated_recovery_methods.len(), 2);
+    assert_eq!(rot.unreplaced_recovery_methods.len(), 1);
+    assert_eq!(
+        rot.unreplaced_recovery_methods[0].vdevice_id,
+        old_passkey.vdevice_id
+    );
     let invalidated_ids: BTreeSet<[u8; 16]> = rot
         .invalidated_recovery_methods
         .iter()
@@ -2175,8 +2187,10 @@ fn physical_revocation_rekey_survives_conflict_and_transient_epoch_write_failure
         .as_ref()
         .expect("retry after transient failure must still mint replacement recovery method");
     let after_a = block_on(phone.list_recovery_methods()).unwrap();
-    assert_eq!(after_a.len(), 1);
-    assert_eq!(after_a[0].vdevice_id, repl_a.vdevice_id);
+    assert_eq!(after_a.len(), 2);
+    assert!(after_a.iter().any(|m| m.vdevice_id == repl_a.vdevice_id));
+    assert!(after_a.iter().any(|m| m.mechanism == Mechanism::Code));
+    assert!(after_a.iter().any(|m| m.mechanism == Mechanism::Keychain));
 
     for stale in [old_code.code.as_str(), old_keychain.code.as_str()] {
         net.register_chat_device(A, tpub(8));
@@ -2243,13 +2257,15 @@ fn physical_revocation_rekey_survives_conflict_and_transient_epoch_write_failure
         .as_ref()
         .expect("Conflict retry must preserve recovery methods by minting replacement code");
     let after_b = block_on(phone2_racing.list_recovery_methods()).unwrap();
-    assert_eq!(after_b.len(), 1);
-    assert_eq!(after_b[0].vdevice_id, repl_b.vdevice_id);
+    assert_eq!(after_b.len(), 2);
+    assert!(after_b.iter().any(|m| m.vdevice_id == repl_b.vdevice_id));
+    assert!(after_b.iter().any(|m| m.mechanism == Mechanism::Code));
+    assert!(after_b.iter().any(|m| m.mechanism == Mechanism::Keychain));
     assert_eq!(
         block_on(net2.mailbox(A).list_virtual_devices())
             .unwrap()
             .len(),
-        1
+        2
     );
 
     net2.register_chat_device(A, tpub(10));

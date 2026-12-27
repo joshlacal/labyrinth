@@ -349,17 +349,22 @@ impl Labyrinth {
     /// [`create_passkey_recovery`](Self::create_passkey_recovery) tagging the
     /// `virtualDevice` record with WebAuthn `rp_id` (e.g. `Some("passkey.catbird.blue")`)
     /// so clients filter passkey prompts by Relying Party ID (`U3`).
+    ///
+    /// Stages the passkey virtual device and custodian share directly inside
+    /// the new epoch rotation (`E -> E + 1`) and rolls back both the virtual
+    /// device bundle and custodian share if epoch commit fails.
     pub async fn create_passkey_recovery_with_rp_id(
         &mut self,
         prf_output: &[u8],
         credential_id: &[u8],
         rp_id: Option<&str>,
     ) -> Result<RecoverySetup> {
-        let setup = self
-            .create_bundle(Mechanism::Passkey, Some((prf_output, credential_id, rp_id)))
-            .await?;
-        self.rotate_epoch().await?;
-        Ok(setup)
+        let material = super::epochs::PasskeyRekeyMaterial::new(
+            prf_output,
+            credential_id.to_vec(),
+            rp_id.map(str::to_owned),
+        )?;
+        self.stage_passkey_in_rotation(&material).await
     }
 
     async fn create_bundle(
@@ -403,19 +408,30 @@ impl Labyrinth {
         if let (Some(shares), Some(share)) = (&self.shares, &share) {
             let d = code.derive_v3(&self.did)?;
             let verifier = d.fetch_verifier(&self.did);
-            shares
+            self.staged_recovery_shares.insert(d.vdevice_id);
+            if let Err(err) = shares
                 .store
                 .put_share(&d.vdevice_id, share, &verifier, mechanism)
-                .await?;
+                .await
+            {
+                if shares.store.delete_share(&d.vdevice_id).await.is_ok() {
+                    self.staged_recovery_shares.remove(&d.vdevice_id);
+                }
+                return Err(err);
+            }
             let readback = shares.store.get_share(&d.vdevice_id, &d.fetch_token).await;
             match readback {
                 Ok(Some(got)) if got == *share => {}
                 Ok(_) => {
-                    let _ = shares.store.delete_share(&d.vdevice_id).await;
+                    if shares.store.delete_share(&d.vdevice_id).await.is_ok() {
+                        self.staged_recovery_shares.remove(&d.vdevice_id);
+                    }
                     return Err(Error::RecoveryShareUnavailable);
                 }
                 Err(err) => {
-                    let _ = shares.store.delete_share(&d.vdevice_id).await;
+                    if shares.store.delete_share(&d.vdevice_id).await.is_ok() {
+                        self.staged_recovery_shares.remove(&d.vdevice_id);
+                    }
                     return Err(err);
                 }
             }
@@ -431,8 +447,9 @@ impl Labyrinth {
         {
             if share.is_some()
                 && let Some(shares) = &self.shares
+                && shares.store.delete_share(&rec.vdevice_id).await.is_ok()
             {
-                let _ = shares.store.delete_share(&rec.vdevice_id).await;
+                self.staged_recovery_shares.remove(&rec.vdevice_id);
             }
             return Err(err);
         }
@@ -478,11 +495,13 @@ impl Labyrinth {
             let _ = mb.delete_virtual_device(&rec.vdevice_id).await;
             if share.is_some()
                 && let Some(shares) = &self.shares
+                && shares.store.delete_share(&rec.vdevice_id).await.is_ok()
             {
-                let _ = shares.store.delete_share(&rec.vdevice_id).await;
+                self.staged_recovery_shares.remove(&rec.vdevice_id);
             }
             return Err(err);
         }
+        self.staged_recovery_shares.remove(&rec.vdevice_id);
         Ok(RecoverySetup {
             code,
             vdevice_id: rec.vdevice_id,

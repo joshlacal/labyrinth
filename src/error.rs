@@ -70,8 +70,19 @@ pub enum Error {
     /// the public directory failed. The client keeps `pending_directory_publication`
     /// set so the caller can retry [`crate::client::Labyrinth::publish_latest_keys`]
     /// or reconcile a lost race via [`crate::client::Labyrinth::recover_unanchored_fork`].
+    /// `report` carries the committed [`crate::client::RotationReport`], including
+    /// any replacement recovery material minted for `seq`.
     #[error("epoch {seq} was written to mailbox store but directory publication failed: {reason}")]
-    EpochUnanchored { seq: u64, reason: String },
+    EpochUnanchored {
+        seq: u64,
+        reason: String,
+        report: Box<crate::client::RotationReport>,
+    },
+    /// A rotation would invalidate one or more active recovery methods (such as
+    /// a passkey) that cannot be re-keyed without fresh caller-supplied material
+    /// or an explicit downgrade/drop decision in [`crate::client::RecoveryRekeyPlan`].
+    #[error("recovery re-key material or explicit downgrade approval is required before rotation")]
+    RecoveryRekeyRequired,
     /// The backend does not provide this operation (yet), e.g. an mls-ds
     /// endpoint whose lexicon is not wired into the XRPC stores.
     #[error("operation not supported by this backend: {0}")]
