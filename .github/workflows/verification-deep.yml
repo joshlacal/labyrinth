@@ -51,6 +51,7 @@ jobs:
         with:
           workspaces: ${{ env.CI_WORKSPACE }}/catbird-mls -> target
           shared-key: kani
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install Kani 0.68.0
         run: |
           set -euo pipefail
@@ -122,6 +123,7 @@ jobs:
         with:
           workspaces: labyrinth
           shared-key: miri
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run Miri across labyrinth and labyrinth-protocol
         working-directory: ${{ env.CI_REPO }}
         env:
@@ -178,6 +180,7 @@ jobs:
         with:
           workspaces: labyrinth
           shared-key: mutants
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: cargo-mutants@27.1.0
@@ -240,6 +243,7 @@ jobs:
         with:
           workspaces: labyrinth
           shared-key: proptest
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run stateful & mixed-version proptests (PROPTEST_CASES=2000)
         working-directory: ${{ env.CI_REPO }}
         env:
@@ -282,6 +286,7 @@ jobs:
         with:
           workspaces: labyrinth
           shared-key: dudect-macos
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run release dudect & secret-hygiene canaries
         working-directory: ${{ env.CI_REPO }}
         env:

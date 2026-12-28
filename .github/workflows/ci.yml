@@ -46,6 +46,8 @@ jobs:
           rustup target add wasm32-unknown-unknown
           rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: cargo-machete@0.9.1,nextest
@@ -115,6 +117,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: msrv-1.89
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - working-directory: ${{ env.CI_REPO }}
         run: cargo check --locked --workspace --all-targets
       - working-directory: ${{ env.CI_REPO }}
@@ -162,6 +165,8 @@ jobs:
           rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.diff.outputs.changed == 'true'
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         if: steps.diff.outputs.changed == 'true'
         with:
