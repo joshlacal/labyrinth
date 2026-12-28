@@ -16,7 +16,6 @@ ed25519-dalek = { workspace = true, features = ["rand_core"] }
 getrandom = { workspace = true }
 hex = { workspace = true }
 multibase = { workspace = true }
-rand = { workspace = true }
 rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

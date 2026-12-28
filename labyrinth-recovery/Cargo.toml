@@ -18,7 +18,6 @@ hmac = { workspace = true }
 labyrinth-protocol = { workspace = true }
 labyrinth-service-auth = { workspace = true }
 multibase = { workspace = true }
-rand = { workspace = true }
 rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
