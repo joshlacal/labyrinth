@@ -382,33 +382,58 @@ pub fn create_with_share(
 
 /// Find the typo-corrected code whose `vdeviceId` the backend knows.
 ///
-/// The version character sits outside the ECC word, so when the code as
-/// typed matches nothing, every supported version is tried as well. A
+/// The version and identifier characters sit outside the ECC word, so a
+/// mistyped identifier at position 1 falls back to canonical `0` during
+/// candidate search, and when the code as typed matches nothing, every
+/// supported version is tried as well.
+///
+/// Structural parse failures ([`Error::RecoveryCodeWrongLength`] and
+/// [`Error::RecoveryCodeTooManyInvalidChars`]) are returned immediately. A
 /// well-formed code with an unsupported version that matches nothing fails
-/// with [`Error::UnsupportedCodeVersion`].
+/// with [`Error::UnsupportedCodeVersion`]. If no valid codeword exists within
+/// the ECC correction radius, [`Error::RecoveryCodeUncorrectable`] is
+/// returned; if at least one valid codeword was produced but none matched a
+/// known virtual device, [`Error::BadRecoveryCode`] is returned.
 pub fn find_code(
     input: &str,
     did: &str,
     mut exists: impl FnMut(&[u8; 16]) -> bool,
 ) -> Result<RecoveryCode> {
+    let mut any_candidate = false;
     let first_error = match RecoveryCode::candidates(input) {
-        Ok(mut c) => {
-            if let Some(code) = c.find(|c| exists(&c.vdevice_id(did))) {
-                return Ok(code);
+        Ok(c) => {
+            for code in c {
+                any_candidate = true;
+                if exists(&code.vdevice_id(did)) {
+                    return Ok(code);
+                }
             }
-            Error::BadRecoveryCode
+            if any_candidate {
+                Error::BadRecoveryCode
+            } else {
+                Error::RecoveryCodeUncorrectable
+            }
         }
         Err(e @ (Error::UnsupportedCodeVersion | Error::BadRecoveryCode)) => e,
         Err(e) => return Err(e),
     };
     for version in [CodeVersion::V2, CodeVersion::V3] {
-        if let Ok(mut c) = RecoveryCode::candidates_as(input, version)
-            && let Some(code) = c.find(|c| exists(&c.vdevice_id(did)))
-        {
-            return Ok(code);
+        if let Ok(c) = RecoveryCode::candidates_as(input, version) {
+            for code in c {
+                any_candidate = true;
+                if exists(&code.vdevice_id(did)) {
+                    return Ok(code);
+                }
+            }
         }
     }
-    Err(first_error)
+    if first_error == Error::UnsupportedCodeVersion {
+        Err(Error::UnsupportedCodeVersion)
+    } else if any_candidate {
+        Err(Error::BadRecoveryCode)
+    } else {
+        Err(Error::RecoveryCodeUncorrectable)
+    }
 }
 
 fn open_fixed<const N: usize>(key: &[u8; 32], aad: &[u8], ct: &[u8]) -> Result<Zeroizing<[u8; N]>> {
@@ -593,5 +618,76 @@ mod tests {
         let mut bad = rec;
         bad.public.sig_storage[0] ^= 1;
         assert!(open_with_share(&bad, &code, Some(&share), did).is_err());
+    }
+
+    #[test]
+    fn find_code_recovers_position_one_typo_and_returns_typed_errors() {
+        let did = "did:plc:findcode";
+        let code = RecoveryCode::generate().unwrap();
+        let target_id = code.vdevice_id(did);
+        let s = code.to_string();
+
+        // Position-1 identifier typo alone.
+        let mut pos1_typo = s.clone();
+        pos1_typo.replace_range(1..2, "8");
+        assert_eq!(RecoveryCode::parse(&pos1_typo), Err(Error::BadRecoveryCode));
+        let found = find_code(&pos1_typo, did, |id| *id == target_id).unwrap();
+        assert_eq!(found, code);
+
+        // Position-1 typo combined with Unicode separators and a body typo.
+        let mut pos1_and_body = pos1_typo.clone();
+        let flipped = if &pos1_and_body[10..11] == "A" {
+            "C"
+        } else {
+            "A"
+        };
+        pos1_and_body.replace_range(10..11, flipped);
+        let formatted = pos1_and_body
+            .as_bytes()
+            .chunks(4)
+            .map(|c| core::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join("\u{2013}\u{00A0}");
+        let found = find_code(&formatted, did, |id| *id == target_id).unwrap();
+        assert_eq!(found, code);
+
+        // Wrong length returns RecoveryCodeWrongLength.
+        assert_eq!(
+            find_code(&s[..38], did, |_| true),
+            Err(Error::RecoveryCodeWrongLength {
+                found: 38,
+                expected: crate::recovery_code::CODE_LEN,
+            })
+        );
+
+        // Too many unreadable characters returns RecoveryCodeTooManyInvalidChars.
+        let mut unreadable = s.clone();
+        for pos in [4, 9, 14, 19] {
+            unreadable.replace_range(pos..pos + 1, "?");
+        }
+        assert_eq!(
+            find_code(&unreadable, did, |_| true),
+            Err(Error::RecoveryCodeTooManyInvalidChars {
+                count: 4,
+                max: crate::recovery_code::MAX_CORRECTIONS,
+            })
+        );
+
+        // Uncorrectable code: 3 unreadable characters (within MAX_CORRECTIONS)
+        // plus an additional body substitution leaves 0 consistent codewords.
+        let mut uncorrectable = s.clone();
+        for pos in [4, 9, 14] {
+            uncorrectable.replace_range(pos..pos + 1, "?");
+        }
+        let flipped_extra = if &uncorrectable[20..21] == "A" {
+            "C"
+        } else {
+            "A"
+        };
+        uncorrectable.replace_range(20..21, flipped_extra);
+        assert_eq!(
+            find_code(&uncorrectable, did, |_| false),
+            Err(Error::RecoveryCodeUncorrectable)
+        );
     }
 }

@@ -367,7 +367,7 @@ fn otc_payload_round_trip_and_wrong_key() {
     let isk_wrong = init2.finish(&m2).unwrap();
     assert_eq!(
         OtcPayload::open(&isk_wrong, &ct).err(),
-        Some(Error::Decrypt)
+        Some(Error::OtcCodeMismatch)
     );
     let mut bad = ct.clone();
     bad[40] ^= 1;
