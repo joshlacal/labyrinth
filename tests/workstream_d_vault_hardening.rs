@@ -9,7 +9,6 @@
 mod lexicon;
 
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use futures::executor::block_on;
@@ -1070,9 +1069,7 @@ fn hard_shred_vault_bleed_end_to_end() {
     let mb_inspect = SpaceMailboxStore::new(host.client(ALICE_DID), mb_space, ALICE_DID.to_owned());
     let raw_e0 = block_on(mb_inspect.get_epoch(0)).unwrap().unwrap().value;
     let raw_e1 = block_on(mb_inspect.get_epoch(1)).unwrap().unwrap().value;
-    let lex = lexicon::Lexicons::load(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("lexicons/blue/catbird/partridge"),
-    );
+    let lex = lexicon::Lexicons::load_partridge();
     lex.validate_record(nsid::EPOCH, &serde_json::to_value(&raw_e1).unwrap())
         .expect("Hard Shred Epoch 1 record validates against blue.catbird.partridge.epoch");
     let rec0 = raw_e0.to_record().unwrap();

@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod atproto_bytes;
 pub mod bindings;
 pub mod capability;
 pub mod epoch_chain;

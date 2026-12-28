@@ -29,7 +29,7 @@ const DID: &str = "did:plc:recordtest";
 const THREAD: &str = "conv-3f2a";
 
 fn lexicons() -> Lexicons {
-    Lexicons::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("lexicons/blue/catbird/partridge"))
+    Lexicons::load_partridge()
 }
 
 fn transport(n: u8) -> Ed25519Transport {
@@ -343,7 +343,7 @@ fn validator_rejects_bad_records() {
     lex.validate_record(nsid::MEK, &v).unwrap();
     v["sender"]["$type"] = json!("blue.catbird.partridge.mek#other");
     assert!(lex.validate_record(nsid::MEK, &v).is_err());
-    // Integer bounds.
+    // Integer bounds: canonical PetrelCatbird allows ownerMessage.version 0..=6.
     let ob = OwnerBatch::from_messages(
         &[seal_owner(&[1u8; 32], 0, THREAD, "m", 1, b"x").unwrap()],
         datetime_from_ms(0),
@@ -352,7 +352,42 @@ fn validator_rejects_bad_records() {
     let mut v = serde_json::to_value(ob).unwrap();
     lex.validate_record(nsid::OWNER_BATCH, &v).unwrap();
     v["items"][0]["version"] = json!(6);
+    lex.validate_record(nsid::OWNER_BATCH, &v).unwrap();
+    v["items"][0]["version"] = json!(7);
     assert!(lex.validate_record(nsid::OWNER_BATCH, &v).is_err());
+    // Epoch Hard Shred compaction bounds match canonical PetrelCatbird:
+    // compactedKeyTable maxLength = 524288, compactedKeyTableCid maxLength = 256.
+    {
+        use base64::Engine as _;
+        let (p0, n0) = open_genesis(DID, &a, &transport(1)).unwrap();
+        let _ = p0;
+        let base_epoch =
+            serde_json::to_value(Epoch::from_record(&n0.record, datetime_from_ms(0))).unwrap();
+
+        let mut at_max_table = base_epoch.clone();
+        at_max_table["compactionCut"] = json!(true);
+        at_max_table["compactedKeyTable"] = json!({
+            "$bytes": base64::engine::general_purpose::STANDARD_NO_PAD.encode(vec![0u8; 524_288])
+        });
+        lex.validate_record(nsid::EPOCH, &at_max_table).unwrap();
+
+        let mut over_max_table = base_epoch.clone();
+        over_max_table["compactionCut"] = json!(true);
+        over_max_table["compactedKeyTable"] = json!({
+            "$bytes": base64::engine::general_purpose::STANDARD_NO_PAD.encode(vec![0u8; 524_289])
+        });
+        assert!(lex.validate_record(nsid::EPOCH, &over_max_table).is_err());
+
+        let mut at_max_cid = base_epoch.clone();
+        at_max_cid["compactionCut"] = json!(true);
+        at_max_cid["compactedKeyTableCid"] = json!("a".repeat(256));
+        lex.validate_record(nsid::EPOCH, &at_max_cid).unwrap();
+
+        let mut over_max_cid = base_epoch;
+        over_max_cid["compactionCut"] = json!(true);
+        over_max_cid["compactedKeyTableCid"] = json!("a".repeat(257));
+        assert!(lex.validate_record(nsid::EPOCH, &over_max_cid).is_err());
+    }
     // epochNumber is bounded at 2^40, in the lexicon and in the records layer.
     v["items"][0]["version"] = json!(3);
     v["items"][0]["epochNumber"] = json!(labyrinth::records::MAX_EPOCH_NUMBER);
@@ -489,4 +524,29 @@ fn gap_fields_validate() {
 
     let ar = AuthorRedaction::new(THREAD, "m1", &r, ts);
     check(&lex, nsid::AUTHOR_REDACTION, &ar);
+}
+
+#[test]
+fn partridge_lexicon_dir_resolution_reports_actionable_errors() {
+    let missing_manifest = Path::new("/nonexistent/labyrinth-workspace/labyrinth");
+    let err = lexicon::resolve_partridge_dir(None, missing_manifest).unwrap_err();
+    assert!(
+        err.contains("PetrelCatbird/lexicons/blue/catbird/partridge"),
+        "missing sibling error should name expected path: {err}"
+    );
+    assert!(
+        err.contains(lexicon::PARTRIDGE_LEXICON_DIR_ENV),
+        "missing sibling error should name env override: {err}"
+    );
+
+    let missing_override = std::ffi::OsStr::new("/nonexistent/custom/partridge");
+    let err = lexicon::resolve_partridge_dir(Some(missing_override), missing_manifest).unwrap_err();
+    assert!(err.contains("/nonexistent/custom/partridge"), "{err}");
+    assert!(err.contains(lexicon::PARTRIDGE_LEXICON_DIR_ENV), "{err}");
+
+    // Empty env override falls back to default sibling resolution.
+    let canonical = lexicon::canonical_partridge_dir().expect("canonical partridge dir");
+    let resolved = lexicon::resolve_partridge_dir(Some(canonical.as_os_str()), missing_manifest)
+        .expect("explicit override should resolve");
+    assert_eq!(resolved, canonical);
 }

@@ -5,7 +5,7 @@ Post-quantum encrypted message-history backup, multi-device recovery, and Circle
 ## Naming & Wire Namespace (`labyrinth` crate vs. `blue.catbird.partridge.*`)
 
 - **Crate & repository name:** Currently **`labyrinth`** (Cargo workspace members: `labyrinth`, `labyrinth-protocol`, `labyrinth-service-auth`, `labyrinth-witness`, `labyrinth-recovery`), with a planned crate/repository rename to **`partridge`** for naming consistency with `catbird`, `petrel`, and `swan`.
-- **Active wire & lexicon namespace:** Already cut over on `main` (`partridge-cutover-20261214`, PR `#30`) to **`blue.catbird.partridge.*`** (`lexicons/blue/catbird/partridge/`), including post-OAuth stateless QR Partridge device handoff, `PARTRIDGE-PROMOTE-V1:` `promotionSig`, and WebAuthn `rpId` binding.
+- **Active wire & lexicon namespace:** Already cut over on `main` (`partridge-cutover-20261214`, PR `#30`) to **`blue.catbird.partridge.*`** ([`PetrelCatbird/lexicons/blue/catbird/partridge/`](https://github.com/joshlacal/PetrelCatbird/tree/main/lexicons/blue/catbird/partridge)), including post-OAuth stateless QR Partridge device handoff, `PARTRIDGE-PROMOTE-V1:` `promotionSig`, and WebAuthn `rpId` binding.
 - **Zero `unsafe` code:** Every crate and binary in this workspace enforces `#![forbid(unsafe_code)]`.
 
 ## Documentation
@@ -54,7 +54,7 @@ The service split lets operators run the following roles separately. The current
 | `labyrinth-service-auth/` | Service-token caller authentication shared by the two standalone services |
 | `labyrinth-witness/` | Standalone HTTP + SQLite epoch-head and `RecoveryCustodianBinding` transparency witness (`#labyrinth_witness`) |
 | `labyrinth-recovery/` | Standalone HTTP + SQLite + fsynced external-tombstone v3 recovery-share custodian (`#labyrinth_recovery`) |
-| `lexicons/blue/catbird/partridge/` | Active `blue.catbird.partridge.*` record and XRPC lexicons |
+| `../PetrelCatbird/lexicons/blue/catbird/partridge/` | Active `blue.catbird.partridge.*` record and XRPC lexicons; clone PetrelCatbird beside this repository, or set `PARTRIDGE_LEXICON_DIR`, to run the tests |
 
 **We do not claim wire compatibility with Meta's Messenger.** Meta publishes no test vectors; Catbird's vectors live in `tests/vectors/` and `tests/fixtures/`.
 

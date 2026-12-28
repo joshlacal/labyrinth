@@ -2,7 +2,7 @@
 
 **What this is.** This crate implements Meta's *Labyrinth Encrypted Message Storage Protocol*, version 1.1 ("Minos", whitepaper "Version 2", April 2026). The goal is end-to-end-encrypted chat **history** for Catbird. Catbird's chat runs on MLS through `mls-ds`, our delivery service on atproto. The whitepaper leaves several choices to the implementer and is written around Facebook identities. This document fixes every such choice for Catbird. **We do not claim wire compatibility with Messenger.** Meta publishes no test vectors; ours are in `tests/vectors/`.
 
-**Profile status (2026-12-16).** Catbird profile targeting separate delivery and history services (`CB-44`–`CB-48`, `#29`), the clean-slate Partridge wire/lexicon cutover (`blue.catbird.partridge.*` in `lexicons/blue/catbird/partridge/`, `#30`), encrypted control-seq archive markers (`#31`), and Workstream D (`#32`: `0xFF02` MLS leaf epoch-floor extension codec, v6 MLS-bound `AES-256-DNDK-GCM` AAD, GGM `VaultKeyTable`, and explicit Hard Shred). Workspace crates remain named `labyrinth*` pending the planned crate/repository rename to `partridge`.
+**Profile status (2026-12-16).** Catbird profile targeting separate delivery and history services (`CB-44`–`CB-48`, `#29`), the clean-slate Partridge wire/lexicon cutover (`blue.catbird.partridge.*` in `PetrelCatbird/lexicons/blue/catbird/partridge/`, `#30`), encrypted control-seq archive markers (`#31`), and Workstream D (`#32`: `0xFF02` MLS leaf epoch-floor extension codec, v6 MLS-bound `AES-256-DNDK-GCM` AAD, GGM `VaultKeyTable`, and explicit Hard Shred). Workspace crates remain named `labyrinth*` pending the planned crate/repository rename to `partridge`.
 
 Primary sources:
 - Labyrinth v1 (Dec 2023): <https://engineering.fb.com/wp-content/uploads/2023/12/TheLabyrinthEncryptedMessageStorageProtocol_12-6-2023.pdf>
@@ -478,7 +478,7 @@ The protocol state machines do no raw network I/O. `src/records/` defines the AT
 
 ### 9.1 Records
 
-Every record is a `blue.catbird.partridge.*` lexicon in `lexicons/blue/catbird/partridge/`. `tests/lexicon_records.rs` validates every emitted record against the lexicon JSON.
+Every record is a `blue.catbird.partridge.*` lexicon in `PetrelCatbird/lexicons/blue/catbird/partridge/`. `tests/lexicon_records.rs` validates every emitted record against the lexicon JSON.
 
 | Record | Space / Repo | rkey | Mutability |
 |---|---|---|---|

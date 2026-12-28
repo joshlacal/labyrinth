@@ -1846,7 +1846,6 @@ dependencies = [
  "petrel-spaces",
  "proptest",
  "rand 0.10.3",
- "rand_core 0.10.1",
  "serde",
  "serde_bytes",
  "serde_ipld_dagcbor",

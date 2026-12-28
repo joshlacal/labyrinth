@@ -1,6 +1,6 @@
 # Lexicons and records (`blue.catbird.partridge.*`)
 
-Following the Partridge clean-slate cutover (`partridge-cutover-20261214`, PR `#30`), all active records and XRPC endpoints are defined as AT Protocol lexicons under `lexicons/blue/catbird/partridge/` (`blue.catbird.partridge.*`), even while the Cargo workspace crates remain named `labyrinth*` pending the planned rename to `partridge`. `tests/lexicon_records.rs` validates every record the crate writes against them.
+Following the Partridge clean-slate cutover (`partridge-cutover-20261214`, PR `#30`), all active records and XRPC endpoints are defined as AT Protocol lexicons in [`PetrelCatbird/lexicons/blue/catbird/partridge/`](https://github.com/joshlacal/PetrelCatbird/tree/main/lexicons/blue/catbird/partridge) (`blue.catbird.partridge.*`), even while the Cargo workspace crates remain named `labyrinth*` pending the planned rename to `partridge`. `tests/lexicon_records.rs` validates every record the crate writes against them.
 
 ## Spaces
 
