@@ -320,13 +320,17 @@ impl EpochPublic {
         prev_signing_pubkey: Option<&XVerifyingKey>,
         promotion_sig: &[u8; 64],
     ) -> Result<()> {
-        labyrinth_protocol::epoch_chain::verify_promotion_sig(
+        let caller_vk = ed25519_dalek::VerifyingKey::from_bytes(caller_signing_key)
+            .map_err(|_| Error::BadPublicKey)?;
+        let prev_pk = prev_signing_pubkey.map(XVerifyingKey::to_x25519_public);
+        let cur_pk = self.keys.sig.to_x25519_public();
+        labyrinth_protocol::epoch_chain::verify_promotion_sig_typed(
             did,
             device_id,
-            caller_signing_key,
+            &caller_vk,
             &self.head,
-            prev_signing_pubkey.map(|k| &k.0),
-            &self.keys.sig.0,
+            prev_pk.as_ref(),
+            &cur_pk,
             promotion_sig,
         )
         .map_err(|_| Error::BadSignature)
@@ -380,16 +384,13 @@ pub(crate) fn sign_promotion_sig_for(
     caller_signing_key: &[u8; 32],
     head: &[u8; 32],
 ) -> Result<[u8; 64]> {
-    let secret = zeroize::Zeroizing::new(epoch_signing_secret.to_bytes());
+    let secret = epoch_signing_secret.to_x25519_static_secret();
+    let caller_vk = ed25519_dalek::VerifyingKey::from_bytes(caller_signing_key)
+        .map_err(|_| Error::BadPublicKey)?;
     let mut z = zeroize::Zeroizing::new([0u8; 64]);
     crate::encoding::random(z.as_mut())?;
-    labyrinth_protocol::epoch_chain::sign_promotion_sig_with_z(
-        &secret,
-        did,
-        device_id,
-        caller_signing_key,
-        head,
-        &z,
+    labyrinth_protocol::epoch_chain::sign_promotion_sig_with_z_typed(
+        &secret, did, device_id, &caller_vk, head, &z,
     )
     .map_err(|_| Error::Malformed("invalid promotionSig inputs"))
 }

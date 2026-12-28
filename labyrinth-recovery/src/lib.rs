@@ -38,7 +38,6 @@ use labyrinth_protocol::{
     validate_recovery_recipient_public_key,
 };
 use labyrinth_service_auth::{CallerAuth, CallerAuthError, ServiceAuthKeyResolver};
-use rand::RngCore as _;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
@@ -620,11 +619,12 @@ impl RecoveryCrypto {
         arr.copy_from_slice(&key);
         let this = Self { key_id, key: arr };
         let mut nonce = [0u8; 12];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        getrandom::fill(&mut nonce).expect("OS CSPRNG");
+        let nonce_val = Nonce::from(nonce);
         let ct = this
             .cipher()
             .encrypt(
-                Nonce::from_slice(&nonce),
+                &nonce_val,
                 Payload {
                     msg: CANARY,
                     aad: STORAGE_AAD,
@@ -634,7 +634,7 @@ impl RecoveryCrypto {
         let pt = this
             .cipher()
             .decrypt(
-                Nonce::from_slice(&nonce),
+                &nonce_val,
                 Payload {
                     msg: &ct,
                     aad: STORAGE_AAD,
@@ -680,11 +680,11 @@ impl RecoveryCrypto {
         share: &[u8; 32],
     ) -> Result<(String, [u8; 12], [u8; 48])> {
         let mut nonce = [0u8; 12];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        getrandom::fill(&mut nonce).expect("OS CSPRNG");
         let sealed = self
             .cipher()
             .encrypt(
-                Nonce::from_slice(&nonce),
+                &Nonce::from(nonce),
                 Payload {
                     msg: share,
                     aad: &self.storage_aad(did, vid),
@@ -709,10 +709,11 @@ impl RecoveryCrypto {
         if key_id != self.key_id || nonce.len() != 12 || ciphertext.len() != 48 {
             return Err(RecoveryError::internal());
         }
+        let nonce_val = Nonce::try_from(nonce).map_err(|_| RecoveryError::internal())?;
         let opened = Zeroizing::new(
             self.cipher()
                 .decrypt(
-                    Nonce::from_slice(nonce),
+                    &nonce_val,
                     Payload {
                         msg: ciphertext,
                         aad: &self.storage_aad(did, vid),
@@ -739,7 +740,7 @@ struct TombstoneJournal {
 
 impl TombstoneJournal {
     fn compute_mac(key: &[u8; 32], body: &str) -> String {
-        let mut mac = <HmacSha256 as Mac>::new_from_slice(key).expect("32-byte key");
+        let mut mac = HmacSha256::new_from_slice(key).expect("32-byte key");
         mac.update(TOMBSTONE_MAC_DOMAIN);
         mac.update(body.as_bytes());
         hex::encode(mac.finalize().into_bytes())
@@ -749,7 +750,7 @@ impl TombstoneJournal {
         let Ok(got) = hex::decode(got_hex.trim()) else {
             return false;
         };
-        let mut mac = <HmacSha256 as Mac>::new_from_slice(key).expect("32-byte key");
+        let mut mac = HmacSha256::new_from_slice(key).expect("32-byte key");
         mac.update(TOMBSTONE_MAC_DOMAIN);
         mac.update(body.as_bytes());
         mac.verify_slice(&got).is_ok()
@@ -1309,8 +1310,8 @@ impl RecoveryServer {
     ) -> Result<Self> {
         let mut ed_signing_seed = Zeroizing::new([0u8; 32]);
         let mut kem_secret = Zeroizing::new([0u8; 32]);
-        rand::rngs::OsRng.fill_bytes(&mut *ed_signing_seed);
-        rand::rngs::OsRng.fill_bytes(&mut *kem_secret);
+        getrandom::fill(&mut *ed_signing_seed).expect("OS CSPRNG");
+        getrandom::fill(&mut *kem_secret).expect("OS CSPRNG");
         let config = RecoveryConfig {
             service_did: service_did.into(),
             service_endpoint: None,
