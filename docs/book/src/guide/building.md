@@ -7,7 +7,7 @@
 | Crate | Path | What it holds |
 |---|---|---|
 | `labyrinth` | repository root | Sans-I/O client (`Labyrinth`), `blue.catbird.partridge.*` records, store traits and memory/Space implementations, GGM `VaultKeyTable` Hard Shred, recovery, enrollment, deletion, and `CircleOwnerState` / `ReadState` CRDTs |
-| `labyrinth-protocol` | `labyrinth-protocol/` | Zero-secrets verification & transit primitives: `EpochPublicHeader` chains + `promotionSig`, `I13` receipts, `0xFF02` MLS leaf extension codec, `SequencerReceiptKeyBinding`, `MemberDeviceKeyBinding`, `RecoveryCustodianBinding`, `derive_space_read_capability`, V3 hybrid-PQ share transit |
+| `labyrinth-protocol` | `labyrinth-protocol/` | Zero-secrets verification & transit primitives: `EpochPublicHeader` chains + `promotionSig`, `I13` receipts, `0xFF02` MLS leaf extension codec, `SequencerReceiptKeyBinding`, `MemberDeviceKeyBinding`, `RecoveryCustodianBinding`, V3 hybrid-PQ share transit |
 | `labyrinth-witness` | `labyrinth-witness/` | Standalone Axum + SQLite epoch-head and `RecoveryCustodianBinding` transparency witness (`#labyrinth_witness`, `CB-47`) |
 | `labyrinth-recovery` | `labyrinth-recovery/` | Standalone Axum + SQLite + fsynced external-tombstone V3 hybrid-PQ recovery-share custodian (`#labyrinth_recovery`, `CB-48`) |
 
@@ -38,7 +38,7 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo fmt --check
 ```
 
-`space` is on by default (a no-op compatibility alias; Spaces-only storage is unconditional). `sim` and `plant_p16` exist only for fault-injection tests.
+`space` is on by default (a no-op compatibility alias; Spaces-only storage is unconditional). `sim` exists only for fault-injection tests.
 
 The suite includes:
 

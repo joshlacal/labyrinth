@@ -3,9 +3,12 @@
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL};
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
+use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 
-pub use crate::bindings::{SPACE_READ_CAP_SALT, derive_space_read_capability};
+/// HKDF-SHA256 salt for deterministic Space read capability derivation (`CB-45`).
+pub const SPACE_READ_CAP_SALT: &[u8] = b"catbird.labyrinth.space-read-cap.v1";
 
 pub const SPACE_READ_CAP_TYP: &str = "catbird-space-read-cap+jwt";
 pub const SPACE_READ_CAP_MAX_LIFETIME_SECS: i64 = 60;
@@ -34,6 +37,23 @@ struct CapJoseHeader {
     crit: Option<serde_json::Value>,
     #[serde(default, skip_serializing)]
     b64: Option<serde_json::Value>,
+}
+
+/// Deterministically derive the Ed25519 Space read capability keypair `(sk_seed, pk)`
+/// from a thread/generation secret (`CB-45`), strictly domain-separated from MEK keys.
+pub fn derive_space_read_capability(
+    gen_secret: &[u8],
+    conversation_id: &str,
+    generation: u64,
+) -> ([u8; 32], [u8; 32]) {
+    let hk = Hkdf::<Sha256>::new(Some(SPACE_READ_CAP_SALT), gen_secret);
+    let info = format!("space-read-cap|conv={conversation_id}|gen={generation}");
+    let mut sk_seed = [0u8; 32];
+    hk.expand(info.as_bytes(), &mut sk_seed)
+        .expect("32-byte HKDF output is valid");
+    let signing_key = SigningKey::from_bytes(&sk_seed);
+    let pk = signing_key.verifying_key().to_bytes();
+    (sk_seed, pk)
 }
 
 /// Alias for [`derive_space_read_capability`].

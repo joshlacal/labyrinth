@@ -80,12 +80,14 @@ impl OtcPayload {
 
     /// Open on the new device under the hybrid PQ [`OtcSessionKey`].
     pub fn open(key: &OtcSessionKey, ct: &[u8]) -> Result<Self> {
-        let pt = Zeroizing::new(aead::decrypt_suite(
-            aead::Suite::DndkGcm,
-            key.as_bytes(),
-            PAYLOAD_AAD,
-            ct,
-        )?);
+        let pt = Zeroizing::new(
+            aead::decrypt_suite(aead::Suite::DndkGcm, key.as_bytes(), PAYLOAD_AAD, ct).map_err(
+                |err| match err {
+                    Error::Decrypt => Error::OtcCodeMismatch,
+                    other => other,
+                },
+            )?,
+        );
         Self::from_bytes(&pt)
     }
 
@@ -147,6 +149,24 @@ mod tests {
         assert_eq!(
             OtcPayload::open(&key_a, &ct).err(),
             Some(Error::Unsupported(0x01))
+        );
+    }
+
+    #[test]
+    fn wrong_six_digit_code_returns_otc_code_mismatch() {
+        use crate::otc::{Initiator, OneTimeCode, Responder};
+        let did = "did:plc:otcmismatch";
+        let right = OneTimeCode::parse("123456").unwrap();
+        let wrong = OneTimeCode::parse("654321").unwrap();
+        let mut r = Responder::new(right, did);
+        let (init, hello) = Initiator::start(&wrong, did).unwrap();
+        let (reply, key_b) = r.respond(&hello).unwrap();
+        let key_a = init.finish(&reply).unwrap();
+        let epoch = EpochSecret::from_parts(7, "000000000007", [3u8; 32]);
+        let sealed = OtcPayload::create(&epoch).seal(&key_b).unwrap();
+        assert_eq!(
+            OtcPayload::open(&key_a, &sealed).err(),
+            Some(Error::OtcCodeMismatch)
         );
     }
 }

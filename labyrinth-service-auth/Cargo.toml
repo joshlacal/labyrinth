@@ -12,12 +12,12 @@ description = "AT Protocol service-token caller authentication for the standalon
 test-support = ["dep:base64"]
 
 [dependencies]
-base64 = { version = "0.22", optional = true }
-http = "1"
-petrel-atproto = { path = "../../Petrel/rust/petrel-atproto" }
-petrel-crypto = { path = "../../Petrel/rust/petrel-crypto" }
-thiserror = "2"
+base64 = { workspace = true, optional = true }
+http = { workspace = true }
+petrel-atproto = { workspace = true }
+petrel-crypto = { workspace = true, default-features = true }
+thiserror = { workspace = true }
 
 [dev-dependencies]
-base64 = "0.22"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+base64 = { workspace = true }
+tokio = { workspace = true }

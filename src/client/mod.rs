@@ -50,7 +50,9 @@ pub use circle_roster::{
     RosterDecision, RosterEntry, RosterState, WrapDecision,
 };
 pub use composite::CompositeDirectory;
-pub use delete::{PurgeReport, delete_account_remote};
+pub use delete::{
+    PurgeReport, delete_account_remote, delete_account_remote_with_shares, retry_delete_v3_shares,
+};
 pub use enroll::{
     Enrollment, OtcResponse, PasskeyBundleInfo, RecoverySetup, inspect_passkey_bundle,
     list_passkey_bundles_for_rp_id, passkey_bundles_for_rp_id,
@@ -62,7 +64,7 @@ pub use owner_state::ReadState;
 pub use pins::{PeerPin, RepinProposal};
 pub use read::{
     LoadedControlMarker, LoadedMessage, MessageSource, RedactedMessage, RejectedCopy, Rejection,
-    ShardReadStatus, ThreadHistory, Undecryptable,
+    ShardReadStatus, ShreddedMessage, ThreadHistory, Undecryptable,
 };
 pub use recovery::{AUTO_RECOVERY_TTL_MS, RecoveryMethod, recovery_stale_at};
 pub use send::{ArchiveOutcome, FlushedBatch, ResolvedRoster, RosterExclusion};
@@ -1248,7 +1250,6 @@ impl Labyrinth {
 
     /// [`latest_public`](Self::latest_public) after finishing a deferred
     /// attester check: the copy that goes into a roster.
-    #[allow(dead_code)]
     async fn own_latest_checked(&mut self) -> Result<EpochPublic> {
         self.sync_epochs().await?;
         self.adopt_latest().await?;

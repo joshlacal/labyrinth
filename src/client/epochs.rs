@@ -4,7 +4,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::enroll::RecoverySetup;
-use super::members::{Audit, ExcludedMember, ExclusionReason, verify_epoch_members_hash};
+use super::members::{
+    Audit, AuditSnapshot, ExcludedMember, ExclusionReason, audit_epoch_with_snapshot,
+    verify_epoch_members_hash,
+};
 use super::{Backends, Labyrinth};
 use crate::device::{ChatBinding, DevicePublic, DeviceRevocation, DeviceSecrets};
 use crate::epoch::{
@@ -1066,10 +1069,29 @@ impl Labyrinth {
             discovered_revocations.extend(rec.revocations.iter().map(|k| k.0));
             verified_records.push(rec);
         }
+        let first_seq = reached.first().expect("chain contains its start").seq;
+        let last_seq = reached.last().expect("chain contains its start").seq;
+        let snapshot = AuditSnapshot::load(
+            self.b.mailbox.as_ref(),
+            self.b.directory.as_ref(),
+            &self.did,
+            first_seq,
+            last_seq,
+        )
+        .await?;
         let mut latest_audit = None;
         let mut views = Vec::with_capacity(reached.len());
         for (epoch, rec) in reached.iter().zip(verified_records.iter()) {
-            let audit = self.audit_epoch(epoch).await?;
+            let audit = audit_epoch_with_snapshot(
+                self.b.mailbox.as_ref(),
+                &self.did,
+                epoch,
+                rec,
+                rec.public.is_genesis(),
+                &all_revoked,
+                &snapshot,
+            )
+            .await?;
             let is_disallowed_revoked = |key: &[u8; 32]| {
                 if self.revoked.contains(key) {
                     return true;
@@ -1553,7 +1575,7 @@ impl Labyrinth {
                     if inserted {
                         self.checkpoint_state()?;
                     }
-                    return Err(Error::NotRecipient);
+                    return Err(Error::Shredded);
                 }
             }
         }

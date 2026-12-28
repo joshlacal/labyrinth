@@ -114,6 +114,31 @@ pub enum Error {
     /// owner confirms the list.
     #[error("circle member list is not confirmed by its owner")]
     RosterUnconfirmed,
+    /// Cryptographic key material for this item or epoch was intentionally
+    /// erased (a punctured GGM slot or a Hard Shred Compaction Cut boundary).
+    #[error("key material was cryptographically shredded")]
+    Shredded,
+    /// Recovery code does not have the expected number of non-separator characters.
+    #[error("recovery code has wrong length: expected {expected} characters, got {found}")]
+    RecoveryCodeWrongLength { found: usize, expected: usize },
+    /// Recovery code contains more unreadable characters than error correction can handle.
+    #[error("recovery code has too many invalid characters: {count} (maximum {max})")]
+    RecoveryCodeTooManyInvalidChars { count: usize, max: usize },
+    /// Recovery code has too many typos to be corrected to any valid codeword.
+    #[error("recovery code cannot be corrected to a valid codeword")]
+    RecoveryCodeUncorrectable,
+    /// One-time pairing code is not 6 ASCII digits (ignoring separators).
+    #[error("one-time code must be 6 digits")]
+    OtcInvalidFormat,
+    /// One-time pairing payload failed authentication because the 6-digit code did not match.
+    #[error("one-time code did not match")]
+    OtcCodeMismatch,
+    /// One-time pairing responder exhausted its maximum allowed attempts.
+    #[error("one-time code attempts exhausted")]
+    OtcAttemptsExhausted,
+    /// Recovery share custodian rate-limited the request; retry after `retry_after_secs`.
+    #[error("recovery share custodian rate limited; retry after {retry_after_secs}s")]
+    RecoveryShareRateLimited { retry_after_secs: u64 },
 }
 
 pub type Result<T> = core::result::Result<T, Error>;

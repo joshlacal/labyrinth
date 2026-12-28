@@ -297,6 +297,27 @@ pub fn sign_promotion_sig_with_z(
     Ok(xeddsa_sign_with_z(epoch_signing_secret, &msg, z))
 }
 
+/// Typed-key variant of [`sign_promotion_sig_with_z`] accepting `x25519_dalek::StaticSecret`
+/// and `ed25519_dalek::VerifyingKey` directly across crate boundaries.
+pub fn sign_promotion_sig_with_z_typed(
+    epoch_signing_secret: &x25519_dalek::StaticSecret,
+    did: &str,
+    device_id: &str,
+    caller_signing_key: &ed25519_dalek::VerifyingKey,
+    head: &[u8; EPOCH_HEAD_LEN],
+    z: &[u8; 64],
+) -> Result<[u8; XEDDSA_SIG_LEN]> {
+    let secret = zeroize::Zeroizing::new(epoch_signing_secret.to_bytes());
+    sign_promotion_sig_with_z(
+        &secret,
+        did,
+        device_id,
+        caller_signing_key.as_bytes(),
+        head,
+        z,
+    )
+}
+
 /// Verify a `PARTRIDGE-PROMOTE-V1:` `promotionSig` under either `prev_signing_pubkey`
 /// (when provided for a chained epoch) or `epoch_signing_pubkey`.
 ///
@@ -323,6 +344,28 @@ pub fn verify_promotion_sig(
             "promotionSig does not verify under prev or current epoch signing key",
         ))
     }
+}
+
+/// Typed-key variant of [`verify_promotion_sig`] accepting `ed25519_dalek::VerifyingKey`
+/// and `x25519_dalek::PublicKey` directly across crate boundaries.
+pub fn verify_promotion_sig_typed(
+    did: &str,
+    device_id: &str,
+    caller_signing_key: &ed25519_dalek::VerifyingKey,
+    head: &[u8; EPOCH_HEAD_LEN],
+    prev_signing_pubkey: Option<&x25519_dalek::PublicKey>,
+    epoch_signing_pubkey: &x25519_dalek::PublicKey,
+    promotion_sig: &[u8; XEDDSA_SIG_LEN],
+) -> Result<()> {
+    verify_promotion_sig(
+        did,
+        device_id,
+        caller_signing_key.as_bytes(),
+        head,
+        prev_signing_pubkey.map(x25519_dalek::PublicKey::as_bytes),
+        epoch_signing_pubkey.as_bytes(),
+        promotion_sig,
+    )
 }
 
 /// Verify a peer `recoveryChainProof` for MLS leaf-recovery `add` admission (`S2b`).

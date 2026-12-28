@@ -180,7 +180,7 @@ fn quantum_hndl_otc_resists_known_code_and_cpace_isk_without_mlkem_dk() {
     assert_ne!(attacker_key.as_bytes(), resp_key.as_bytes());
     assert_eq!(
         OtcPayload::open(&attacker_key, &sealed_payload).err(),
-        Some(Error::Decrypt)
+        Some(Error::OtcCodeMismatch)
     );
 }
 

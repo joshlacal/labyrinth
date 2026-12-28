@@ -28,7 +28,6 @@ use labyrinth_protocol::{
     transcripts::push_len_prefixed, verify_epoch_public_chain,
 };
 use labyrinth_service_auth::{CallerAuth, CallerAuthError, ServiceAuthKeyResolver};
-use rand::RngCore as _;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
@@ -636,7 +635,7 @@ impl WitnessServer {
         key_resolver: Arc<dyn ServiceAuthKeyResolver>,
     ) -> Result<Self> {
         let mut signing_seed = Zeroizing::new([0u8; 32]);
-        rand::rngs::OsRng.fill_bytes(&mut *signing_seed);
+        getrandom::fill(&mut *signing_seed).expect("OS CSPRNG");
         let state = WitnessState::open(WitnessConfig {
             service_did: service_did.into(),
             service_endpoint: None,
