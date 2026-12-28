@@ -5,7 +5,11 @@ Verifies that both helpers:
   1. Refuse to overwrite or delete existing sibling destinations (including when
      using the default parent directory, an explicit --dest, or a dangling
      symlink) and leave pre-existing marker files completely untouched.
-  2. Succeed cleanly when pointed at a fresh temporary --dest workspace.
+  2. Succeed cleanly when pointed at a fresh temporary --dest workspace (both
+     named checkouts and --all).
+  3. Avoid Bash 4+-only builtins (mapfile/readarray) for macOS /bin/bash
+     compatibility and fail closed on malformed manifests before partial
+     checkouts or misleading no-drift outputs.
 """
 
 from __future__ import annotations
@@ -13,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -282,6 +287,149 @@ class SiblingHelpersSafetyTests(unittest.TestCase):
         summary = summary_file.read_text(encoding="utf-8")
         self.assertIn("| Petrel |", summary)
         self.assertIn("| catbird-atproto |", summary)
+
+    def test_helpers_avoid_bash4_only_mapfile_builtins(self) -> None:
+        for helper in (CHECKOUT_HELPER, CLONE_HEADS_HELPER):
+            content = helper.read_text(encoding="utf-8")
+            self.assertIsNone(
+                re.search(r"\b(mapfile|readarray)\b", content),
+                f"{helper.name} must remain compatible with macOS /bin/bash (Bash 3.2)",
+            )
+
+    def test_checkout_siblings_all_succeeds_in_fresh_temp_workspace(self) -> None:
+        ws = self.tmp_path / "fresh-checkout-all-repo"
+        fake_repo = setup_fake_repo(ws, self.pins)
+        fresh_dest = self.tmp_path / "fresh-all-dest"
+
+        proc = subprocess.run(
+            ["./.github/scripts/checkout-siblings.sh", "--dest", str(fresh_dest), "--all"],
+            cwd=fake_repo,
+            env=self.base_env,
+            capture_output=True,
+            text=True,
+        )
+
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(run_git(fresh_dest / "Petrel", "rev-parse", "HEAD"), self.petrel_pin)
+        self.assertEqual(
+            run_git(fresh_dest / "catbird-atproto", "rev-parse", "HEAD"),
+            self.atproto_pin,
+        )
+
+    def test_checkout_siblings_all_fails_on_malformed_manifest_without_partial_checkout(
+        self,
+    ) -> None:
+        cases = [
+            ("invalid-json", "{not valid json\n"),
+            ("empty-object", "{}\n"),
+            (
+                "partially-valid-bad-sha",
+                json.dumps(
+                    {
+                        "Petrel": self.petrel_pin,
+                        "catbird-atproto": "not-a-valid-sha",
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+                + "\n",
+            ),
+        ]
+        for label, manifest_text in cases:
+            with self.subTest(case=label):
+                ws = self.tmp_path / f"malformed-checkout-{label}"
+                fake_repo = setup_fake_repo(ws, self.pins)
+                (fake_repo / ".github" / "sibling-pins.json").write_text(
+                    manifest_text, encoding="utf-8"
+                )
+                fresh_dest = self.tmp_path / f"malformed-checkout-dest-{label}"
+
+                proc = subprocess.run(
+                    [
+                        "./.github/scripts/checkout-siblings.sh",
+                        "--dest",
+                        str(fresh_dest),
+                        "--all",
+                    ],
+                    cwd=fake_repo,
+                    env=self.base_env,
+                    capture_output=True,
+                    text=True,
+                )
+
+                self.assertNotEqual(proc.returncode, 0, f"{label} should fail")
+                self.assertFalse(
+                    fresh_dest.exists(),
+                    f"{label} must fail before creating destination or checking out any sibling",
+                )
+
+    def test_clone_sibling_heads_fails_on_malformed_manifest_without_no_drift_output(
+        self,
+    ) -> None:
+        cases = [
+            ("invalid-json", "{not valid json\n"),
+            ("empty-object", "{}\n"),
+            (
+                "partially-valid-bad-sha",
+                json.dumps(
+                    {
+                        "Petrel": self.petrel_pin,
+                        "catbird-atproto": "not-a-valid-sha",
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+                + "\n",
+            ),
+        ]
+        for label, manifest_text in cases:
+            with self.subTest(case=label):
+                ws = self.tmp_path / f"malformed-heads-{label}"
+                fake_repo = setup_fake_repo(ws, self.pins)
+                (fake_repo / ".github" / "sibling-pins.json").write_text(
+                    manifest_text, encoding="utf-8"
+                )
+                fresh_dest = self.tmp_path / f"malformed-heads-dest-{label}"
+                heads_file = self.tmp_path / f"malformed-heads-{label}.json"
+                output_file = self.tmp_path / f"malformed-output-{label}.txt"
+                summary_file = self.tmp_path / f"malformed-summary-{label}.md"
+
+                env = self.base_env.copy()
+                env["GITHUB_STEP_SUMMARY"] = str(summary_file)
+
+                proc = subprocess.run(
+                    [
+                        "./.github/scripts/clone-sibling-heads.sh",
+                        "--dest",
+                        str(fresh_dest),
+                        "--write-heads",
+                        str(heads_file),
+                        "--github-output",
+                        str(output_file),
+                    ],
+                    cwd=fake_repo,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+
+                self.assertNotEqual(proc.returncode, 0, f"{label} should fail")
+                self.assertFalse(
+                    fresh_dest.exists(),
+                    f"{label} must fail before creating destination or cloning any sibling",
+                )
+                self.assertFalse(
+                    summary_file.exists(),
+                    f"{label} must not write drift summary on manifest failure",
+                )
+                self.assertFalse(
+                    heads_file.exists(),
+                    f"{label} must not write heads JSON on manifest failure",
+                )
+                self.assertFalse(
+                    output_file.exists(),
+                    f"{label} must not write misleading drift=false output on manifest failure",
+                )
 
 
 if __name__ == "__main__":
