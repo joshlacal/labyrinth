@@ -19,6 +19,7 @@ env:
   CARGO_TERM_COLOR: always
   PETREL_REV: bda23aaafbfed16454bc1f70c389302b42d8d1ae
   CATBIRD_ATPROTO_REV: a6ab4f711d22f492602930ec107bb8936f7fd9ab
+  PETREL_CATBIRD_REV: 8f7801f4c10f3e78ef3431c2821e0d4ba6cf9c9e
 
 jobs:
   rust:
@@ -28,7 +29,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check out Petrel and the Spaces compatibility crate
+      - name: Check out Petrel, PetrelCatbird, and the Spaces compatibility crate
         run: |
           git init -q ../Petrel
           git -C ../Petrel fetch -q --depth 1 https://github.com/joshlacal/Petrel "${PETREL_REV}"
@@ -36,6 +37,9 @@ jobs:
           git init -q ../catbird-atproto
           git -C ../catbird-atproto fetch -q --depth 1 https://github.com/joshlacal/catbird-atproto "${CATBIRD_ATPROTO_REV}"
           git -C ../catbird-atproto checkout -q FETCH_HEAD
+          git init -q ../PetrelCatbird
+          git -C ../PetrelCatbird fetch -q --depth 1 https://github.com/joshlacal/PetrelCatbird "${PETREL_CATBIRD_REV}"
+          git -C ../PetrelCatbird checkout -q FETCH_HEAD
       - name: Install Rust toolchain
         run: |
           set -euo pipefail
@@ -129,7 +133,7 @@ jobs:
             echo "changed=false" >> "${GITHUB_OUTPUT}"
             echo "No changes to src/client/owner_state.rs or src/client/circle_roster.rs; skipping mutants-pr-diff."
           fi
-      - name: Check out Petrel and the Spaces compatibility crate
+      - name: Check out Petrel, PetrelCatbird, and the Spaces compatibility crate
         if: steps.diff.outputs.changed == 'true'
         run: |
           set -euo pipefail
@@ -139,6 +143,9 @@ jobs:
           git init -q ../catbird-atproto
           git -C ../catbird-atproto fetch -q --depth 1 https://github.com/joshlacal/catbird-atproto "${CATBIRD_ATPROTO_REV}"
           git -C ../catbird-atproto checkout -q FETCH_HEAD
+          git init -q ../PetrelCatbird
+          git -C ../PetrelCatbird fetch -q --depth 1 https://github.com/joshlacal/PetrelCatbird "${PETREL_CATBIRD_REV}"
+          git -C ../PetrelCatbird checkout -q FETCH_HEAD
       - name: Install Rust toolchain
         if: steps.diff.outputs.changed == 'true'
         run: |
