@@ -38,7 +38,7 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo fmt --check
 ```
 
-Spaces-only storage is unconditional; `sim` is the only optional feature and exists solely for fault-injection tests.
+`space` is on by default (a no-op compatibility alias; Spaces-only storage is unconditional). `sim` exists only for fault-injection tests.
 
 The suite includes:
 

@@ -51,6 +51,11 @@ petrel-spaces = { path = "../Petrel/rust/petrel-spaces", default-features = fals
 getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
 
 [features]
+default = ["space"]
+# Retained as an unconditional no-op alias for downstream feature flags
+# (catbird-mls-web still declares `features = ["space"]`);
+# Spaces-only storage is always enabled in clean-slate Labyrinth.
+space = []
 sim = []
 
 [dev-dependencies]
