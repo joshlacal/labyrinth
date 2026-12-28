@@ -1078,19 +1078,27 @@ fn reconcile_between_a_code_share_upload_and_its_commit_keeps_the_share() {
 }
 
 #[test]
-fn a_code_setup_left_behind_by_a_new_epoch_returns_no_code() {
+fn a_code_setup_left_behind_by_a_new_epoch_rolls_back_and_retries_cleanly() {
     let mut t = two_handles();
+    let before = t.phone.latest_epoch();
     t.interrupt_with_reconcile(true);
 
-    assert!(block_on(t.phone.create_recovery_code(Mechanism::Code)).is_err());
+    // Attempt 1 targets `before + 1`, is superseded when `other` rotates and reconciles its
+    // abandoned share, rolls back its uncommitted bundle/share, syncs `before + 1`, and commits
+    // a fresh recovery code in `before + 2` with zero leaked shares or bundles.
+    let setup = block_on(t.phone.create_recovery_code(Mechanism::Code)).unwrap();
 
-    assert_eq!(t.shares.count(), 0);
-    assert!(
+    assert_eq!(t.phone.latest_epoch(), before + 2);
+    assert_eq!(t.shares.count(), 1);
+    assert!(t.shares.has_share(&setup.vdevice_id));
+    assert_eq!(
         block_on(t.net.mailbox(A).list_virtual_devices())
             .unwrap()
-            .is_empty()
+            .len(),
+        1
     );
     assert!(t.journal.staged_recovery_shares().unwrap().is_empty());
+    assert!(t.restores(setup.code.as_str()));
 }
 
 #[test]
@@ -1374,4 +1382,562 @@ fn an_in_flight_rotation_never_drops_a_completed_code_setup() {
         Some(RecoveryShares::read_write(Box::new(shares))),
     ))
     .expect("completed code setup must not be lost to an in-flight rotation");
+}
+
+/// Sequential `MailboxStore` wrapper that inherits the default non-atomic
+/// `MailboxStore::create_recovery_bundle` implementation and can drop the reply
+/// of `create_epoch_member` after committing it.
+#[derive(Clone)]
+struct SequentialMailbox {
+    inner: Arc<labyrinth::store::memory::MemoryMailbox>,
+    lose_member_reply: Arc<AtomicBool>,
+    fail_member_precommit: Arc<AtomicBool>,
+}
+
+impl SequentialMailbox {
+    fn new(inner: labyrinth::store::memory::MemoryMailbox) -> Self {
+        Self {
+            inner: Arc::new(inner),
+            lose_member_reply: Arc::new(AtomicBool::new(false)),
+            fail_member_precommit: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl MailboxStore for SequentialMailbox {
+    fn owner(&self) -> &str {
+        self.inner.owner()
+    }
+    async fn create_device(&self, d: &labyrinth::records::Device) -> labyrinth::Result<()> {
+        self.inner.create_device(d).await
+    }
+    async fn set_device_revoked(
+        &self,
+        k: &labyrinth::sign::XVerifyingKey,
+        at: &str,
+    ) -> labyrinth::Result<()> {
+        self.inner.set_device_revoked(k, at).await
+    }
+    async fn set_device_revocation(
+        &self,
+        k: &labyrinth::sign::XVerifyingKey,
+        at: &str,
+        rev: &labyrinth::records::DeviceRevocationDef,
+    ) -> labyrinth::Result<()> {
+        self.inner.set_device_revocation(k, at, rev).await
+    }
+    async fn get_device(
+        &self,
+        k: &labyrinth::sign::XVerifyingKey,
+    ) -> labyrinth::Result<Option<labyrinth::records::Device>> {
+        self.inner.get_device(k).await
+    }
+    async fn list_devices(&self) -> labyrinth::Result<Vec<labyrinth::records::Device>> {
+        self.inner.list_devices().await
+    }
+    async fn create_epoch(
+        &self,
+        e: &labyrinth::records::Epoch,
+        m: &[labyrinth::records::EpochMember],
+    ) -> labyrinth::Result<String> {
+        self.inner.create_epoch(e, m).await
+    }
+    async fn atomic_enroll(
+        &self,
+        bundle: &labyrinth::store::AtomicEnrollBundle,
+    ) -> labyrinth::Result<String> {
+        self.inner.atomic_enroll(bundle).await
+    }
+    async fn get_epoch(
+        &self,
+        s: u64,
+    ) -> labyrinth::Result<Option<labyrinth::store::Stored<labyrinth::records::Epoch>>> {
+        self.inner.get_epoch(s).await
+    }
+    async fn list_epochs(
+        &self,
+    ) -> labyrinth::Result<Vec<labyrinth::store::Stored<labyrinth::records::Epoch>>> {
+        self.inner.list_epochs().await
+    }
+    async fn create_epoch_member(
+        &self,
+        m: &labyrinth::records::EpochMember,
+    ) -> labyrinth::Result<()> {
+        if self.fail_member_precommit.swap(false, Ordering::SeqCst) {
+            return Err(Error::NotFound("epoch"));
+        }
+        self.inner.create_epoch_member(m).await?;
+        if self.lose_member_reply.swap(false, Ordering::SeqCst) {
+            return Err(Error::Backend(
+                "lost member reply on sequential store".into(),
+            ));
+        }
+        Ok(())
+    }
+    async fn list_epoch_members(
+        &self,
+        s: u64,
+    ) -> labyrinth::Result<Vec<labyrinth::records::EpochMember>> {
+        self.inner.list_epoch_members(s).await
+    }
+    async fn create_virtual_device(
+        &self,
+        v: &labyrinth::records::VirtualDevice,
+    ) -> labyrinth::Result<()> {
+        self.inner.create_virtual_device(v).await
+    }
+    // Deliberately inherit default sequential `create_recovery_bundle`!
+    async fn get_virtual_device(
+        &self,
+        id: &[u8; 16],
+    ) -> labyrinth::Result<Option<labyrinth::records::VirtualDevice>> {
+        self.inner.get_virtual_device(id).await
+    }
+    async fn list_virtual_devices(
+        &self,
+    ) -> labyrinth::Result<Vec<labyrinth::records::VirtualDevice>> {
+        self.inner.list_virtual_devices().await
+    }
+    async fn touch_virtual_device(&self, id: &[u8; 16]) -> labyrinth::Result<()> {
+        self.inner.touch_virtual_device(id).await
+    }
+    async fn delete_virtual_device(&self, id: &[u8; 16]) -> labyrinth::Result<()> {
+        self.inner.delete_virtual_device(id).await
+    }
+    async fn append_owner_batch(
+        &self,
+        b: &labyrinth::records::OwnerBatch,
+    ) -> labyrinth::Result<String> {
+        self.inner.append_owner_batch(b).await
+    }
+    async fn list_owner_batches(
+        &self,
+        t: &str,
+        r: TimeRange,
+    ) -> labyrinth::Result<Vec<labyrinth::store::Stored<labyrinth::records::OwnerBatch>>> {
+        self.inner.list_owner_batches(t, r).await
+    }
+    async fn publish_mailbox_keys(&self, r: &MailboxKeysRecord) -> labyrinth::Result<()> {
+        self.inner.publish_mailbox_keys(r).await
+    }
+    async fn delete_squatted_epoch(&self, seq: u64) -> labyrinth::Result<()> {
+        self.inner.delete_squatted_epoch(seq).await
+    }
+    async fn get_read_state(
+        &self,
+        conversation_id: &str,
+    ) -> labyrinth::Result<Option<(labyrinth::records::ReadStateRecord, Option<String>)>> {
+        self.inner.get_read_state(conversation_id).await
+    }
+    async fn put_read_state(
+        &self,
+        conversation_id: &str,
+        record: &labyrinth::records::ReadStateRecord,
+        expected_cid: Option<&str>,
+    ) -> labyrinth::Result<String> {
+        self.inner
+            .put_read_state(conversation_id, record, expected_cid)
+            .await
+    }
+    async fn list_read_states(
+        &self,
+    ) -> labyrinth::Result<Vec<(String, labyrinth::records::ReadStateRecord, Option<String>)>> {
+        self.inner.list_read_states().await
+    }
+    async fn get_circle_owner_state(
+        &self,
+        circle_id: &str,
+    ) -> labyrinth::Result<Option<(labyrinth::records::CircleOwnerStateRecord, Option<String>)>>
+    {
+        self.inner.get_circle_owner_state(circle_id).await
+    }
+    async fn put_circle_owner_state(
+        &self,
+        circle_id: &str,
+        record: &labyrinth::records::CircleOwnerStateRecord,
+        expected_cid: Option<&str>,
+    ) -> labyrinth::Result<String> {
+        self.inner
+            .put_circle_owner_state(circle_id, record, expected_cid)
+            .await
+    }
+    async fn list_circle_owner_states(
+        &self,
+    ) -> labyrinth::Result<
+        Vec<(
+            String,
+            labyrinth::records::CircleOwnerStateRecord,
+            Option<String>,
+        )>,
+    > {
+        self.inner.list_circle_owner_states().await
+    }
+}
+
+#[test]
+fn sequential_bundle_write_unknown_member_outcome_preserves_bundle_and_keeps_handles_usable() {
+    let net = MemoryBackend::new();
+    let clock = TestClock::default();
+    let seq_mb = SequentialMailbox::new(net.mailbox(A));
+    net.register_chat_device(A, tpub(1));
+    let mut phone = block_on(Labyrinth::initialize(
+        A,
+        Box::new(signer(1)),
+        backends_with(&net, &clock, A, Box::new(seq_mb.clone()), vec![]),
+    ))
+    .unwrap();
+    let saved = phone.export_state().unwrap();
+    let mut other = block_on(Labyrinth::from_state(
+        &saved,
+        A,
+        Box::new(signer(1)),
+        backends(&net, &clock, A),
+    ))
+    .unwrap();
+
+    // Definite pre-publication failure on a sequential backend cleans up the bundle.
+    seq_mb.fail_member_precommit.store(true, Ordering::SeqCst);
+    let err = block_on(phone.create_recovery_code(Mechanism::Keychain)).unwrap_err();
+    assert!(matches!(err, Error::NotFound("epoch")));
+    assert_eq!(
+        block_on(net.mailbox(A).list_virtual_devices())
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // Unknown outcome after `create_epoch_member` committed on a sequential backend must
+    // preserve the bundle (no rollback that leaves member without bundle -> `MemberTampered`).
+    seq_mb.lose_member_reply.store(true, Ordering::SeqCst);
+    let err = block_on(phone.create_recovery_code(Mechanism::Keychain)).unwrap_err();
+    assert!(matches!(err, Error::Backend(_)));
+    assert_eq!(
+        block_on(net.mailbox(A).list_virtual_devices())
+            .unwrap()
+            .len(),
+        1
+    );
+    block_on(other.sync_epochs()).unwrap();
+    block_on(other.rotate_epoch()).unwrap();
+    block_on(phone.sync_epochs()).unwrap();
+    assert_eq!(phone.latest_epoch(), other.latest_epoch());
+}
+
+/// Mailbox wrapper that invokes a one-shot callback right before `create_epoch`
+/// so a concurrent sibling revocation commits epoch `E+1` first, forcing a conflict.
+struct PendingConcurrentRevoke {
+    net: MemoryBackend,
+    clock: TestClock,
+    revoker: Labyrinth,
+    target_key: labyrinth::sign::XVerifyingKey,
+    target_transport_seed: u8,
+}
+
+struct ConflictRevokeMailbox {
+    inner: labyrinth::store::memory::MemoryMailbox,
+    before_create_epoch: Arc<Mutex<Option<PendingConcurrentRevoke>>>,
+}
+
+#[async_trait::async_trait]
+impl MailboxStore for ConflictRevokeMailbox {
+    fn owner(&self) -> &str {
+        self.inner.owner()
+    }
+    async fn create_device(&self, d: &labyrinth::records::Device) -> labyrinth::Result<()> {
+        self.inner.create_device(d).await
+    }
+    async fn set_device_revoked(
+        &self,
+        k: &labyrinth::sign::XVerifyingKey,
+        at: &str,
+    ) -> labyrinth::Result<()> {
+        self.inner.set_device_revoked(k, at).await
+    }
+    async fn set_device_revocation(
+        &self,
+        k: &labyrinth::sign::XVerifyingKey,
+        at: &str,
+        rev: &labyrinth::records::DeviceRevocationDef,
+    ) -> labyrinth::Result<()> {
+        self.inner.set_device_revocation(k, at, rev).await
+    }
+    async fn get_device(
+        &self,
+        k: &labyrinth::sign::XVerifyingKey,
+    ) -> labyrinth::Result<Option<labyrinth::records::Device>> {
+        self.inner.get_device(k).await
+    }
+    async fn list_devices(&self) -> labyrinth::Result<Vec<labyrinth::records::Device>> {
+        self.inner.list_devices().await
+    }
+    async fn create_epoch(
+        &self,
+        e: &labyrinth::records::Epoch,
+        m: &[labyrinth::records::EpochMember],
+    ) -> labyrinth::Result<String> {
+        let pending = self.before_create_epoch.lock().unwrap().take();
+        if let Some(mut action) = pending {
+            action.net.remove_chat_device(
+                A,
+                tpub(action.target_transport_seed),
+                action.clock.now_ms() + 1,
+            );
+            action.clock.advance(5);
+            action.revoker.revoke_device(&action.target_key).await?;
+        }
+        self.inner.create_epoch(e, m).await
+    }
+    async fn atomic_enroll(
+        &self,
+        bundle: &labyrinth::store::AtomicEnrollBundle,
+    ) -> labyrinth::Result<String> {
+        self.inner.atomic_enroll(bundle).await
+    }
+    async fn get_epoch(
+        &self,
+        s: u64,
+    ) -> labyrinth::Result<Option<labyrinth::store::Stored<labyrinth::records::Epoch>>> {
+        self.inner.get_epoch(s).await
+    }
+    async fn list_epochs(
+        &self,
+    ) -> labyrinth::Result<Vec<labyrinth::store::Stored<labyrinth::records::Epoch>>> {
+        self.inner.list_epochs().await
+    }
+    async fn create_epoch_member(
+        &self,
+        m: &labyrinth::records::EpochMember,
+    ) -> labyrinth::Result<()> {
+        self.inner.create_epoch_member(m).await
+    }
+    async fn list_epoch_members(
+        &self,
+        s: u64,
+    ) -> labyrinth::Result<Vec<labyrinth::records::EpochMember>> {
+        self.inner.list_epoch_members(s).await
+    }
+    async fn create_virtual_device(
+        &self,
+        v: &labyrinth::records::VirtualDevice,
+    ) -> labyrinth::Result<()> {
+        self.inner.create_virtual_device(v).await
+    }
+    async fn get_virtual_device(
+        &self,
+        id: &[u8; 16],
+    ) -> labyrinth::Result<Option<labyrinth::records::VirtualDevice>> {
+        self.inner.get_virtual_device(id).await
+    }
+    async fn list_virtual_devices(
+        &self,
+    ) -> labyrinth::Result<Vec<labyrinth::records::VirtualDevice>> {
+        self.inner.list_virtual_devices().await
+    }
+    async fn touch_virtual_device(&self, id: &[u8; 16]) -> labyrinth::Result<()> {
+        self.inner.touch_virtual_device(id).await
+    }
+    async fn delete_virtual_device(&self, id: &[u8; 16]) -> labyrinth::Result<()> {
+        self.inner.delete_virtual_device(id).await
+    }
+    async fn append_owner_batch(
+        &self,
+        b: &labyrinth::records::OwnerBatch,
+    ) -> labyrinth::Result<String> {
+        self.inner.append_owner_batch(b).await
+    }
+    async fn list_owner_batches(
+        &self,
+        t: &str,
+        r: TimeRange,
+    ) -> labyrinth::Result<Vec<labyrinth::store::Stored<labyrinth::records::OwnerBatch>>> {
+        self.inner.list_owner_batches(t, r).await
+    }
+    async fn publish_mailbox_keys(&self, r: &MailboxKeysRecord) -> labyrinth::Result<()> {
+        self.inner.publish_mailbox_keys(r).await
+    }
+    async fn delete_squatted_epoch(&self, seq: u64) -> labyrinth::Result<()> {
+        self.inner.delete_squatted_epoch(seq).await
+    }
+    async fn get_read_state(
+        &self,
+        conversation_id: &str,
+    ) -> labyrinth::Result<Option<(labyrinth::records::ReadStateRecord, Option<String>)>> {
+        self.inner.get_read_state(conversation_id).await
+    }
+    async fn put_read_state(
+        &self,
+        conversation_id: &str,
+        record: &labyrinth::records::ReadStateRecord,
+        expected_cid: Option<&str>,
+    ) -> labyrinth::Result<String> {
+        self.inner
+            .put_read_state(conversation_id, record, expected_cid)
+            .await
+    }
+    async fn list_read_states(
+        &self,
+    ) -> labyrinth::Result<Vec<(String, labyrinth::records::ReadStateRecord, Option<String>)>> {
+        self.inner.list_read_states().await
+    }
+    async fn get_circle_owner_state(
+        &self,
+        circle_id: &str,
+    ) -> labyrinth::Result<Option<(labyrinth::records::CircleOwnerStateRecord, Option<String>)>>
+    {
+        self.inner.get_circle_owner_state(circle_id).await
+    }
+    async fn put_circle_owner_state(
+        &self,
+        circle_id: &str,
+        record: &labyrinth::records::CircleOwnerStateRecord,
+        expected_cid: Option<&str>,
+    ) -> labyrinth::Result<String> {
+        self.inner
+            .put_circle_owner_state(circle_id, record, expected_cid)
+            .await
+    }
+    async fn list_circle_owner_states(
+        &self,
+    ) -> labyrinth::Result<
+        Vec<(
+            String,
+            labyrinth::records::CircleOwnerStateRecord,
+            Option<String>,
+        )>,
+    > {
+        self.inner.list_circle_owner_states().await
+    }
+}
+
+#[test]
+fn code_setup_conflict_honors_concurrent_sibling_and_self_revocation() {
+    // Part 1: Concurrent revocation of a third device C wins epoch E+1. Handle A's
+    // code setup conflicts, re-reads E+1, honors C's revocation in E+2 (never re-adds C),
+    // and returns a working recovery code.
+    let net = MemoryBackend::new();
+    let clock = TestClock::default();
+    let shares = CappedShareStore::new(A, false);
+    let mut phone = init(&net, &clock, A, 1);
+    let mut laptop = sibling(&net, &clock, &mut phone, 2);
+    let tablet = sibling(&net, &clock, &mut phone, 3);
+    let tablet_key = tablet.device_public().device_key_pub;
+    block_on(phone.sync_epochs()).unwrap();
+    block_on(laptop.sync_epochs()).unwrap();
+    let saved_phone = phone.export_state().unwrap();
+
+    let hook_slot = Arc::new(Mutex::new(Some(PendingConcurrentRevoke {
+        net: net.clone(),
+        clock: clock.clone(),
+        revoker: laptop,
+        target_key: tablet_key,
+        target_transport_seed: 3,
+    })));
+    let conflict_mb = ConflictRevokeMailbox {
+        inner: net.mailbox(A),
+        before_create_epoch: hook_slot,
+    };
+    let mut phone_racer = block_on(Labyrinth::from_state(
+        &saved_phone,
+        A,
+        Box::new(signer(1)),
+        backends_with(&net, &clock, A, Box::new(conflict_mb), vec![]),
+    ))
+    .unwrap();
+    phone_racer.set_recovery_shares(Some(RecoveryShares::read_write(Box::new(shares.clone()))));
+
+    let before_epoch = phone_racer.latest_epoch();
+    let setup = block_on(phone_racer.create_recovery_code(Mechanism::Code)).unwrap();
+    assert_eq!(phone_racer.latest_epoch(), before_epoch + 2);
+    assert_eq!(shares.count(), 1);
+    let members = block_on(
+        net.mailbox(A)
+            .list_epoch_members(phone_racer.latest_epoch()),
+    )
+    .unwrap();
+    assert!(
+        !members
+            .iter()
+            .any(|m| m.device_key_pubkey.0.as_slice() == tablet_key.0.as_slice()),
+        "concurrently revoked device must never be re-added after code-setup conflict retry"
+    );
+    net.register_chat_device(A, tpub(9));
+    block_on(Labyrinth::restore_with_recovery_code_shared(
+        A,
+        setup.code.as_str(),
+        Box::new(signer(9)),
+        backends(&net, &clock, A),
+        Some(RecoveryShares::read_write(Box::new(shares.clone()))),
+    ))
+    .expect("recovered code after conflict retry must restore cleanly");
+
+    // Part 2: Concurrent revocation of handle A itself wins E+1. Handle A's code setup
+    // conflicts, re-reads E+1, honors its own revocation, fails without releasing a code,
+    // and leaves its uncommitted share rolled back.
+    let net2 = MemoryBackend::new();
+    let clock2 = TestClock::default();
+    let shares2 = CappedShareStore::new(A, false);
+    let mut phone2 = init(&net2, &clock2, A, 1);
+    let mut laptop2 = sibling(&net2, &clock2, &mut phone2, 2);
+    let phone2_key = phone2.device_public().device_key_pub;
+    block_on(phone2.sync_epochs()).unwrap();
+    block_on(laptop2.sync_epochs()).unwrap();
+    let saved_phone2 = phone2.export_state().unwrap();
+
+    let hook_slot2 = Arc::new(Mutex::new(Some(PendingConcurrentRevoke {
+        net: net2.clone(),
+        clock: clock2.clone(),
+        revoker: laptop2,
+        target_key: phone2_key,
+        target_transport_seed: 1,
+    })));
+    let conflict_mb2 = ConflictRevokeMailbox {
+        inner: net2.mailbox(A),
+        before_create_epoch: hook_slot2,
+    };
+    let mut phone2_racer = block_on(Labyrinth::from_state(
+        &saved_phone2,
+        A,
+        Box::new(signer(1)),
+        backends_with(&net2, &clock2, A, Box::new(conflict_mb2), vec![]),
+    ))
+    .unwrap();
+    phone2_racer.set_recovery_shares(Some(RecoveryShares::read_write(Box::new(shares2.clone()))));
+
+    let err = block_on(phone2_racer.create_recovery_code(Mechanism::Code)).unwrap_err();
+    assert!(
+        matches!(err, Error::NotEpochMember | Error::Unattested),
+        "expected self-revocation refusal after conflict, got {err:?}"
+    );
+    assert_eq!(shares2.count(), 0);
+}
+
+#[test]
+fn passkey_failed_post_commit_share_read_preserves_method_and_keeps_handles_usable() {
+    let mut t = two_handles();
+    let other_slot = Arc::new(Mutex::new(None));
+    let other = t.other.take().unwrap();
+    // Pre-commit share check is read #1; post-commit share check is read #2.
+    t.hook(2, Interrupt::SyncThenFail(other, other_slot.clone()));
+
+    let err = block_on(
+        t.phone
+            .create_passkey_recovery(&[61; 32], b"pk-post-commit"),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::Backend(_)));
+
+    assert_eq!(t.shares.count(), 1);
+    assert_eq!(
+        block_on(t.net.mailbox(A).list_virtual_devices())
+            .unwrap()
+            .len(),
+        1
+    );
+    let mut other = other_slot.lock().unwrap().take().unwrap();
+    block_on(other.sync_epochs()).unwrap();
+    assert_eq!(other.latest_epoch(), t.phone.latest_epoch());
+    assert_eq!(block_on(other.reconcile_recovery_shares()).unwrap(), 0);
+    assert_eq!(t.shares.count(), 1);
+    assert!(t.journal.staged_recovery_shares().unwrap().is_empty());
 }

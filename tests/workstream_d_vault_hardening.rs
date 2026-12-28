@@ -1517,7 +1517,8 @@ fn shredded_owner_items_route_to_shredded_while_tampered_and_not_recipient_stay_
         "at:space/{ALICE_DID}/blue.catbird.partridge.mailbox/self"
     ))
     .unwrap();
-    let mb_writer = SpaceMailboxStore::new(host.client(ALICE_DID), mb_space, ALICE_DID.to_owned());
+    let mb_writer = SpaceMailboxStore::new(host.client(ALICE_DID), mb_space, ALICE_DID.to_owned())
+        .with_clock(Arc::new(|| 1_791_181_740_000));
     let ggm_batch = labyrinth::records::OwnerBatch::from_messages(
         &[ggm_live, ggm_punctured, ggm_tampered, ggm_missing_bucket],
         datetime_from_ms(1_791_181_740_000),

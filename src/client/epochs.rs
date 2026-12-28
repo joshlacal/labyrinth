@@ -2546,7 +2546,9 @@ impl Labyrinth {
 
     /// Atomically stage a new V3 `Mechanism::Code` virtual device and its
     /// custodian share inside a single epoch rotation (`E -> E + 1`) so an
-    /// in-flight rotation cannot drop the returned code.
+    /// in-flight rotation cannot drop the returned code. On conflict, re-reads
+    /// the winning epoch (honoring any concurrent revocations) before retrying
+    /// with fresh virtual device keys and share material.
     pub(super) async fn stage_code_in_rotation(&mut self) -> Result<RecoverySetup> {
         if self.outbox.values().any(|items| !items.is_empty())
             || self.owner_outbox.values().any(|items| !items.is_empty())
@@ -2556,36 +2558,44 @@ impl Labyrinth {
         self.flush_cache.clear();
         self.sync_epochs().await?;
         let default_plan = RecoveryRekeyPlan::default();
-        let exclude = self.all_revoked_keys();
-        match self
-            .rotate_inner(
-                &exclude,
-                None,
-                false,
-                None,
-                &default_plan,
-                Some(StagedNewRecovery::Code),
-            )
-            .await
-        {
-            Ok((_, None, Some(setup))) => {
-                self.last_unanchored_rotation = None;
-                Ok(setup)
+        for _ in 0..ROTATE_ATTEMPTS {
+            let exclude = self.all_revoked_keys();
+            match self
+                .rotate_inner(
+                    &exclude,
+                    None,
+                    false,
+                    None,
+                    &default_plan,
+                    Some(StagedNewRecovery::Code),
+                )
+                .await
+            {
+                Err(Error::Conflict) => {
+                    self.sync_epochs_to_finish_revocations().await?;
+                }
+                Ok((_, None, Some(setup))) => {
+                    self.last_unanchored_rotation = None;
+                    return Ok(setup);
+                }
+                Ok((_, None, None)) => {
+                    return Err(Error::Malformed(
+                        "staged recovery code setup missing from rotation",
+                    ));
+                }
+                Ok((report, Some(err), _)) => {
+                    let seq = report.new_epoch;
+                    self.last_unanchored_rotation = Some(report.clone());
+                    return Err(Error::EpochUnanchored {
+                        seq,
+                        reason: err.to_string(),
+                        report: Box::new(report),
+                    });
+                }
+                Err(error) => return Err(error),
             }
-            Ok((_, None, None)) => Err(Error::Malformed(
-                "staged recovery code setup missing from rotation",
-            )),
-            Ok((report, Some(err), _)) => {
-                let seq = report.new_epoch;
-                self.last_unanchored_rotation = Some(report.clone());
-                Err(Error::EpochUnanchored {
-                    seq,
-                    reason: err.to_string(),
-                    report: Box::new(report),
-                })
-            }
-            Err(error) => Err(error),
         }
+        Err(Error::Conflict)
     }
 
     /// **Explicit user-triggered Hard Shred Compaction Cut** (`Workstream D §2`).
@@ -3032,6 +3042,15 @@ impl Labyrinth {
             return Err(Error::Malformed("rotation would re-admit a revoked device"));
         }
 
+        struct PostCommitRecoveryCheck {
+            vdevice_id: [u8; 16],
+            device_key_pub: XVerifyingKey,
+            expected_record: crate::virtual_device::VirtualDeviceRecord,
+            expected_wrap: Option<PasskeyWrap>,
+            code: RecoveryCode,
+            share_check: Option<(Zeroizing<[u8; 32]>, crate::recovery_share::RecoveryShare)>,
+        }
+
         // Stage every replacement / new passkey bundle and verify each newly
         // stored V3 share with `get_share` readback BEFORE committing the epoch.
         let mut staged_bundles: Vec<[u8; 16]> = Vec::new();
@@ -3039,11 +3058,7 @@ impl Labyrinth {
         let mut committed_rekeyed: Vec<RekeyedRecovery> = Vec::new();
         let mut committed_passkey_setup: Option<RecoverySetup> = None;
         let mut committed_code_setup: Option<RecoverySetup> = None;
-        let mut post_commit_share_check: Option<(
-            [u8; 16],
-            Zeroizing<[u8; 32]>,
-            crate::recovery_share::RecoveryShare,
-        )> = None;
+        let mut post_commit_check: Option<PostCommitRecoveryCheck> = None;
 
         for staged in staged_replacements {
             let vrec = match virtual_device::seal_virtual_device_with_options(
@@ -3180,19 +3195,29 @@ impl Labyrinth {
                 return Err(err);
             }
 
-            if staged.replaced_vdevice_id.is_none()
-                && staged.mechanism == Mechanism::Code
-                && let Some(share) = staged.share
-            {
-                let d = match staged.code.derive_v3(&self.did) {
-                    Ok(d) => d,
-                    Err(err) => {
-                        self.rollback_staged_recovery(&staged_bundles, &staged_shares)
-                            .await;
-                        return Err(err);
+            if staged.replaced_vdevice_id.is_none() {
+                let share_check = match staged.share {
+                    Some(share) => {
+                        let d = match staged.code.derive_v3(&self.did) {
+                            Ok(d) => d,
+                            Err(err) => {
+                                self.rollback_staged_recovery(&staged_bundles, &staged_shares)
+                                    .await;
+                                return Err(err);
+                            }
+                        };
+                        Some((d.fetch_token, share))
                     }
+                    None => None,
                 };
-                post_commit_share_check = Some((d.vdevice_id, d.fetch_token, share));
+                post_commit_check = Some(PostCommitRecoveryCheck {
+                    vdevice_id: vrec.vdevice_id,
+                    device_key_pub: vrec.public.device_key_pub,
+                    expected_record: vrec.clone(),
+                    expected_wrap: wrap,
+                    code: staged.code.clone(),
+                    share_check,
+                });
             }
 
             let setup = RecoverySetup {
@@ -3238,7 +3263,10 @@ impl Labyrinth {
                 return Err(err);
             }
         };
-        let deferred_retire_vid = post_commit_share_check.as_ref().map(|(vid, _, _)| *vid);
+        let deferred_retire_vid = post_commit_check
+            .as_ref()
+            .filter(|check| check.share_check.is_some())
+            .map(|check| check.vdevice_id);
         for vid in &staged_shares {
             if deferred_retire_vid == Some(*vid) {
                 continue;
@@ -3300,20 +3328,64 @@ impl Labyrinth {
             .or_else(|| committed_rekeyed.first())
             .map(|r| r.setup.clone());
         let unfinished = self.retry_pending_directory_publication().await.err();
-        if let Some((vid, fetch_token, expected_share)) = post_commit_share_check {
-            // Confirm the share is still held before handing out the code. The
-            // epoch and virtual device are already published, so a verification
-            // failure must NEVER roll back the bundle or share: leave the
-            // staged entry tracked for reconciliation and return no code.
-            let shares = self
-                .shares
-                .as_ref()
-                .ok_or(Error::RecoveryShareUnavailable)?;
-            match shares.store.get_share(&vid, &fetch_token).await? {
-                Some(got) if got == expected_share => {
-                    let _ = self.retire_staged_share(vid);
+        if let Some(check) = post_commit_check {
+            // Confirm the winning membership, bundle, and share are still held
+            // before handing out a recovery code. The epoch and virtual device
+            // are already published, so a verification failure must NEVER roll
+            // back the bundle or share: leave any staged share tracked for
+            // reconciliation and return no code.
+            let persisted_member = self
+                .b
+                .mailbox
+                .get_epoch_member(new_seq, &check.device_key_pub)
+                .await?
+                .ok_or(Error::NotFound("persisted recovery member"))?
+                .to_record()?;
+            let committed_epoch = self.epoch_secret(new_seq).await?;
+            verify_member(&committed_epoch, &persisted_member, true)?;
+            let expected_member = new
+                .members
+                .iter()
+                .find(|m| m.device_key_pub == check.device_key_pub)
+                .ok_or(Error::Malformed(
+                    "staged recovery member missing from committed epoch",
+                ))?;
+            if &persisted_member != expected_member {
+                return Err(Error::Conflict);
+            }
+            let persisted_bundle = self
+                .b
+                .mailbox
+                .get_virtual_device(&check.vdevice_id)
+                .await?
+                .ok_or(Error::NotFound("persisted recovery bundle"))?;
+            let (persisted_record, persisted_wrap) =
+                persisted_bundle.to_bundle_for_did(&self.did)?;
+            let expected_share_ref = check.share_check.as_ref().map(|(_, s)| s);
+            let _ = virtual_device::open_with_share(
+                &persisted_record,
+                &check.code,
+                expected_share_ref,
+                &self.did,
+            )?;
+            if persisted_record != check.expected_record || persisted_wrap != check.expected_wrap {
+                return Err(Error::Conflict);
+            }
+            if let Some((fetch_token, expected_share)) = check.share_check {
+                let shares = self
+                    .shares
+                    .as_ref()
+                    .ok_or(Error::RecoveryShareUnavailable)?;
+                match shares
+                    .store
+                    .get_share(&check.vdevice_id, &fetch_token)
+                    .await?
+                {
+                    Some(got) if got == expected_share => {
+                        let _ = self.retire_staged_share(check.vdevice_id);
+                    }
+                    _ => return Err(Error::RecoveryShareUnavailable),
                 }
-                _ => return Err(Error::RecoveryShareUnavailable),
             }
         }
         let excluded = audit
