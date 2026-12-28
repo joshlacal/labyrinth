@@ -776,11 +776,19 @@ fn require_own_account(caller: &str, stated: Option<&str>) -> Result<()> {
     }
 }
 
-/// `GET /health`: 200 while the database answers, 503 otherwise.
+/// `GET /health`: 200 while stored data can be read, 503 otherwise.
+///
+/// The probe reads a table, because SQLite answers a bare `SELECT 1` without touching the file.
 async fn health(State(state): State<Arc<WitnessState>>) -> Response {
     let probe = state
         .db
-        .read(|conn| Ok(conn.query_row("SELECT 1", [], |row| row.get::<_, i64>(0))?))
+        .read(|conn| {
+            Ok(
+                conn.query_row("SELECT EXISTS (SELECT 1 FROM epoch_heads)", [], |row| {
+                    row.get::<_, bool>(0)
+                })?,
+            )
+        })
         .await;
     match probe {
         Ok(_) => Json(json!({ "status": "ok" })).into_response(),

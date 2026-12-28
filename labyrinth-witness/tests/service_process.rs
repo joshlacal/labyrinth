@@ -37,22 +37,28 @@ fn service(dir: &Path) -> Command {
     command
 }
 
+/// Start the binary and wait for the line that names its listening address.
+fn start(dir: &Path) -> (Process, String) {
+    let mut process = Process(
+        service(dir)
+            .env("LABYRINTH_WITNESS_DB", dir.join("service.db"))
+            .spawn()
+            .unwrap(),
+    );
+    let addr = BufReader::new(process.0.stdout.take().unwrap())
+        .lines()
+        .map(|line| line.unwrap())
+        .find_map(|line| Some(line.split("addr=").nth(1)?.trim().to_owned()))
+        .expect("the service exited before it listened");
+    (process, addr)
+}
+
 #[tokio::test]
 async fn healthy_until_sigterm_and_same_did_document_after_restart() {
     let dir = tempfile::tempdir().unwrap();
     let mut documents = Vec::new();
     for _ in 0..2 {
-        let mut process = Process(
-            service(dir.path())
-                .env("LABYRINTH_WITNESS_DB", dir.path().join("service.db"))
-                .spawn()
-                .unwrap(),
-        );
-        let addr = BufReader::new(process.0.stdout.take().unwrap())
-            .lines()
-            .map(|line| line.unwrap())
-            .find_map(|line| Some(line.split("addr=").nth(1)?.trim().to_owned()))
-            .expect("the service exited before it listened");
+        let (mut process, addr) = start(dir.path());
 
         let health = reqwest::get(format!("http://{addr}/health")).await.unwrap();
         assert_eq!(health.status(), 200);
@@ -95,4 +101,16 @@ fn refuses_to_start_without_a_database_setting() {
         let message = String::from_utf8_lossy(&output.stderr);
         assert!(message.contains("LABYRINTH_WITNESS_DB"), "{message}");
     }
+}
+
+#[tokio::test]
+async fn unhealthy_when_stored_data_cannot_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_process, addr) = start(dir.path());
+    rusqlite::Connection::open(dir.path().join("service.db"))
+        .unwrap()
+        .execute_batch("DROP TABLE epoch_heads")
+        .unwrap();
+    let health = reqwest::get(format!("http://{addr}/health")).await.unwrap();
+    assert_eq!(health.status(), 503);
 }
