@@ -6,7 +6,7 @@ FROM rust:1.97.1-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019b
 WORKDIR /build/labyrinth
 
 COPY --from=petrel --exclude=target / /build/Petrel/rust
-COPY --from=catbird-atproto --exclude=target / /build/catbird-atproto
+COPY --from=catbird-atproto --exclude=target --exclude=catbird-atproto / /build/catbird-atproto
 
 COPY . .
 
