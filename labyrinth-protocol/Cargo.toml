@@ -8,6 +8,7 @@ description = "Zero-secrets Partridge (Labyrinth) protocol verification & hybrid
 
 [dependencies]
 aes-gcm = "0.11"
+base64 = "0.22"
 curve25519-dalek = { version = "4", default-features = false, features = ["alloc", "precomputed-tables", "zeroize"] }
 ed25519-dalek = { version = "2", default-features = false, features = ["alloc", "zeroize"] }
 getrandom = "0.4"
@@ -17,7 +18,6 @@ hmac = "0.12"
 ml-kem = { version = "0.3", features = ["zeroize", "hazmat"] }
 p256 = { version = "0.13", features = ["ecdsa"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 sha2 = "0.10"
 subtle = "2.6"
 thiserror = "2"
@@ -29,5 +29,6 @@ getrandom = { version = "0.4", features = ["wasm_js"] }
 getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
 
 [dev-dependencies]
+serde_json = "1"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 rand_core = "0.6"

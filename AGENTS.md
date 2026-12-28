@@ -5,7 +5,7 @@ Engineering and coding-agent guidelines for the `labyrinth` workspace.
 ## Naming & Wire Namespace Contract
 
 - **Repository & Cargo packages:** Currently named **`labyrinth`** (`labyrinth`, `labyrinth-protocol`, `labyrinth-service-auth`, `labyrinth-witness`, `labyrinth-recovery`). A coordinated crate and repository rename to **`partridge`** is planned; do **not** rename Cargo package names in isolation without updating sibling path dependencies in `catbird-mls`, `catbird-mls-web`, `CatbirdMLSCore` (`apple-artifact-manifest.py` / `rebuild-ffi.sh`), `catmos`, and CI workflows.
-- **Wire & Lexicon namespace:** Already cut over on `main` (`partridge-cutover-20261214`, PR `#30`) to **`blue.catbird.partridge.*`** under `lexicons/blue/catbird/partridge/`. Never introduce new `blue.catbird.labyrinth.*` NSIDs, Space URIs, or XRPC endpoints.
+- **Wire & Lexicon namespace:** Already cut over on `main` (`partridge-cutover-20261214`, PR `#30`) to **`blue.catbird.partridge.*`** defined in `../PetrelCatbird/lexicons/blue/catbird/partridge/`. Never introduce new `blue.catbird.labyrinth.*` NSIDs, Space URIs, or XRPC endpoints.
 
 ## Workspace Crates & Safety Rules
 

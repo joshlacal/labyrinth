@@ -28,6 +28,21 @@ fn parse_env_usize(name: &str, default: usize) -> Result<usize, Box<dyn std::err
     }
 }
 
+/// Resolve on SIGTERM, which service managers and `docker stop` send, or on Ctrl-C.
+async fn shutdown_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            _ = terminate.recv() => Ok(()),
+            interrupted = tokio::signal::ctrl_c() => interrupted,
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -44,7 +59,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let service_endpoint = std::env::var("LABYRINTH_RECOVERY_PUBLIC_ENDPOINT").ok();
     let db_path = std::env::var("LABYRINTH_RECOVERY_DB")
         .ok()
-        .map(PathBuf::from);
+        .filter(|path| !path.trim().is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            RecoveryError::Config(
+                "missing LABYRINTH_RECOVERY_DB (set :memory: for a throwaway run)".into(),
+            )
+        })?;
     let tombstone_path = PathBuf::from(
         std::env::var("LABYRINTH_RECOVERY_TOMBSTONE_FILE")
             .unwrap_or_else(|_| "./labyrinth-recovery-tombstones.log".to_owned()),
@@ -79,7 +100,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = RecoveryState::open(RecoveryConfig {
         service_did,
         service_endpoint,
-        db_path,
+        db_path: Some(db_path),
         tombstone_path,
         ed_signing_seed,
         kem_secret,
@@ -101,7 +122,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         addr = %server.addr(),
         "labyrinth-recovery listening"
     );
-    tokio::signal::ctrl_c().await?;
+    shutdown_signal().await?;
     server.shutdown().await;
     Ok(())
 }
