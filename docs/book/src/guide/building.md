@@ -43,7 +43,7 @@ cargo fmt --check
 The suite includes:
 
 - vectors for `AES-256-DNDK-GCM`, `CPace`, and v2/v3 recovery codes (`tests/dndk_gcm.rs`, `tests/cpace_vectors.rs`, `tests/recovery_code_vectors.rs`, `tests/recovery_code_v3.rs`, `tests/check_recovery_code_v3_vectors.py`);
-- a lexicon validator checking every emitted record against `lexicons/blue/catbird/partridge/` (`tests/lexicon_records.rs`);
+- a lexicon validator checking every emitted record against `../PetrelCatbird/lexicons/blue/catbird/partridge/` (`tests/lexicon_records.rs`; set `PARTRIDGE_LEXICON_DIR` to use another copy);
 - Workstream D (`0xFF02`, v6 MLS-bound AAD, GGM `VaultKeyTable` Hard Shred), control-seq markers, Partridge cutover, and 5-plane decoupling tests (`tests/workstream_d_vault_hardening.rs`, `tests/control_seq_markers.rs`, `tests/partridge_hardening.rs`, `tests/decoupling_core.rs`);
 - `CircleOwnerState` CRDT state-machine, mixed-version, mutation-killer, and Quint ITF replay suites (`tests/proptest_owner_state_machine.rs`, `tests/mixed_version_owner_state_proptest.rs`, `tests/mutants_owner_state_killers.rs`, `tests/quint_itf_replay.rs`);
 - end-to-end memory and personal-Space lifecycles (`tests/e2e_memory.rs`, `tests/e2e_space.rs`), adversarial backend checks (`tests/mek_tamper.rs`, `tests/rotation_audit.rs`, `tests/fault_lines.rs`, `tests/space_read_authentication.rs`), and constant-time `dudect` / secret-hygiene gates (`tests/secret_hygiene_and_dudect.rs`).

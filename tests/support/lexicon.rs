@@ -6,10 +6,57 @@
 //! features our lexicons use.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use serde_json::Value;
+
+/// Environment variable overriding the canonical `PetrelCatbird` Partridge lexicon directory.
+pub const PARTRIDGE_LEXICON_DIR_ENV: &str = "PARTRIDGE_LEXICON_DIR";
+
+/// Resolve the canonical `blue.catbird.partridge.*` lexicon directory.
+///
+/// Honors `env_override` (from [`PARTRIDGE_LEXICON_DIR_ENV`]) when set and non-empty;
+/// otherwise defaults to `../PetrelCatbird/lexicons/blue/catbird/partridge` relative to
+/// `manifest_dir`.
+pub fn resolve_partridge_dir(
+    env_override: Option<&OsStr>,
+    manifest_dir: &Path,
+) -> Result<PathBuf, String> {
+    let (dir, from_env) = match env_override.filter(|v| !v.is_empty()) {
+        Some(v) => (PathBuf::from(v), true),
+        None => (
+            manifest_dir.join("../PetrelCatbird/lexicons/blue/catbird/partridge"),
+            false,
+        ),
+    };
+    if !dir.is_dir() {
+        return Err(if from_env {
+            format!(
+                "Partridge lexicon directory set via {PARTRIDGE_LEXICON_DIR_ENV} does not exist: {}. \
+                 Point {PARTRIDGE_LEXICON_DIR_ENV} at PetrelCatbird/lexicons/blue/catbird/partridge.",
+                dir.display()
+            )
+        } else {
+            format!(
+                "Canonical Partridge lexicon directory not found at {}. \
+                 Clone joshlacal/PetrelCatbird beside labyrinth or set {PARTRIDGE_LEXICON_DIR_ENV} \
+                 to PetrelCatbird/lexicons/blue/catbird/partridge.",
+                dir.display()
+            )
+        });
+    }
+    Ok(dir)
+}
+
+/// Resolve the canonical `PetrelCatbird` Partridge lexicon directory for this crate.
+pub fn canonical_partridge_dir() -> Result<PathBuf, String> {
+    resolve_partridge_dir(
+        std::env::var_os(PARTRIDGE_LEXICON_DIR_ENV).as_deref(),
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+    )
+}
 
 pub struct Lexicons {
     docs: HashMap<String, Value>,
@@ -18,6 +65,13 @@ pub struct Lexicons {
 type R = Result<(), String>;
 
 impl Lexicons {
+    /// Load the canonical `blue.catbird.partridge.*` lexicons from `PetrelCatbird`
+    /// (or [`PARTRIDGE_LEXICON_DIR_ENV`]).
+    pub fn load_partridge() -> Self {
+        let dir = canonical_partridge_dir().unwrap_or_else(|e| panic!("{e}"));
+        Self::load(&dir)
+    }
+
     pub fn load(dir: &Path) -> Self {
         let mut docs = HashMap::new();
         for e in std::fs::read_dir(dir).unwrap() {
