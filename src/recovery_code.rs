@@ -238,8 +238,28 @@ fn symbol_of(ch: u8) -> Option<u8> {
     if v >= 0 { Some(v as u8) } else { None }
 }
 
-fn is_separator(ch: u8) -> bool {
-    ch == b'-' || ch.is_ascii_whitespace()
+/// Returns `true` for formatting separators ignored in user-entered recovery
+/// codes and one-time pairing codes: Unicode whitespace, ASCII/Unicode dashes
+/// (hyphen, non-breaking hyphen, figure dash, en dash, em dash, horizontal bar,
+/// minus sign), and zero-width format characters.
+pub(crate) fn is_code_separator(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '-' | '\u{00AD}'
+                | '\u{200B}'
+                | '\u{200C}'
+                | '\u{200D}'
+                | '\u{2010}'
+                | '\u{2011}'
+                | '\u{2012}'
+                | '\u{2013}'
+                | '\u{2014}'
+                | '\u{2015}'
+                | '\u{2060}'
+                | '\u{2212}'
+                | '\u{FEFF}'
+        )
 }
 
 /// A recovery code (SPEC §6.1). Secret: zeroized on drop, redacted in
@@ -320,18 +340,23 @@ impl RecoveryCode {
 
     /// Parse a code exactly (no error correction).
     ///
-    /// Accepts upper or lower case, ignores spaces/whitespace and `-`, and
-    /// applies the homoglyph mapping. Rejects anything that isn't 40 alphabet
-    /// characters with identifier `0` and a valid ECC. A code that is
-    /// otherwise well formed but carries a version other than `2` or `3`
-    /// fails with [`Error::UnsupportedCodeVersion`]. To recover from typos,
-    /// use [`candidates`](Self::candidates).
+    /// Accepts upper or lower case, ignores Unicode whitespace, dashes, and
+    /// zero-width format characters, and applies the homoglyph mapping.
+    /// Rejects anything that isn't 40 alphabet characters with identifier `0`
+    /// and a valid ECC. A code that is otherwise well formed but carries a
+    /// version other than `2` or `3` fails with
+    /// [`Error::UnsupportedCodeVersion`]. To recover from typos, use
+    /// [`candidates`](Self::candidates).
     pub fn parse(input: &str) -> Result<Self> {
         let raw = Raw::parse(input)?;
-        if raw.erased != 0 {
-            return Err(Error::BadRecoveryCode);
+        let erased_count = raw.erased.count_ones() as usize;
+        if erased_count > MAX_CORRECTIONS {
+            return Err(Error::RecoveryCodeTooManyInvalidChars {
+                count: erased_count,
+                max: MAX_CORRECTIONS,
+            });
         }
-        if syndrome(&raw.word) != [0; 4] {
+        if !raw.identifier_ok || raw.erased != 0 || syndrome(&raw.word) != [0; 4] {
             return Err(Error::BadRecoveryCode);
         }
         let version = raw.version()?;
@@ -341,19 +366,23 @@ impl RecoveryCode {
     /// Every valid code within [`MAX_CORRECTIONS`] substitutions of `input`.
     ///
     /// The exact input comes first (if it is valid), then single, double and
-    /// triple corrections. Corrections never touch the version or identifier.
-    /// A character outside the alphabet (after homoglyph mapping) is treated
-    /// as a known erasure and counts toward the three.
+    /// triple corrections. A mistyped identifier at position 1 falls back to
+    /// canonical [`IDENTIFIER`] (`0`) during candidate search alongside up to
+    /// [`MAX_CORRECTIONS`] body corrections. A character outside the alphabet
+    /// (after homoglyph mapping) is treated as a known erasure and counts
+    /// toward the three.
     ///
     /// Each yielded candidate is distinct. A typo'd code typically yields a
     /// few hundred triple-erasure candidates; the caller derives each one's
     /// `vdeviceId` ([`derive`](Self::derive)) and keeps the one the backend
     /// knows (paper p.31).
     ///
-    /// Errors if the input isn't 40 characters (ignoring separators), or the
-    /// identifier is wrong. An unknown version character fails with
-    /// [`Error::UnsupportedCodeVersion`] when the rest of the code is a valid
-    /// codeword, and with [`Error::BadRecoveryCode`] otherwise.
+    /// Errors with [`Error::RecoveryCodeWrongLength`] if the input isn't 40
+    /// non-separator characters, or [`Error::RecoveryCodeTooManyInvalidChars`]
+    /// if more than [`MAX_CORRECTIONS`] body characters are unreadable. An
+    /// unknown version character fails with [`Error::UnsupportedCodeVersion`]
+    /// when the rest of the code is a valid codeword, and with
+    /// [`Error::BadRecoveryCode`] otherwise.
     pub fn candidates(input: &str) -> Result<Candidates> {
         let raw = Raw::parse(input)?;
         let version = raw.version()?;
@@ -368,8 +397,12 @@ impl RecoveryCode {
     }
 
     fn candidates_from(raw: Raw, version: CodeVersion) -> Result<Candidates> {
-        if raw.erased.count_ones() as usize > MAX_CORRECTIONS {
-            return Err(Error::BadRecoveryCode);
+        let erased_count = raw.erased.count_ones() as usize;
+        if erased_count > MAX_CORRECTIONS {
+            return Err(Error::RecoveryCodeTooManyInvalidChars {
+                count: erased_count,
+                max: MAX_CORRECTIONS,
+            });
         }
         let forced: Vec<usize> = (0..WORD_LEN)
             .filter(|&i| raw.erased & (1u64 << i) != 0)
@@ -528,33 +561,37 @@ impl core::str::FromStr for RecoveryCode {
 struct Raw {
     word: [u8; WORD_LEN],
     erased: u64,
-    /// Symbol of the version character.
-    version_sym: u8,
+    /// Symbol of the version character, if it is in the recovery alphabet.
+    version_sym: Option<u8>,
+    /// Whether position 1 matched [`IDENTIFIER`] (`0`, or homoglyph `O`).
+    identifier_ok: bool,
 }
 
 impl Raw {
     fn parse(input: &str) -> Result<Self> {
         let mut chars = Zeroizing::new([0u8; CODE_LEN]);
         let mut len = 0usize;
-        for &b in input.as_bytes() {
-            if !is_separator(b) {
-                if len == CODE_LEN {
-                    return Err(Error::BadRecoveryCode);
-                }
-                chars[len] = b;
-                len += 1;
+        for ch in input.chars() {
+            if is_code_separator(ch) {
+                continue;
             }
+            if len < CODE_LEN {
+                // Non-ASCII characters are not in the alphabet; store 0u8
+                // (whose `symbol_of` is `None`) so they count as one unreadable
+                // character rather than multiple UTF-8 bytes.
+                chars[len] = if ch.is_ascii() { ch as u8 } else { 0 };
+            }
+            len = len.saturating_add(1);
         }
         if len != CODE_LEN {
-            return Err(Error::BadRecoveryCode);
+            return Err(Error::RecoveryCodeWrongLength {
+                found: len,
+                expected: CODE_LEN,
+            });
         }
         let version_sym = symbol_of(chars[0]);
-        let header_ok = version_sym.is_some() && symbol_of(chars[1]) == symbol_of(IDENTIFIER);
-        if !header_ok {
-            return Err(Error::BadRecoveryCode);
-        }
-        let version_sym = version_sym.expect("checked");
-        let mut word = [0u8; WORD_LEN];
+        let identifier_ok = symbol_of(chars[1]) == symbol_of(IDENTIFIER);
+        let mut word = Zeroizing::new([0u8; WORD_LEN]);
         let mut erased = 0u64;
         for (i, &c) in chars[2..].iter().enumerate() {
             match symbol_of(c) {
@@ -563,18 +600,23 @@ impl Raw {
             }
         }
         Ok(Self {
-            word,
+            word: *word,
             erased,
             version_sym,
+            identifier_ok,
         })
     }
 
     /// The supported version this input names. An unknown version on an
     /// otherwise valid codeword is [`Error::UnsupportedCodeVersion`].
     fn version(&self) -> Result<CodeVersion> {
-        match CodeVersion::from_symbol(self.version_sym) {
+        match self.version_sym.and_then(CodeVersion::from_symbol) {
             Some(v) => Ok(v),
-            None if self.erased == 0 && syndrome(&self.word) == [0; 4] => {
+            None if self.version_sym.is_some()
+                && self.identifier_ok
+                && self.erased == 0
+                && syndrome(&self.word) == [0; 4] =>
+            {
                 Err(Error::UnsupportedCodeVersion)
             }
             None => Err(Error::BadRecoveryCode),
@@ -837,11 +879,11 @@ mod tests {
     fn rejects_bad_input() {
         let c = RecoveryCode::generate().unwrap();
         let s = c.to_string();
-        // Wrong identifier.
+        // Wrong identifier: exact parse stays strict, candidates falls back to '0'.
         let mut t = s.clone();
         t.replace_range(1..2, "1");
         assert_eq!(RecoveryCode::parse(&t), Err(Error::BadRecoveryCode));
-        assert!(RecoveryCode::candidates(&t).is_err());
+        assert!(RecoveryCode::candidates(&t).unwrap().any(|x| x == c));
         // An unknown version on a valid codeword is a distinct error.
         for v in ["4", "Z", "A"] {
             let mut t = s.clone();
@@ -964,5 +1006,118 @@ mod tests {
     fn debug_is_redacted() {
         let c = RecoveryCode::generate().unwrap();
         assert!(!format!("{c:?}").contains(&c.to_string()[2..10]));
+    }
+
+    #[test]
+    fn accepts_unicode_separators_and_zero_width_chars() {
+        let c = RecoveryCode::generate().unwrap();
+        let grouped = format!("{c:#}");
+        for sep in [
+            " ", "-", "\u{00A0}", // NO-BREAK SPACE
+            "\u{2009}", // THIN SPACE
+            "\u{2010}", // HYPHEN
+            "\u{2011}", // NON-BREAKING HYPHEN
+            "\u{2012}", // FIGURE DASH
+            "\u{2013}", // EN DASH
+            "\u{2014}", // EM DASH
+            "\u{2212}", // MINUS SIGN
+            "\u{200B}", // ZERO WIDTH SPACE
+            "\u{2060}", // WORD JOINER
+            "\u{FEFF}", // BOM / ZWNBSP
+        ] {
+            let formatted = format!("\u{FEFF}{}\u{00A0}", grouped.replace(' ', sep));
+            assert_eq!(
+                RecoveryCode::parse(&formatted).unwrap(),
+                c,
+                "parse failed for separator {sep:?}"
+            );
+            let mut candidates = RecoveryCode::candidates(&formatted).unwrap();
+            assert_eq!(
+                candidates.next().unwrap(),
+                c,
+                "candidates failed for separator {sep:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn typed_parse_errors_and_redaction() {
+        let c = RecoveryCode::generate().unwrap();
+        let s = c.to_string();
+
+        // Wrong length (too short and too long).
+        assert_eq!(
+            RecoveryCode::parse(&s[..39]),
+            Err(Error::RecoveryCodeWrongLength {
+                found: 39,
+                expected: CODE_LEN,
+            })
+        );
+        assert_eq!(
+            RecoveryCode::parse(&format!("{s}A")),
+            Err(Error::RecoveryCodeWrongLength {
+                found: 41,
+                expected: CODE_LEN,
+            })
+        );
+
+        // Too many unreadable characters (> 3), including multi-byte Unicode chars.
+        let mut unreadable = s.clone();
+        unreadable.replace_range(5..6, "?");
+        unreadable.replace_range(10..11, "*");
+        unreadable.replace_range(15..16, "!");
+        unreadable.replace_range(20..21, "é");
+        let err = RecoveryCode::candidates(&unreadable).err().unwrap();
+        assert_eq!(
+            err,
+            Error::RecoveryCodeTooManyInvalidChars {
+                count: 4,
+                max: MAX_CORRECTIONS,
+            }
+        );
+        assert_eq!(
+            RecoveryCode::parse(&unreadable),
+            Err(Error::RecoveryCodeTooManyInvalidChars {
+                count: 4,
+                max: MAX_CORRECTIONS,
+            })
+        );
+
+        // Error Display and Debug must never leak code characters.
+        for e in [
+            Error::RecoveryCodeWrongLength {
+                found: 39,
+                expected: CODE_LEN,
+            },
+            Error::RecoveryCodeTooManyInvalidChars {
+                count: 4,
+                max: MAX_CORRECTIONS,
+            },
+            Error::RecoveryCodeUncorrectable,
+        ] {
+            let disp = format!("{e}");
+            let dbg = format!("{e:?}");
+            assert!(!disp.contains(&s[2..10]));
+            assert!(!dbg.contains(&s[2..10]));
+        }
+    }
+
+    #[test]
+    fn position_one_identifier_typo_recovered_with_body_typos() {
+        let c = RecoveryCode::generate().unwrap();
+        let mut s = c.to_string();
+        s.replace_range(1..2, "9");
+        // Exact parse remains strict on position 1.
+        assert_eq!(RecoveryCode::parse(&s), Err(Error::BadRecoveryCode));
+        // Candidate search recovers position-1 typo alone.
+        assert_eq!(RecoveryCode::candidates(&s).unwrap().next().unwrap(), c);
+        // And alongside 3 body typos.
+        let mut seed = 1337u32;
+        let with_body_typos = corrupt(&s, &[4, 15, 31], &mut seed);
+        assert!(
+            RecoveryCode::candidates(&with_body_typos)
+                .unwrap()
+                .any(|x| x == c)
+        );
     }
 }

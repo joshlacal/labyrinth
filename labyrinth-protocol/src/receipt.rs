@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
-use hmac::{Hmac, Mac as _};
+use hmac::{Hmac, KeyInit as _, Mac as _};
 use p256::{
     AffinePoint, ProjectivePoint, Scalar, U256,
     ecdsa::{Signature, SigningKey, VerifyingKey, signature::Signer as _},
@@ -143,7 +143,8 @@ impl SequencerReceiptPayload {
         h.update(self.archive_commitment);
         h.update(self.seq.to_be_bytes());
         h.update(self.issued_at_ms.to_be_bytes());
-        h.finalize()
+        let digest: [u8; 32] = h.finalize().into();
+        digest.into()
     }
 }
 

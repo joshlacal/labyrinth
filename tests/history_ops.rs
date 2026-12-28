@@ -60,6 +60,24 @@ fn delete_for_me_hides_a_message_on_every_own_device_only() {
 }
 
 #[test]
+fn delete_for_me_tombstone_matches_wrapper_behavior() {
+    let net = MemoryBackend::new();
+    let clock = TestClock::default();
+    let mut alice = init(&net, &clock, A, 1);
+    let mut bob = init(&net, &clock, B, 2);
+    let mut bob_laptop = sibling(&net, &clock, &mut bob, 3);
+    send(&mut alice, T, &[A, B], "m1", 10);
+    send(&mut alice, T, &[A, B], "m2", 20);
+    block_on(alice.flush()).unwrap();
+
+    block_on(bob.delete_for_me_tombstone(T, "m1", 10, Some(A))).unwrap();
+    let h = read(&mut bob_laptop, T);
+    assert_eq!(ids(&h), ["m2"]);
+    assert_eq!(h.deleted_for_me, ["m1"]);
+    assert_eq!(ids(&read(&mut alice, T)), ["m1", "m2"]);
+}
+
+#[test]
 fn open_owner_record_applies_tombstones_once_for_the_whole_batch() {
     let net = MemoryBackend::new();
     let clock = TestClock::default();

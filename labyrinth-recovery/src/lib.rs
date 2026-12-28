@@ -38,7 +38,6 @@ use labyrinth_protocol::{
     validate_recovery_recipient_public_key,
 };
 use labyrinth_service_auth::{CallerAuth, CallerAuthError, ServiceAuthKeyResolver};
-use rand::RngCore as _;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
@@ -620,11 +619,12 @@ impl RecoveryCrypto {
         arr.copy_from_slice(&key);
         let this = Self { key_id, key: arr };
         let mut nonce = [0u8; 12];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        getrandom::fill(&mut nonce).expect("OS CSPRNG");
+        let nonce_val = Nonce::from(nonce);
         let ct = this
             .cipher()
             .encrypt(
-                Nonce::from_slice(&nonce),
+                &nonce_val,
                 Payload {
                     msg: CANARY,
                     aad: STORAGE_AAD,
@@ -634,7 +634,7 @@ impl RecoveryCrypto {
         let pt = this
             .cipher()
             .decrypt(
-                Nonce::from_slice(&nonce),
+                &nonce_val,
                 Payload {
                     msg: &ct,
                     aad: STORAGE_AAD,
@@ -680,11 +680,11 @@ impl RecoveryCrypto {
         share: &[u8; 32],
     ) -> Result<(String, [u8; 12], [u8; 48])> {
         let mut nonce = [0u8; 12];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        getrandom::fill(&mut nonce).expect("OS CSPRNG");
         let sealed = self
             .cipher()
             .encrypt(
-                Nonce::from_slice(&nonce),
+                &Nonce::from(nonce),
                 Payload {
                     msg: share,
                     aad: &self.storage_aad(did, vid),
@@ -709,10 +709,11 @@ impl RecoveryCrypto {
         if key_id != self.key_id || nonce.len() != 12 || ciphertext.len() != 48 {
             return Err(RecoveryError::internal());
         }
+        let nonce_val = Nonce::try_from(nonce).map_err(|_| RecoveryError::internal())?;
         let opened = Zeroizing::new(
             self.cipher()
                 .decrypt(
-                    Nonce::from_slice(nonce),
+                    &nonce_val,
                     Payload {
                         msg: ciphertext,
                         aad: &self.storage_aad(did, vid),
@@ -739,7 +740,7 @@ struct TombstoneJournal {
 
 impl TombstoneJournal {
     fn compute_mac(key: &[u8; 32], body: &str) -> String {
-        let mut mac = <HmacSha256 as Mac>::new_from_slice(key).expect("32-byte key");
+        let mut mac = HmacSha256::new_from_slice(key).expect("32-byte key");
         mac.update(TOMBSTONE_MAC_DOMAIN);
         mac.update(body.as_bytes());
         hex::encode(mac.finalize().into_bytes())
@@ -749,7 +750,7 @@ impl TombstoneJournal {
         let Ok(got) = hex::decode(got_hex.trim()) else {
             return false;
         };
-        let mut mac = <HmacSha256 as Mac>::new_from_slice(key).expect("32-byte key");
+        let mut mac = HmacSha256::new_from_slice(key).expect("32-byte key");
         mac.update(TOMBSTONE_MAC_DOMAIN);
         mac.update(body.as_bytes());
         mac.verify_slice(&got).is_ok()
@@ -761,11 +762,21 @@ impl TombstoneJournal {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let mut file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .open(path)?;
+        let mut create_opts = OpenOptions::new();
+        create_opts.create_new(true).read(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            create_opts.mode(0o600);
+        }
+        let mut file = match create_opts.open(path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                validate_private_file_permissions(path, "tombstone journal file")?;
+                OpenOptions::new().read(true).append(true).open(path)?
+            }
+            Err(err) => return Err(RecoveryError::Io(err)),
+        };
         let len = file.metadata()?.len();
         let mut entries = HashMap::new();
         let mut counts_by_did = HashMap::new();
@@ -876,12 +887,16 @@ impl TombstoneJournal {
 #[derive(Clone, Debug)]
 struct AttemptWindow {
     failures: u32,
+    in_flight: u32,
     window_started: Instant,
     locked_until: Option<Instant>,
 }
 
 impl AttemptWindow {
     fn is_expired(&self, now: Instant, lockout: Duration) -> bool {
+        if self.in_flight > 0 {
+            return false;
+        }
         match self.locked_until {
             Some(until) => now >= until,
             None => now.duration_since(self.window_started) >= lockout,
@@ -908,22 +923,44 @@ impl RateLimiter {
         }
     }
 
-    fn check_key(
+    fn check_key_for_reserve(
         map: &mut HashMap<String, AttemptWindow>,
         key: &str,
+        max_bad_attempts: u32,
         now: Instant,
         lockout: Duration,
     ) -> Option<u64> {
-        let entry = map.get(key)?;
-        if let Some(until) = entry.locked_until {
-            if now < until {
-                return Some((until - now).as_secs().max(1));
+        let mut remove = false;
+        let mut rejected = None;
+        if let Some(entry) = map.get_mut(key) {
+            if let Some(until) = entry.locked_until {
+                if now < until {
+                    return Some((until - now).as_secs().max(1));
+                }
+                if entry.in_flight == 0 {
+                    remove = true;
+                } else {
+                    entry.failures = 0;
+                    entry.window_started = now;
+                    entry.locked_until = None;
+                }
+            } else if now.duration_since(entry.window_started) >= lockout {
+                if entry.in_flight == 0 {
+                    remove = true;
+                } else {
+                    entry.failures = 0;
+                    entry.window_started = now;
+                }
             }
-            map.remove(key);
-        } else if now.duration_since(entry.window_started) >= lockout {
+            if !remove && entry.failures.saturating_add(entry.in_flight) >= max_bad_attempts {
+                let remaining = lockout.saturating_sub(now.duration_since(entry.window_started));
+                rejected = Some(remaining.as_secs().max(1));
+            }
+        }
+        if remove {
             map.remove(key);
         }
-        None
+        rejected
     }
 
     fn ensure_capacity(
@@ -938,15 +975,16 @@ impl RateLimiter {
         }
         map.retain(|_, entry| !entry.is_expired(now, lockout));
         while map.len() >= max_entries {
-            // Prefer evicting the oldest inactive (unlocked) window first.
+            // Prefer evicting the oldest inactive (unlocked, no in-flight) window first.
             let victim = map
                 .iter()
-                .filter(|(_, entry)| entry.locked_until.is_none())
+                .filter(|(_, entry)| entry.in_flight == 0 && entry.locked_until.is_none())
                 .min_by_key(|(_, entry)| entry.window_started)
                 .map(|(k, _)| k.clone())
-                // If every slot holds an active lockout, evict the soonest to expire.
+                // If every idle slot holds an active lockout, evict the soonest to expire.
                 .or_else(|| {
                     map.iter()
+                        .filter(|(_, entry)| entry.in_flight == 0)
                         .min_by_key(|(_, entry)| entry.locked_until.unwrap_or(entry.window_started))
                         .map(|(k, _)| k.clone())
                 });
@@ -959,33 +997,66 @@ impl RateLimiter {
         }
     }
 
-    fn check_allowed(&mut self, did: &str, ip: Option<&str>) -> core::result::Result<(), u64> {
-        self.check_allowed_at(did, ip, Instant::now())
+    fn reserve(&mut self, did: &str, ip: Option<&str>) -> core::result::Result<(), u64> {
+        self.reserve_at(did, ip, Instant::now())
     }
 
-    fn check_allowed_at(
+    fn reserve_at(
         &mut self,
         did: &str,
         ip: Option<&str>,
         now: Instant,
     ) -> core::result::Result<(), u64> {
-        if let Some(secs) = Self::check_key(&mut self.by_did, did, now, self.lockout) {
+        if let Some(secs) = Self::check_key_for_reserve(
+            &mut self.by_did,
+            did,
+            self.max_bad_attempts,
+            now,
+            self.lockout,
+        ) {
             return Err(secs);
         }
         if let Some(ip) = ip
-            && let Some(secs) = Self::check_key(&mut self.by_ip, ip, now, self.lockout)
+            && let Some(secs) = Self::check_key_for_reserve(
+                &mut self.by_ip,
+                ip,
+                self.max_bad_attempts,
+                now,
+                self.lockout,
+            )
         {
             return Err(secs);
+        }
+        Self::reserve_in_map(&mut self.by_did, did, self.lockout, self.max_entries, now);
+        if let Some(ip) = ip {
+            Self::reserve_in_map(&mut self.by_ip, ip, self.lockout, self.max_entries, now);
         }
         Ok(())
     }
 
-    fn record_bad_attempt(&mut self, did: &str, ip: Option<&str>) {
-        self.record_bad_attempt_at(did, ip, Instant::now());
+    fn reserve_in_map(
+        map: &mut HashMap<String, AttemptWindow>,
+        key: &str,
+        lockout: Duration,
+        max_entries: usize,
+        now: Instant,
+    ) {
+        Self::ensure_capacity(map, key, max_entries, now, lockout);
+        let entry = map.entry(key.to_owned()).or_insert_with(|| AttemptWindow {
+            failures: 0,
+            in_flight: 0,
+            window_started: now,
+            locked_until: None,
+        });
+        entry.in_flight = entry.in_flight.saturating_add(1);
     }
 
-    fn record_bad_attempt_at(&mut self, did: &str, ip: Option<&str>, now: Instant) {
-        Self::record_in_map(
+    fn commit_bad_attempt(&mut self, did: &str, ip: Option<&str>) {
+        self.commit_bad_attempt_at(did, ip, Instant::now());
+    }
+
+    fn commit_bad_attempt_at(&mut self, did: &str, ip: Option<&str>, now: Instant) {
+        Self::commit_in_map(
             &mut self.by_did,
             did,
             self.max_bad_attempts,
@@ -994,7 +1065,7 @@ impl RateLimiter {
             now,
         );
         if let Some(ip) = ip {
-            Self::record_in_map(
+            Self::commit_in_map(
                 &mut self.by_ip,
                 ip,
                 self.max_bad_attempts,
@@ -1005,7 +1076,7 @@ impl RateLimiter {
         }
     }
 
-    fn record_in_map(
+    fn commit_in_map(
         map: &mut HashMap<String, AttemptWindow>,
         key: &str,
         max_bad_attempts: u32,
@@ -1016,9 +1087,11 @@ impl RateLimiter {
         Self::ensure_capacity(map, key, max_entries, now, lockout);
         let entry = map.entry(key.to_owned()).or_insert_with(|| AttemptWindow {
             failures: 0,
+            in_flight: 0,
             window_started: now,
             locked_until: None,
         });
+        entry.in_flight = entry.in_flight.saturating_sub(1);
         if now.duration_since(entry.window_started) >= lockout {
             entry.failures = 0;
             entry.window_started = now;
@@ -1030,8 +1103,144 @@ impl RateLimiter {
         }
     }
 
-    fn clear_did(&mut self, did: &str) {
-        self.by_did.remove(did);
+    fn release_reservation(&mut self, did: &str, ip: Option<&str>) {
+        Self::release_in_map(&mut self.by_did, did);
+        if let Some(ip) = ip {
+            Self::release_in_map(&mut self.by_ip, ip);
+        }
+    }
+
+    fn release_in_map(map: &mut HashMap<String, AttemptWindow>, key: &str) {
+        let should_remove = if let Some(entry) = map.get_mut(key) {
+            entry.in_flight = entry.in_flight.saturating_sub(1);
+            entry.in_flight == 0 && entry.failures == 0 && entry.locked_until.is_none()
+        } else {
+            false
+        };
+        if should_remove {
+            map.remove(key);
+        }
+    }
+
+    fn release_and_clear_did(&mut self, did: &str, ip: Option<&str>) {
+        if let Some(ip) = ip {
+            Self::release_in_map(&mut self.by_ip, ip);
+        }
+        let should_remove = if let Some(entry) = self.by_did.get_mut(did) {
+            entry.in_flight = entry.in_flight.saturating_sub(1);
+            entry.failures = 0;
+            entry.locked_until = None;
+            entry.window_started = Instant::now();
+            entry.in_flight == 0
+        } else {
+            false
+        };
+        if should_remove {
+            self.by_did.remove(did);
+        }
+    }
+
+    #[cfg(test)]
+    fn check_allowed_at(
+        &mut self,
+        did: &str,
+        ip: Option<&str>,
+        now: Instant,
+    ) -> core::result::Result<(), u64> {
+        if let Some(secs) = Self::check_key_for_reserve(
+            &mut self.by_did,
+            did,
+            self.max_bad_attempts,
+            now,
+            self.lockout,
+        ) {
+            return Err(secs);
+        }
+        if let Some(ip) = ip
+            && let Some(secs) = Self::check_key_for_reserve(
+                &mut self.by_ip,
+                ip,
+                self.max_bad_attempts,
+                now,
+                self.lockout,
+            )
+        {
+            return Err(secs);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn record_bad_attempt_at(&mut self, did: &str, ip: Option<&str>, now: Instant) {
+        self.commit_bad_attempt_at(did, ip, now);
+    }
+}
+
+/// Drop guard holding an in-flight `RateLimiter` reservation for one `get_recovery_share` call.
+///
+/// Guarantees that panicked, cancelled, or erroring futures release their tentative slot so
+/// legitimate callers are not locked out, while never holding `state.limiter` across `.await`.
+struct AttemptReservation {
+    state: Arc<RecoveryState>,
+    did: String,
+    ip: Option<String>,
+    active: bool,
+}
+
+impl AttemptReservation {
+    fn reserve(state: Arc<RecoveryState>, did: String, ip: Option<String>) -> Result<Self> {
+        {
+            let mut limiter = state
+                .limiter
+                .lock()
+                .map_err(|_| RecoveryError::internal())?;
+            if let Err(retry_after) = limiter.reserve(&did, ip.as_deref()) {
+                return Err(RecoveryError::rate_limited(retry_after));
+            }
+        }
+        Ok(Self {
+            state,
+            did,
+            ip,
+            active: true,
+        })
+    }
+
+    fn commit_failure(mut self) -> Result<()> {
+        if self.active {
+            self.active = false;
+            let mut limiter = self
+                .state
+                .limiter
+                .lock()
+                .map_err(|_| RecoveryError::internal())?;
+            limiter.commit_bad_attempt(&self.did, self.ip.as_deref());
+        }
+        Ok(())
+    }
+
+    fn complete_success(mut self) -> Result<()> {
+        if self.active {
+            self.active = false;
+            let mut limiter = self
+                .state
+                .limiter
+                .lock()
+                .map_err(|_| RecoveryError::internal())?;
+            limiter.release_and_clear_did(&self.did, self.ip.as_deref());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for AttemptReservation {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            if let Ok(mut limiter) = self.state.limiter.lock() {
+                limiter.release_reservation(&self.did, self.ip.as_deref());
+            }
+        }
     }
 }
 
@@ -1309,8 +1518,8 @@ impl RecoveryServer {
     ) -> Result<Self> {
         let mut ed_signing_seed = Zeroizing::new([0u8; 32]);
         let mut kem_secret = Zeroizing::new([0u8; 32]);
-        rand::rngs::OsRng.fill_bytes(&mut *ed_signing_seed);
-        rand::rngs::OsRng.fill_bytes(&mut *kem_secret);
+        getrandom::fill(&mut *ed_signing_seed).expect("OS CSPRNG");
+        getrandom::fill(&mut *kem_secret).expect("OS CSPRNG");
         let config = RecoveryConfig {
             service_did: service_did.into(),
             service_endpoint: None,
@@ -1651,17 +1860,19 @@ async fn put_recovery_share(
 fn check_tombstone_quota(
     tombstones: &TombstoneJournal,
     did: &str,
+    live_for_did: usize,
+    live_total: usize,
     max_per_did: usize,
     max_total: usize,
 ) -> Result<()> {
-    if tombstones.count_for_did(did) >= max_per_did {
+    if tombstones.count_for_did(did).saturating_add(live_for_did) >= max_per_did {
         return Err(RecoveryError::api(
             StatusCode::TOO_MANY_REQUESTS,
             "RecoveryTombstoneLimitReached",
             "maximum deleted recovery shares per account reached",
         ));
     }
-    if tombstones.total_count() >= max_total {
+    if tombstones.total_count().saturating_add(live_total) >= max_total {
         return Err(RecoveryError::api(
             StatusCode::TOO_MANY_REQUESTS,
             "RecoveryTombstoneLimitReached",
@@ -1758,6 +1969,8 @@ fn store_share_with_conn(
             "maximum live recovery shares per account reached",
         ));
     }
+    let total_live: i64 =
+        tx.query_row("SELECT COUNT(*) FROM recovery_shares", [], |row| row.get(0))?;
     {
         let tombstones = state
             .tombstones
@@ -1766,6 +1979,8 @@ fn store_share_with_conn(
         check_tombstone_quota(
             &tombstones,
             did,
+            count as usize,
+            total_live as usize,
             state.max_tombstones_per_did,
             state.max_tombstones_total,
         )?;
@@ -1843,15 +2058,7 @@ async fn get_recovery_share(
     }
 
     let ip = client_ip(peer, &headers, &state.trusted_proxies)?;
-    {
-        let mut limiter = state
-            .limiter
-            .lock()
-            .map_err(|_| RecoveryError::internal())?;
-        if let Err(retry_after) = limiter.check_allowed(&did, ip.as_deref()) {
-            return Err(RecoveryError::rate_limited(retry_after));
-        }
-    }
+    let reservation = AttemptReservation::reserve(Arc::clone(&state), did.clone(), ip)?;
 
     {
         let tombstones = state
@@ -1895,11 +2102,7 @@ async fn get_recovery_share(
         .as_ref()
         .is_some_and(|r| verifier_matches(&r.verifier, &supplied));
     if !matched {
-        let mut limiter = state
-            .limiter
-            .lock()
-            .map_err(|_| RecoveryError::internal())?;
-        limiter.record_bad_attempt(&did, ip.as_deref());
+        reservation.commit_failure()?;
         return Err(RecoveryError::unavailable());
     }
 
@@ -1966,13 +2169,7 @@ async fn get_recovery_share(
             return Err(RecoveryError::unavailable());
         }
     }
-    {
-        let mut limiter = state
-            .limiter
-            .lock()
-            .map_err(|_| RecoveryError::internal())?;
-        limiter.clear_did(&did);
-    }
+    reservation.complete_success()?;
 
     Ok(Json(json!({
         "vdeviceId": AtBytes(vid.to_vec()),
@@ -2061,12 +2258,6 @@ async fn delete_recovery_share(
         if let Some(existing_deleted_at) = tombstones.get(&did_for_fsync, &vid) {
             return Ok(existing_deleted_at.to_owned());
         }
-        check_tombstone_quota(
-            &tombstones,
-            &did_for_fsync,
-            state_for_fsync.max_tombstones_per_did,
-            state_for_fsync.max_tombstones_total,
-        )?;
         tombstones.record_and_fsync(&did_for_fsync, &vid, &deleted_at)
     })
     .await
@@ -3808,7 +3999,7 @@ mod tests {
         let db_path = dir.path().join("recovery.db");
         let tombstone_path = dir.path().join("tombstones.log");
 
-        let open_server = || {
+        let open_server = |max_total: usize| {
             let state = RecoveryState::open(RecoveryConfig {
                 service_did: SERVICE_DID.to_owned(),
                 service_endpoint: None,
@@ -3824,20 +4015,20 @@ mod tests {
                 rate_limiter_max_entries: DEFAULT_RATE_LIMITER_MAX_ENTRIES,
                 trusted_proxies: Vec::new(),
                 max_tombstones_per_did: 2,
-                max_tombstones_total: 3,
+                max_tombstones_total: max_total,
                 key_resolver: TestCaller::key_resolver(&[&alice, &bob]),
             })
             .unwrap();
             RecoveryServer::serve_on("127.0.0.1:0", state)
         };
 
-        let server = open_server().await.unwrap();
+        let server = open_server(3).await.unwrap();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let base = server.base_url().to_owned();
         let token = [0x44u8; 32];
 
-        // Alice creates 3 shares before any deletions.
-        for i in 1..=3u8 {
+        // Alice creates 2 shares, reaching max_tombstones_per_did = 2 via live shares.
+        for i in 1..=2u8 {
             let vid = [i; 16];
             assert_eq!(
                 put_share_http(&client, &base, &alice, vid, token)
@@ -3847,7 +4038,25 @@ mod tests {
             );
         }
 
-        // Alice deletes 2 shares (reaches max_tombstones_per_did = 2).
+        // A 3rd share for Alice is rejected at admission because tombstones (0) + live (2) >= 2.
+        let alice_put_3 = put_share_http(&client, &base, &alice, [3; 16], token).await;
+        assert_eq!(alice_put_3.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Bob can still store 1 share, reaching max_tombstones_total = 3 (0 tombstones + 3 live).
+        assert_eq!(
+            put_share_http(&client, &base, &bob, [10; 16], token)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            put_share_http(&client, &base, &bob, [11; 16], token)
+                .await
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+
+        // Alice deletes both live shares (reaching 2 tombstones for Alice).
         assert_eq!(
             delete_share_http(&client, &base, &alice, [1; 16])
                 .await
@@ -3861,10 +4070,6 @@ mod tests {
             StatusCode::OK
         );
 
-        // Deleting a 3rd live share fails with 429 and does NOT write a tombstone or delete the row.
-        let third_del = delete_share_http(&client, &base, &alice, [3; 16]).await;
-        assert_eq!(third_del.status(), StatusCode::TOO_MANY_REQUESTS);
-
         // Idempotent re-delete of an already-tombstoned share still succeeds with 200 OK.
         assert_eq!(
             delete_share_http(&client, &base, &alice, [1; 16])
@@ -3873,44 +4078,18 @@ mod tests {
             StatusCode::OK
         );
 
-        // Storing a new share for Alice fails with 429 once her tombstone quota is reached.
+        // Storing a new share for Alice still fails with 429 once her tombstone quota is reached.
         let alice_put_4 = put_share_http(&client, &base, &alice, [4; 16], token).await;
         assert_eq!(alice_put_4.status(), StatusCode::TOO_MANY_REQUESTS);
 
-        // Restarting preserves per-DID tombstone counts from the journal file.
+        // Restart with max_tombstones_total = 2 (already completely full of Alice's 2 tombstones!).
         server.shutdown().await;
-        let restarted = open_server().await.unwrap();
+        let restarted = open_server(2).await.unwrap();
         let rbase = restarted.base_url().to_owned();
 
-        let alice_put_after_restart = put_share_http(&client, &rbase, &alice, [5; 16], token).await;
+        // New puts are rejected with 429 for both Alice and Bob because max_tombstones_total is full.
         assert_eq!(
-            alice_put_after_restart.status(),
-            StatusCode::TOO_MANY_REQUESTS
-        );
-
-        // Bob can still store and delete 1 share, hitting max_tombstones_total = 3.
-        assert_eq!(
-            put_share_http(&client, &rbase, &bob, [10; 16], token)
-                .await
-                .status(),
-            StatusCode::OK
-        );
-        assert_eq!(
-            put_share_http(&client, &rbase, &bob, [11; 16], token)
-                .await
-                .status(),
-            StatusCode::OK
-        );
-        assert_eq!(
-            delete_share_http(&client, &rbase, &bob, [10; 16])
-                .await
-                .status(),
-            StatusCode::OK
-        );
-
-        // Global ceiling (3) now blocks both delete and new put for Bob with 429.
-        assert_eq!(
-            delete_share_http(&client, &rbase, &bob, [11; 16])
+            put_share_http(&client, &rbase, &alice, [5; 16], token)
                 .await
                 .status(),
             StatusCode::TOO_MANY_REQUESTS
@@ -3922,12 +4101,646 @@ mod tests {
             StatusCode::TOO_MANY_REQUESTS
         );
 
-        // Verify tombstone journal stayed bounded at exactly 3 entries.
+        // Even with max_tombstones_total already full, Bob can STILL delete his existing live share!
+        assert_eq!(
+            delete_share_http(&client, &rbase, &bob, [10; 16])
+                .await
+                .status(),
+            StatusCode::OK
+        );
+
+        // Verify Bob's tombstone was recorded and his SQLite row was deleted.
         assert_eq!(
             restarted.state().tombstones.lock().unwrap().total_count(),
             3
         );
+        assert!(
+            restarted
+                .state()
+                .tombstones
+                .lock()
+                .unwrap()
+                .contains(bob.did(), &[10; 16])
+        );
         restarted.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tombstone_journal_enforces_0600_unix_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let journal_path = dir.path().join("tombstones.log");
+        let mac_key = Zeroizing::new([0x5au8; 32]);
+
+        // Creating a fresh tombstone journal sets mode 0600.
+        let journal = TombstoneJournal::open(&journal_path, mac_key.clone()).unwrap();
+        drop(journal);
+        let mode = std::fs::metadata(&journal_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "expected 0o600, got {mode:#o}");
+
+        // Widening permissions to 0644 causes TombstoneJournal::open to reject it.
+        std::fs::set_permissions(&journal_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = TombstoneJournal::open(&journal_path, mac_key.clone());
+        assert!(matches!(err, Err(RecoveryError::Config(_))));
+
+        // Restoring 0600 allows reopening.
+        std::fs::set_permissions(&journal_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(TombstoneJournal::open(&journal_path, mac_key).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tombstone_journal_upgrade_restart_preserves_nonempty_journal_contents() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let alice = TestCaller::new("did:plc:upgradealice234567234567");
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("recovery.db");
+        let tombstone_path = dir.path().join("tombstones.log");
+
+        let make_config = || RecoveryConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: Some(db_path.clone()),
+            tombstone_path: tombstone_path.clone(),
+            ed_signing_seed: Zeroizing::new([0x11; 32]),
+            kem_secret: Zeroizing::new([0x22; 32]),
+            scrub_legacy_keys: false,
+            kek_id: "test-kek".to_owned(),
+            kek_bytes: Zeroizing::new(vec![0x5a; 32]),
+            max_bad_attempts: MAX_BAD_ATTEMPTS,
+            lockout_secs: DEFAULT_LOCKOUT_SECS,
+            rate_limiter_max_entries: DEFAULT_RATE_LIMITER_MAX_ENTRIES,
+            trusted_proxies: Vec::new(),
+            max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
+            max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        };
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let token = [0x44u8; 32];
+        let vid1 = [0x01u8; 16];
+        let vid2 = [0x02u8; 16];
+
+        // 1. Populate a nonempty tombstone journal via normal server operation, then stop.
+        let initial_state = RecoveryState::open(make_config()).unwrap();
+        let server = RecoveryServer::serve_on("127.0.0.1:0", initial_state)
+            .await
+            .unwrap();
+        let base = server.base_url().to_owned();
+        assert_eq!(
+            put_share_http(&client, &base, &alice, vid1, token)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            put_share_http(&client, &base, &alice, vid2, token)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            delete_share_http(&client, &base, &alice, vid1)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        server.shutdown().await;
+
+        let original_bytes = std::fs::read(&tombstone_path).unwrap();
+        let original_text = std::str::from_utf8(&original_bytes).unwrap();
+        assert_eq!(
+            original_text.lines().count(),
+            2,
+            "pre-existing journal should contain header plus one tombstone entry"
+        );
+
+        // 2. Simulate an earlier version's umask-inherited broader file mode (0644).
+        std::fs::set_permissions(&tombstone_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Startup must fail closed without modifying the journal file.
+        let err = match RecoveryState::open(make_config()) {
+            Ok(_) => panic!("expected 0644 tombstone journal to fail startup validation"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(&err, RecoveryError::Config(msg) if msg.contains("group/other")),
+            "expected Config error about group/other permissions, got {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(&tombstone_path).unwrap(),
+            original_bytes,
+            "failed startup must not modify journal contents"
+        );
+
+        // 3. Follow the supported upgrade procedure: tighten permissions in place to 0600.
+        std::fs::set_permissions(&tombstone_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // 4. Restart using the pre-existing nonempty journal and verify contents & enforcement.
+        let restarted_state = RecoveryState::open(make_config()).unwrap();
+        assert_eq!(
+            std::fs::read(&tombstone_path).unwrap(),
+            original_bytes,
+            "restart must preserve pre-existing journal contents byte-for-byte"
+        );
+        {
+            let tombstones = restarted_state.tombstones.lock().unwrap();
+            assert_eq!(tombstones.total_count(), 1);
+            assert!(tombstones.contains(alice.did(), &vid1));
+        }
+
+        let restarted = RecoveryServer::serve_on("127.0.0.1:0", restarted_state)
+            .await
+            .unwrap();
+        let rbase = restarted.base_url().to_owned();
+
+        // Pre-existing tombstone for vid1 is still enforced (cannot resurrect).
+        assert_eq!(
+            put_share_http(&client, &rbase, &alice, vid1, token)
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+
+        // Pre-existing live share vid2 remains readable.
+        let eph_pk = RecoveryTransitKeypair::generate()
+            .unwrap()
+            .public_key_bytes();
+        assert_eq!(
+            get_share_http(&client, &rbase, &alice, vid2, token, &eph_pk, None)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+
+        // Appending a new tombstone after restart preserves all prior journal bytes verbatim.
+        assert_eq!(
+            delete_share_http(&client, &rbase, &alice, vid2)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        let updated_bytes = std::fs::read(&tombstone_path).unwrap();
+        assert!(
+            updated_bytes.starts_with(&original_bytes),
+            "new tombstone entries must append without altering pre-existing journal bytes"
+        );
+        assert_eq!(
+            std::str::from_utf8(&updated_bytes).unwrap().lines().count(),
+            3
+        );
+        assert_eq!(
+            restarted.state().tombstones.lock().unwrap().total_count(),
+            2
+        );
+        restarted.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_invalid_get_requests_never_exceed_max_bad_attempts_per_did() {
+        use axum::body::Body;
+        use axum::http::{Method, Request};
+        use tower::ServiceExt as _;
+
+        let alice = TestCaller::new("did:plc:aliceconcurrentdidtestaa");
+        let dir = tempfile::tempdir().unwrap();
+        let state = RecoveryState::open(RecoveryConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: None,
+            tombstone_path: dir.path().join("tombstones.log"),
+            ed_signing_seed: Zeroizing::new([0x11; 32]),
+            kem_secret: Zeroizing::new([0x22; 32]),
+            scrub_legacy_keys: false,
+            kek_id: "test-kek".to_owned(),
+            kek_bytes: Zeroizing::new(vec![0x5a; 32]),
+            max_bad_attempts: MAX_BAD_ATTEMPTS,
+            lockout_secs: DEFAULT_LOCKOUT_SECS,
+            rate_limiter_max_entries: DEFAULT_RATE_LIMITER_MAX_ENTRIES,
+            trusted_proxies: Vec::new(),
+            max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
+            max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        })
+        .unwrap();
+
+        let vid = [0x42u8; 16];
+        let good_token = [0x77u8; 32];
+        let bad_token = [0x01u8; 32];
+        let verifier = fetch_verifier(alice.did(), &vid, &good_token);
+        store_share(&state, alice.did(), &vid, &[0x99; 32], &verifier, "code").unwrap();
+
+        // Hold the in-memory DB lock so all 20 concurrent requests race through reservation
+        // before any of them can finish state.db.read.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let state_for_db = Arc::clone(&state);
+        let db_holder = std::thread::spawn(move || {
+            let _guard = state_for_db.db.writer_lock();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        let eph_pk = RecoveryTransitKeypair::generate()
+            .unwrap()
+            .public_key_bytes();
+        let barrier = Arc::new(tokio::sync::Barrier::new(20));
+        let mut handles = Vec::with_capacity(20);
+        for _ in 0..20 {
+            let state = Arc::clone(&state);
+            let bearer = alice.bearer(SERVICE_DID, GET_RECOVERY_SHARE);
+            let barrier = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                let body = json!({
+                    "vdeviceId": AtBytes(vid.to_vec()),
+                    "fetchToken": AtBytes(bad_token.to_vec()),
+                    "recipientPublicKey": AtBytes(eph_pk.to_vec()),
+                });
+                let req = Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/xrpc/{GET_RECOVERY_SHARE}"))
+                    .header("authorization", bearer)
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                router(state).oneshot(req).await.unwrap().status()
+            }));
+        }
+
+        // Wait until the 5 allowed slots are reserved in-flight, then release the DB lock.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let in_flight = state
+                .limiter
+                .lock()
+                .unwrap()
+                .by_did
+                .get(alice.did())
+                .map_or(0, |w| w.in_flight);
+            if in_flight == MAX_BAD_ATTEMPTS {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected {MAX_BAD_ATTEMPTS} in-flight reservations, saw {in_flight}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        release_tx.send(()).unwrap();
+        db_holder.join().unwrap();
+
+        let mut not_found = 0u32;
+        let mut rate_limited = 0u32;
+        for h in handles {
+            match h.await.unwrap() {
+                StatusCode::NOT_FOUND => not_found += 1,
+                StatusCode::TOO_MANY_REQUESTS => rate_limited += 1,
+                other => panic!("unexpected status {other}"),
+            }
+        }
+        assert_eq!(not_found, MAX_BAD_ATTEMPTS);
+        assert_eq!(rate_limited, 20 - MAX_BAD_ATTEMPTS);
+
+        let window = state
+            .limiter
+            .lock()
+            .unwrap()
+            .by_did
+            .get(alice.did())
+            .cloned()
+            .expect("DID window should exist");
+        assert_eq!(window.in_flight, 0);
+        assert_eq!(window.failures, MAX_BAD_ATTEMPTS);
+        assert!(window.locked_until.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_invalid_get_requests_never_exceed_max_bad_attempts_per_ip() {
+        use axum::body::Body;
+        use axum::http::{Method, Request};
+        use tower::ServiceExt as _;
+
+        let callers: Vec<TestCaller> = (0..20usize)
+            .map(|i| {
+                let c = (b'a' + (i as u8)) as char;
+                TestCaller::new(&format!(
+                    "did:plc:ipbursttest{c}{c}{c}{c}{c}{c}{c}{c}{c}{c}{c}{c}{c}"
+                ))
+            })
+            .collect();
+        let caller_refs: Vec<&TestCaller> = callers.iter().collect();
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("concurrent-ip.db");
+        let state = RecoveryState::open(RecoveryConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: Some(db_path),
+            tombstone_path: dir.path().join("tombstones.log"),
+            ed_signing_seed: Zeroizing::new([0x11; 32]),
+            kem_secret: Zeroizing::new([0x22; 32]),
+            scrub_legacy_keys: false,
+            kek_id: "test-kek".to_owned(),
+            kek_bytes: Zeroizing::new(vec![0x5a; 32]),
+            max_bad_attempts: MAX_BAD_ATTEMPTS,
+            lockout_secs: DEFAULT_LOCKOUT_SECS,
+            rate_limiter_max_entries: DEFAULT_RATE_LIMITER_MAX_ENTRIES,
+            trusted_proxies: parse_trusted_proxies("127.0.0.1/32").unwrap(),
+            max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
+            max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            key_resolver: TestCaller::key_resolver(&caller_refs),
+        })
+        .unwrap();
+
+        let eph_pk = RecoveryTransitKeypair::generate()
+            .unwrap()
+            .public_key_bytes();
+        let peer_addr: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let barrier = Arc::new(tokio::sync::Barrier::new(20));
+        let mut handles = Vec::with_capacity(20);
+        for caller in &callers {
+            let state = Arc::clone(&state);
+            let bearer = caller.bearer(SERVICE_DID, GET_RECOVERY_SHARE);
+            let barrier = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                let body = json!({
+                    "vdeviceId": AtBytes(vec![0x55; 16]),
+                    "fetchToken": AtBytes(vec![0x01; 32]),
+                    "recipientPublicKey": AtBytes(eph_pk.to_vec()),
+                });
+                let mut req = Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/xrpc/{GET_RECOVERY_SHARE}"))
+                    .header("authorization", bearer)
+                    .header("x-forwarded-for", "203.0.113.77")
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                req.extensions_mut().insert(ConnectInfo(peer_addr));
+                router(state).oneshot(req).await.unwrap().status()
+            }));
+        }
+
+        let mut not_found = 0u32;
+        let mut rate_limited = 0u32;
+        for h in handles {
+            match h.await.unwrap() {
+                StatusCode::NOT_FOUND => not_found += 1,
+                StatusCode::TOO_MANY_REQUESTS => rate_limited += 1,
+                other => panic!("unexpected status {other}"),
+            }
+        }
+        assert_eq!(not_found, MAX_BAD_ATTEMPTS);
+        assert_eq!(rate_limited, 20 - MAX_BAD_ATTEMPTS);
+
+        let ip_window = state
+            .limiter
+            .lock()
+            .unwrap()
+            .by_ip
+            .get("203.0.113.77")
+            .cloned()
+            .expect("IP window should exist");
+        assert_eq!(ip_window.in_flight, 0);
+        assert_eq!(ip_window.failures, MAX_BAD_ATTEMPTS);
+        assert!(ip_window.locked_until.is_some());
+    }
+
+    #[tokio::test]
+    async fn valid_get_releases_reservation_and_clears_did_window_and_drop_refunds() {
+        let alice = TestCaller::new("did:plc:alicereservationtestaaaa");
+        let dir = tempfile::tempdir().unwrap();
+        let state = RecoveryState::open(RecoveryConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: None,
+            tombstone_path: dir.path().join("tombstones.log"),
+            ed_signing_seed: Zeroizing::new([0x11; 32]),
+            kem_secret: Zeroizing::new([0x22; 32]),
+            scrub_legacy_keys: false,
+            kek_id: "test-kek".to_owned(),
+            kek_bytes: Zeroizing::new(vec![0x5a; 32]),
+            max_bad_attempts: MAX_BAD_ATTEMPTS,
+            lockout_secs: DEFAULT_LOCKOUT_SECS,
+            rate_limiter_max_entries: DEFAULT_RATE_LIMITER_MAX_ENTRIES,
+            trusted_proxies: parse_trusted_proxies("127.0.0.1/32").unwrap(),
+            max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
+            max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        })
+        .unwrap();
+
+        // Dropping an active AttemptReservation refunds in_flight for both DID and IP.
+        {
+            let _guard = AttemptReservation::reserve(
+                Arc::clone(&state),
+                alice.did().to_owned(),
+                Some("203.0.113.88".to_owned()),
+            )
+            .unwrap();
+            let limiter = state.limiter.lock().unwrap();
+            assert_eq!(limiter.by_did.get(alice.did()).unwrap().in_flight, 1);
+            assert_eq!(limiter.by_ip.get("203.0.113.88").unwrap().in_flight, 1);
+        }
+        {
+            let limiter = state.limiter.lock().unwrap();
+            assert!(!limiter.by_did.contains_key(alice.did()));
+            assert!(!limiter.by_ip.contains_key("203.0.113.88"));
+        }
+
+        let server = RecoveryServer::serve_on("127.0.0.1:0", Arc::clone(&state))
+            .await
+            .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = server.base_url().to_owned();
+
+        let vid = [0x31u8; 16];
+        let good_token = [0x44u8; 32];
+        let bad_token = [0x01u8; 32];
+        assert_eq!(
+            put_share_http(&client, &base, &alice, vid, good_token)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+
+        let eph_pk = RecoveryTransitKeypair::generate()
+            .unwrap()
+            .public_key_bytes();
+        // Record 4 bad attempts (just under MAX_BAD_ATTEMPTS = 5).
+        for _ in 0..(MAX_BAD_ATTEMPTS - 1) {
+            let res = get_share_http(
+                &client,
+                &base,
+                &alice,
+                vid,
+                bad_token,
+                &eph_pk,
+                Some("203.0.113.89"),
+            )
+            .await;
+            assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        }
+        assert_eq!(
+            state
+                .limiter
+                .lock()
+                .unwrap()
+                .by_did
+                .get(alice.did())
+                .unwrap()
+                .failures,
+            MAX_BAD_ATTEMPTS - 1
+        );
+
+        // A valid request succeeds, releases its reservation, and clears Alice's DID failure window.
+        let ok = get_share_http(
+            &client,
+            &base,
+            &alice,
+            vid,
+            good_token,
+            &eph_pk,
+            Some("203.0.113.90"),
+        )
+        .await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        {
+            let limiter = state.limiter.lock().unwrap();
+            assert!(!limiter.by_did.contains_key(alice.did()));
+            assert!(!limiter.by_ip.contains_key("203.0.113.90"));
+        }
+
+        // Alice can now make another full window of attempts before DID lockout engages.
+        for _ in 0..MAX_BAD_ATTEMPTS {
+            let res = get_share_http(
+                &client,
+                &base,
+                &alice,
+                vid,
+                bad_token,
+                &eph_pk,
+                Some("203.0.113.91"),
+            )
+            .await;
+            assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        }
+        let locked = get_share_http(
+            &client,
+            &base,
+            &alice,
+            vid,
+            good_token,
+            &eph_pk,
+            Some("203.0.113.92"),
+        )
+        .await;
+        assert_eq!(locked.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_get_request_refunds_in_flight_reservation() {
+        use axum::body::Body;
+        use axum::http::{Method, Request};
+        use tower::ServiceExt as _;
+
+        let alice = TestCaller::new("did:plc:alicecanceltestaaaaaaaaa");
+        let dir = tempfile::tempdir().unwrap();
+        let state = RecoveryState::open(RecoveryConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: None,
+            tombstone_path: dir.path().join("tombstones.log"),
+            ed_signing_seed: Zeroizing::new([0x11; 32]),
+            kem_secret: Zeroizing::new([0x22; 32]),
+            scrub_legacy_keys: false,
+            kek_id: "test-kek".to_owned(),
+            kek_bytes: Zeroizing::new(vec![0x5a; 32]),
+            max_bad_attempts: MAX_BAD_ATTEMPTS,
+            lockout_secs: DEFAULT_LOCKOUT_SECS,
+            rate_limiter_max_entries: DEFAULT_RATE_LIMITER_MAX_ENTRIES,
+            trusted_proxies: parse_trusted_proxies("127.0.0.1/32").unwrap(),
+            max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
+            max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        })
+        .unwrap();
+
+        // Hold the in-memory DB lock so the request parks at state.db.read after reserving.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let state_for_db = Arc::clone(&state);
+        let db_holder = std::thread::spawn(move || {
+            let _guard = state_for_db.db.writer_lock();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        let eph_pk = RecoveryTransitKeypair::generate()
+            .unwrap()
+            .public_key_bytes();
+        let peer_addr: SocketAddr = "127.0.0.1:41000".parse().unwrap();
+        let body = json!({
+            "vdeviceId": AtBytes(vec![0x11; 16]),
+            "fetchToken": AtBytes(vec![0x01; 32]),
+            "recipientPublicKey": AtBytes(eph_pk.to_vec()),
+        });
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/xrpc/{GET_RECOVERY_SHARE}"))
+            .header(
+                "authorization",
+                alice.bearer(SERVICE_DID, GET_RECOVERY_SHARE),
+            )
+            .header("x-forwarded-for", "203.0.113.55")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(peer_addr));
+
+        let state_for_req = Arc::clone(&state);
+        let handle = tokio::spawn(async move { router(state_for_req).oneshot(req).await });
+
+        // Wait until the reservation is active in-flight for both DID and IP.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let (did_in_flight, ip_in_flight) = {
+                let limiter = state.limiter.lock().unwrap();
+                (
+                    limiter.by_did.get(alice.did()).map_or(0, |w| w.in_flight),
+                    limiter.by_ip.get("203.0.113.55").map_or(0, |w| w.in_flight),
+                )
+            };
+            if did_in_flight == 1 && ip_in_flight == 1 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected active reservation before cancellation, saw did={did_in_flight} ip={ip_in_flight}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Cancel the in-flight request while it is still awaiting state.db.read.
+        handle.abort();
+        let _ = handle.await;
+
+        // Release the DB lock and verify AttemptReservation's Drop guard refunded both slots.
+        release_tx.send(()).unwrap();
+        db_holder.join().unwrap();
+
+        let limiter = state.limiter.lock().unwrap();
+        assert!(!limiter.by_did.contains_key(alice.did()));
+        assert!(!limiter.by_ip.contains_key("203.0.113.55"));
     }
 
     #[tokio::test]

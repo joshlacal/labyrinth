@@ -559,6 +559,21 @@ pub trait SpaceRpc: MaybeSend + MaybeSync {
     fn authenticates_responses(&self) -> bool {
         false
     }
+
+    /// `true` only when the underlying `com.atproto.space.listRecords` backend
+    /// explicitly guarantees strictly descending `rkey` order across all pages
+    /// of a collection listing.
+    ///
+    /// The pinned `com.atproto.space.listRecords` lexicon makes no sort-order
+    /// guarantee, so this defaults to `false` and [`SpaceMailboxStore`] scans
+    /// all pages before filtering. Backends that explicitly guarantee strictly
+    /// descending `rkey` pagination (such as [`host::SpaceClient`]) may return
+    /// `true` to enable bounded early termination; even then,
+    /// [`SpaceMailboxStore`] falls back to a full scan if any out-of-order key
+    /// is observed.
+    fn guarantees_descending_rkey_order(&self) -> bool {
+        false
+    }
 }
 
 /// A Space reference, `at:space/{spaceDid}/{spaceType}/{skey}`.
@@ -1119,10 +1134,36 @@ impl SpaceMailboxStore {
         collection: &str,
         values: bool,
     ) -> Result<Vec<(String, Option<String>, Value)>> {
-        let mut out = Vec::new();
+        self.list_raw_with_cid_bounded(collection, values, None, None)
+            .await
+    }
+
+    /// Every `(rkey, cid, value)` of `collection` whose `rkey` falls within
+    /// `[min_rkey, max_rkey_exclusive)`, ascending by `rkey`.
+    ///
+    /// Because the pinned `com.atproto.space.listRecords` lexicon makes no
+    /// sort-order guarantee, early pagination termination is enabled only when
+    /// the transport explicitly reports
+    /// [`SpaceRpc::guarantees_descending_rkey_order`]. When that guarantee is
+    /// present and `min_rkey` is set, pagination stops after the first page
+    /// that drops below `min_rkey`, while still disabling early termination if
+    /// any two consecutive keys (within a page or across page boundaries) are
+    /// not strictly descending.
+    async fn list_raw_with_cid_bounded(
+        &self,
+        collection: &str,
+        values: bool,
+        min_rkey: Option<&str>,
+        max_rkey_exclusive: Option<&str>,
+    ) -> Result<Vec<(String, Option<String>, Value)>> {
+        let mut out: Vec<(String, Option<String>, Value)> = Vec::new();
         let mut cursor: Option<String> = None;
         let mut seen_cursors = std::collections::BTreeSet::new();
         let mut response_bytes = 0usize;
+        let mut total_records = 0usize;
+        let mut strictly_descending = self.t.guarantees_descending_rkey_order();
+        let mut prev_rkey: Option<String> = None;
+        let mut saw_below_min = false;
         for _ in 0..MAX_SPACE_PAGES {
             let mut p = vec![
                 ("space", self.space.to_string()),
@@ -1143,7 +1184,10 @@ impl SpaceMailboxStore {
                 .map_err(map_space_error)
             {
                 Ok(body) => body,
-                Err(Error::NotFound("repo")) => return Ok(out),
+                Err(Error::NotFound("repo")) => {
+                    out.sort_by(|a, b| a.0.cmp(&b.0));
+                    return Ok(out);
+                }
                 Err(e) => return Err(e),
             };
             if body.len() > MAX_SPACE_RESPONSE_BYTES {
@@ -1166,20 +1210,34 @@ impl SpaceMailboxStore {
                     self.page
                 )));
             }
-            let total = out
-                .len()
+            total_records = total_records
                 .checked_add(page.records.len())
                 .ok_or_else(|| Error::Backend("space listing item count overflow".into()))?;
-            if total > MAX_SPACE_LIST_ITEMS {
+            if total_records > MAX_SPACE_LIST_ITEMS {
                 return Err(Error::Backend(format!(
                     "space listing exceeds {MAX_SPACE_LIST_ITEMS} records"
                 )));
             }
-            out.extend(
-                page.records
-                    .into_iter()
-                    .map(|r| (r.rkey, r.cid, r.value.unwrap_or(Value::Null))),
-            );
+            for r in page.records {
+                if let Some(prev) = &prev_rkey
+                    && r.rkey.as_str() >= prev.as_str()
+                {
+                    strictly_descending = false;
+                }
+                let below_min = min_rkey.is_some_and(|min| r.rkey.as_str() < min);
+                if below_min {
+                    saw_below_min = true;
+                }
+                let above_max = max_rkey_exclusive.is_some_and(|max| r.rkey.as_str() >= max);
+                prev_rkey = Some(r.rkey.clone());
+                if !below_min && !above_max {
+                    out.push((r.rkey, r.cid, r.value.unwrap_or(Value::Null)));
+                }
+            }
+            if min_rkey.is_some() && strictly_descending && saw_below_min {
+                out.sort_by(|a, b| a.0.cmp(&b.0));
+                return Ok(out);
+            }
             match page.cursor {
                 Some(c) if c.len() > MAX_SPACE_CURSOR_BYTES => {
                     return Err(Error::Backend(format!(
@@ -1307,28 +1365,41 @@ impl SpaceMailboxStore {
         collection: &'static str,
         logical_id: &str,
     ) -> Result<Option<(T, Option<String>, u64)>> {
-        let best = self
-            .list_raw_with_cid(collection, true)
-            .await?
-            .into_iter()
-            .filter_map(|(rkey, cid, value)| {
-                Self::match_versioned_rkey(logical_id, &rkey).map(|ver| (ver, cid, value))
-            })
-            .max_by_key(|(ver, _, _)| *ver);
-        let Some((ver, cid, value)) = best else {
-            if self
-                .version_floors
-                .pinned(collection, logical_id)
-                .is_some_and(|pinned| pinned > 0)
-            {
-                return Err(Error::Malformed("owner state version rollback"));
+        const MAX_ATTEMPTS: usize = 4;
+
+        for _ in 0..MAX_ATTEMPTS {
+            let best = self
+                .list_raw_with_cid(collection, false)
+                .await?
+                .into_iter()
+                .filter_map(|(rkey, cid, _)| {
+                    Self::match_versioned_rkey(logical_id, &rkey).map(|ver| (ver, rkey, cid))
+                })
+                .max_by_key(|(ver, _, _)| *ver);
+            let Some((ver, rkey, list_cid)) = best else {
+                if self
+                    .version_floors
+                    .pinned(collection, logical_id)
+                    .is_some_and(|pinned| pinned > 0)
+                {
+                    return Err(Error::Malformed("owner state version rollback"));
+                }
+                return Ok(None);
+            };
+            // Check only: the record is not authenticated until the client opens
+            // it, so the floor is raised by the client after decryption.
+            self.version_floors.check(collection, logical_id, ver)?;
+            if let Some((rec, get_cid, _)) = self.get_with_cid_raw::<T>(collection, &rkey).await? {
+                return Ok(Some((rec, get_cid.or(list_cid), ver)));
             }
-            return Ok(None);
-        };
-        // Check only: the record is not authenticated until the client opens
-        // it, so the floor is raised by the client after decryption.
-        self.version_floors.check(collection, logical_id, ver)?;
-        Ok(Some((decode(value)?, cid, ver)))
+            // The selected version was concurrently compacted between `listRecords`
+            // and `getRecord`; retry the lookup up to `MAX_ATTEMPTS`.
+        }
+
+        // Every listing observed a current record, but each subsequent fetch lost
+        // a concurrent compaction race; surface a retryable conflict rather than
+        // misreporting absence or version rollback.
+        Err(Error::Conflict)
     }
 
     async fn list_versioned_cas<T: DeserializeOwned>(
@@ -1385,7 +1456,7 @@ impl SpaceMailboxStore {
             .pinned(collection, logical_id)
             .unwrap_or(0);
 
-        let next_ver = match expected_cid {
+        let (next_ver, prev_rkey) = match expected_cid {
             None => {
                 if !existing.is_empty() {
                     return Err(Error::Conflict);
@@ -1393,10 +1464,11 @@ impl SpaceMailboxStore {
                 if pinned > 0 {
                     return Err(Error::Malformed("owner state version rollback"));
                 }
-                1
+                (1, None)
             }
             Some(expected) => {
-                let Some((max_ver, _, max_cid)) = existing.iter().max_by_key(|(ver, _, _)| *ver)
+                let Some((max_ver, max_rkey, max_cid)) =
+                    existing.iter().max_by_key(|(ver, _, _)| *ver)
                 else {
                     if pinned > 0 {
                         return Err(Error::Malformed("owner state version rollback"));
@@ -1409,20 +1481,34 @@ impl SpaceMailboxStore {
                 if max_cid.as_deref() != Some(expected) {
                     return Err(Error::Conflict);
                 }
-                max_ver
+                let next_ver = max_ver
                     .checked_add(1)
-                    .ok_or_else(|| Error::Backend("cas version overflow".into()))?
+                    .ok_or_else(|| Error::Backend("cas version overflow".into()))?;
+                (next_ver, Some(max_rkey.clone()))
             }
         };
 
         let target_rkey = Self::versioned_cas_rkey(logical_id, next_ver);
-        let results = self
-            .apply_results(&[WriteOp::Create {
+        // Put `Create` first so concurrent writers racing on `next_ver` still
+        // fail atomically on `RecordAlreadyExists`, and readers never observe a
+        // missing-record gap while the immediate predecessor is compacted.
+        let mut writes = Vec::with_capacity(if prev_rkey.is_some() { 2 } else { 1 });
+        writes.push(WriteOp::Create {
+            collection,
+            rkey: Some(target_rkey),
+            value: encoded,
+        });
+        if let Some(prev) = &prev_rkey {
+            writes.push(WriteOp::Delete {
                 collection,
-                rkey: Some(target_rkey),
-                value: encoded,
-            }])
-            .await?;
+                rkey: prev.clone(),
+            });
+        }
+        let results = match self.apply_results(&writes).await {
+            Ok(results) => results,
+            Err(Error::NotFound("record")) if prev_rkey.is_some() => return Err(Error::Conflict),
+            Err(err) => return Err(err),
+        };
         let written_cid = results
             .into_iter()
             .next()
@@ -1430,6 +1516,35 @@ impl SpaceMailboxStore {
             .ok_or_else(|| Error::Backend("space create result missing cid".into()))?;
         self.version_floors
             .observe(collection, logical_id, next_ver)?;
+
+        // Best-effort cleanup of any remaining older versions (e.g. legacy
+        // unversioned records or pre-compaction history) in `MAX_WRITES` chunks.
+        let stale_rkeys: Vec<String> = existing
+            .into_iter()
+            .filter_map(|(_, rkey, _)| (Some(&rkey) != prev_rkey.as_ref()).then_some(rkey))
+            .collect();
+        for chunk in stale_rkeys.chunks(MAX_WRITES) {
+            if chunk.len() == 1 {
+                let _ = self.delete_record_idempotent(collection, &chunk[0]).await;
+                continue;
+            }
+            let deletes: Vec<WriteOp> = chunk
+                .iter()
+                .map(|rkey| WriteOp::Delete {
+                    collection,
+                    rkey: rkey.clone(),
+                })
+                .collect();
+            match self.apply(&deletes).await {
+                Ok(_) => {}
+                Err(Error::NotFound("record" | "repo")) => {
+                    for rkey in chunk {
+                        let _ = self.delete_record_idempotent(collection, rkey).await;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
         Ok(written_cid)
     }
 
@@ -1684,13 +1799,40 @@ impl MailboxStore for SpaceMailboxStore {
     }
 
     async fn list_epoch_members(&self, seq: u64) -> Result<Vec<EpochMember>> {
-        let prefix = format!("{}-", space_epoch_id(seq));
+        Ok(self
+            .list_epoch_members_in_range(seq, seq)
+            .await?
+            .remove(&seq)
+            .unwrap_or_default())
+    }
+
+    async fn list_epoch_members_in_range(
+        &self,
+        from_seq: u64,
+        to_seq_inclusive: u64,
+    ) -> Result<BTreeMap<u64, Vec<EpochMember>>> {
+        if from_seq > to_seq_inclusive {
+            return Ok(BTreeMap::new());
+        }
+        let min_rkey = format!("{}-", space_epoch_id(from_seq));
+        let max_rkey_exclusive = (to_seq_inclusive <= 999_999_999_999)
+            .then(|| format!("{}.", space_epoch_id(to_seq_inclusive)));
         // Filter by epoch prefix before decoding so a malformed or squatted member record in
-        // another epoch cannot DoS auditing or restoring the requested epoch.
-        let mut out = Vec::new();
-        for (k, _, v) in self.list_raw_with_cid(nsid::EPOCH_MEMBER, true).await? {
-            if k.starts_with(&prefix) {
-                out.push(decode(v)?);
+        // another epoch cannot DoS auditing or restoring the requested epoch range.
+        let mut out: BTreeMap<u64, Vec<EpochMember>> = BTreeMap::new();
+        for (k, _, v) in self
+            .list_raw_with_cid_bounded(
+                nsid::EPOCH_MEMBER,
+                true,
+                Some(&min_rkey),
+                max_rkey_exclusive.as_deref(),
+            )
+            .await?
+        {
+            if let Some(seq) = super::parse_epoch_member_rkey_seq(&k)
+                && (from_seq..=to_seq_inclusive).contains(&seq)
+            {
+                out.entry(seq).or_default().push(decode(v)?);
             }
         }
         Ok(out)
@@ -1955,12 +2097,18 @@ impl MailboxStore for SpaceMailboxStore {
     async fn delete_squatted_epoch(&self, seq: u64) -> Result<()> {
         let epoch_rkey = space_epoch_id(seq);
         let member_prefix = format!("{seq:012}-");
+        let max_rkey_exclusive = (seq <= 999_999_999_999).then(|| format!("{epoch_rkey}."));
         let mut writes: Vec<WriteOp> = self
-            .list_raw(nsid::EPOCH_MEMBER, false)
+            .list_raw_with_cid_bounded(
+                nsid::EPOCH_MEMBER,
+                false,
+                Some(&member_prefix),
+                max_rkey_exclusive.as_deref(),
+            )
             .await?
             .into_iter()
-            .filter(|(rkey, _)| rkey.starts_with(&member_prefix))
-            .map(|(rkey, _)| WriteOp::Delete {
+            .filter(|(rkey, _, _)| rkey.starts_with(&member_prefix))
+            .map(|(rkey, _, _)| WriteOp::Delete {
                 collection: nsid::EPOCH_MEMBER,
                 rkey,
             })
@@ -2338,6 +2486,202 @@ mod bounded_tests {
             Some(Error::Malformed("mailbox Space owner"))
         );
     }
+
+    fn epoch_member_json(seq: u64, dev_byte: u8) -> Value {
+        let member = EpochMember {
+            type_: nsid::EPOCH_MEMBER.to_owned(),
+            epoch_number: seq,
+            device_key_pubkey: Bytes::from_slice(&[dev_byte; 32]),
+            device_mac: Bytes::from_slice(&[dev_byte; 32]),
+            encrypted_entropy: None,
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+        };
+        json!({
+            "rkey": member.rkey(),
+            "value": serde_json::to_value(&member).unwrap(),
+        })
+    }
+
+    struct DescendingScripted(Arc<Scripted>);
+
+    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+    impl SpaceRpc for DescendingScripted {
+        async fn query(
+            &self,
+            nsid: &str,
+            params: &[(&str, String)],
+        ) -> core::result::Result<Vec<u8>, SpaceError> {
+            self.0.query(nsid, params).await
+        }
+
+        async fn procedure(
+            &self,
+            nsid: &str,
+            payload: &[u8],
+        ) -> core::result::Result<Vec<u8>, SpaceError> {
+            self.0.procedure(nsid, payload).await
+        }
+
+        fn guarantees_descending_rkey_order(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn epoch_member_listing_without_order_guarantee_reads_page_two_after_below_range_page_one() {
+        // The pinned `com.atproto.space.listRecords` lexicon has no sort
+        // guarantee: page 1 can contain only epoch 4 while page 2 holds epoch 5.
+        let transport = Scripted::new([
+            json!({
+                "records": [epoch_member_json(4, 0x44)],
+                "cursor": "c1",
+            }),
+            json!({
+                "records": [epoch_member_json(5, 0x55)],
+            }),
+        ]);
+        let members = block_on(store(transport.clone()).list_epoch_members(5)).unwrap();
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].device_key_pubkey.0, [0x55; 32]);
+        assert_eq!(
+            transport.replies.lock().unwrap().len(),
+            0,
+            "without a backend sort guarantee, page 2 must still be fetched"
+        );
+    }
+
+    #[test]
+    fn epoch_member_listing_stops_paginating_once_descending_keys_drop_below_target() {
+        let scripted = Scripted::new([
+            json!({
+                "records": [
+                    epoch_member_json(5, 0xbb),
+                    epoch_member_json(5, 0xaa),
+                    epoch_member_json(4, 0xff),
+                ],
+                "cursor": "c1",
+            }),
+            json!({
+                "records": [epoch_member_json(3, 0x11)],
+                "cursor": "c2",
+            }),
+            json!({
+                "records": [epoch_member_json(0, 0x01)],
+            }),
+        ]);
+        let transport: Arc<dyn SpaceRpc> = Arc::new(DescendingScripted(scripted.clone()));
+        let members = block_on(store(transport).list_epoch_members(5)).unwrap();
+        let keys: Vec<[u8; 32]> = members
+            .into_iter()
+            .map(|m| m.device_key_pubkey.array::<32>("k").unwrap())
+            .collect();
+        assert_eq!(keys, vec![[0xaa; 32], [0xbb; 32]]);
+        assert_eq!(
+            scripted.replies.lock().unwrap().len(),
+            2,
+            "older pages must not be fetched once descending rkeys drop below epoch 5"
+        );
+    }
+
+    #[test]
+    fn epoch_member_range_listing_stops_after_covering_contiguous_range() {
+        let scripted = Scripted::new([
+            json!({
+                "records": [
+                    epoch_member_json(5, 0x55),
+                    epoch_member_json(4, 0x44),
+                ],
+                "cursor": "c1",
+            }),
+            json!({
+                "records": [
+                    epoch_member_json(3, 0x33),
+                    epoch_member_json(2, 0x22),
+                ],
+                "cursor": "c2",
+            }),
+            json!({
+                "records": [epoch_member_json(1, 0x11)],
+            }),
+        ]);
+        let transport: Arc<dyn SpaceRpc> = Arc::new(DescendingScripted(scripted.clone()));
+        let ranged = block_on(store(transport).list_epoch_members_in_range(3, 4)).unwrap();
+        assert_eq!(ranged.keys().copied().collect::<Vec<_>>(), vec![3, 4]);
+        assert_eq!(ranged[&3][0].device_key_pubkey.0, [0x33; 32]);
+        assert_eq!(ranged[&4][0].device_key_pubkey.0, [0x44; 32]);
+        assert_eq!(
+            scripted.replies.lock().unwrap().len(),
+            1,
+            "page 3 must not be fetched once page 2 drops below epoch 3"
+        );
+    }
+
+    #[test]
+    fn epoch_member_listing_scans_all_pages_when_page_order_is_not_strictly_descending() {
+        // Case A: disorder within page 1 disables early termination even when
+        // the backend advertised descending order.
+        let within_page = Scripted::new([
+            json!({
+                "records": [
+                    epoch_member_json(4, 0x44),
+                    epoch_member_json(5, 0xaa),
+                ],
+                "cursor": "c1",
+            }),
+            json!({
+                "records": [epoch_member_json(5, 0xbb)],
+            }),
+        ]);
+        let transport: Arc<dyn SpaceRpc> = Arc::new(DescendingScripted(within_page.clone()));
+        let members = block_on(store(transport).list_epoch_members(5)).unwrap();
+        let keys: Vec<[u8; 32]> = members
+            .into_iter()
+            .map(|m| m.device_key_pubkey.array::<32>("k").unwrap())
+            .collect();
+        assert_eq!(keys, vec![[0xaa; 32], [0xbb; 32]]);
+        assert_eq!(within_page.replies.lock().unwrap().len(), 0);
+
+        // Case B: disorder across the page 1 -> page 2 boundary disables early termination.
+        let cross_page = Scripted::new([
+            json!({
+                "records": [
+                    epoch_member_json(6, 0xbb),
+                    epoch_member_json(6, 0xaa),
+                ],
+                "cursor": "c1",
+            }),
+            json!({
+                "records": [
+                    epoch_member_json(6, 0xcc),
+                    epoch_member_json(4, 0x44),
+                ],
+                "cursor": "c2",
+            }),
+            json!({
+                "records": [epoch_member_json(5, 0xdd)],
+            }),
+        ]);
+        let transport: Arc<dyn SpaceRpc> = Arc::new(DescendingScripted(cross_page.clone()));
+        let members = block_on(store(transport).list_epoch_members(5)).unwrap();
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].device_key_pubkey.0, [0xdd; 32]);
+        assert_eq!(cross_page.replies.lock().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn epoch_member_listing_skips_malformed_records_outside_target_range() {
+        let transport = Scripted::new([json!({
+            "records": [
+                {"rkey": format!("{}.squatted", space_epoch_id(5)), "value": {"bogus": true}},
+                epoch_member_json(5, 0xaa),
+                {"rkey": format!("{}-ff", space_epoch_id(4)), "value": {"bogus": true}},
+            ],
+        })]);
+        let members = block_on(store(transport).list_epoch_members(5)).unwrap();
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].device_key_pubkey.0, [0xaa; 32]);
+    }
 }
 
 #[cfg(test)]
@@ -2427,6 +2771,582 @@ mod writer_floor_migration_tests {
                         .unwrap();
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod versioned_cas_tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use futures::executor::block_on;
+    use serde_json::json;
+
+    use super::host::MemorySpaceHost;
+    use super::*;
+
+    const ALICE: &str = "did:plc:aliceversionedcastest";
+
+    #[derive(Default)]
+    struct RecordedRpc {
+        queries: Vec<(String, Vec<(String, String)>)>,
+        apply_batches: Vec<Vec<(String, String, String)>>,
+        delete_records: Vec<(String, String)>,
+    }
+
+    type QueryHook = Arc<dyn Fn(&str, &[(&str, String)]) + Send + Sync>;
+    type ProcedureHook = Arc<dyn Fn(&str, &Value) + Send + Sync>;
+
+    struct SpyRpc {
+        inner: Arc<dyn SpaceRpc>,
+        log: Arc<Mutex<RecordedRpc>>,
+        on_query: Option<QueryHook>,
+        on_procedure: Option<ProcedureHook>,
+    }
+
+    impl SpyRpc {
+        fn new(inner: Arc<dyn SpaceRpc>) -> (Arc<Self>, Arc<Mutex<RecordedRpc>>) {
+            let log = Arc::new(Mutex::new(RecordedRpc::default()));
+            (
+                Arc::new(Self {
+                    inner,
+                    log: log.clone(),
+                    on_query: None,
+                    on_procedure: None,
+                }),
+                log,
+            )
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+    impl SpaceRpc for SpyRpc {
+        async fn query(
+            &self,
+            nsid: &str,
+            params: &[(&str, String)],
+        ) -> core::result::Result<Vec<u8>, SpaceError> {
+            if let Some(hook) = &self.on_query {
+                hook(nsid, params);
+            }
+            self.log.lock().unwrap().queries.push((
+                nsid.to_owned(),
+                params
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), v.clone()))
+                    .collect(),
+            ));
+            self.inner.query(nsid, params).await
+        }
+
+        async fn procedure(
+            &self,
+            nsid: &str,
+            payload: &[u8],
+        ) -> core::result::Result<Vec<u8>, SpaceError> {
+            if let Ok(v) = serde_json::from_slice::<Value>(payload) {
+                if let Some(hook) = &self.on_procedure {
+                    hook(nsid, &v);
+                }
+                if nsid == endpoint::APPLY_WRITES
+                    && let Some(writes) = v["writes"].as_array()
+                {
+                    let batch = writes
+                        .iter()
+                        .map(|w| {
+                            (
+                                w["$type"].as_str().unwrap_or("").to_owned(),
+                                w["collection"].as_str().unwrap_or("").to_owned(),
+                                w["rkey"].as_str().unwrap_or("").to_owned(),
+                            )
+                        })
+                        .collect();
+                    self.log.lock().unwrap().apply_batches.push(batch);
+                } else if nsid == endpoint::DELETE_RECORD {
+                    self.log.lock().unwrap().delete_records.push((
+                        v["collection"].as_str().unwrap_or("").to_owned(),
+                        v["rkey"].as_str().unwrap_or("").to_owned(),
+                    ));
+                }
+            }
+            self.inner.procedure(nsid, payload).await
+        }
+    }
+
+    fn setup_host() -> (MemorySpaceHost, Arc<dyn SpaceRpc>) {
+        let host = MemorySpaceHost::new();
+        let client: Arc<dyn SpaceRpc> = Arc::new(host.client(ALICE));
+        let create = serde_json::to_vec(&json!({
+            "spaceType": MAILBOX_SPACE_TYPE,
+            "skey": MAILBOX_SKEY,
+            "policy": { "$type": "com.atproto.personalspace.policy" },
+        }))
+        .unwrap();
+        block_on(client.procedure(endpoint::CREATE_SPACE, &create)).unwrap();
+        (host, client)
+    }
+
+    fn make_store(rpc: Arc<dyn SpaceRpc>) -> SpaceMailboxStore {
+        SpaceMailboxStore::new(rpc, SpaceRef::mailbox(ALICE), ALICE).with_page_size(100)
+    }
+
+    fn read_state_record(tag: u8) -> ReadStateRecord {
+        ReadStateRecord::new(vec![tag; 32], 0, "2026-12-28T00:00:00.000Z".into()).unwrap()
+    }
+
+    #[test]
+    fn steady_state_compaction_keeps_only_latest_version_per_logical_id() {
+        let (_host, client) = setup_host();
+        let (spy, log) = SpyRpc::new(client);
+        let store = make_store(spy);
+
+        // Unrelated logical ID must stay untouched while `conv-a` advances.
+        let other_cid = block_on(store.put_versioned_cas(
+            nsid::READ_STATE,
+            "conv-other",
+            &read_state_record(99),
+            None,
+        ))
+        .unwrap();
+        assert!(!other_cid.is_empty());
+
+        let mut expected_cid: Option<String> = None;
+        for step in 1u8..=4 {
+            let cid = block_on(store.put_versioned_cas(
+                nsid::READ_STATE,
+                "conv-a",
+                &read_state_record(step),
+                expected_cid.as_deref(),
+            ))
+            .unwrap();
+            expected_cid = Some(cid);
+        }
+
+        // Only `conv-a-000000000004` and `conv-other-000000000001` remain.
+        let rkeys: Vec<String> = block_on(store.list_raw(nsid::READ_STATE, false))
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(
+            rkeys,
+            vec![
+                "conv-a-000000000004".to_owned(),
+                "conv-other-000000000001".to_owned(),
+            ]
+        );
+
+        // Every subsequent write puts `#create` before `#delete` and never emits `#update`.
+        let recorded = log.lock().unwrap();
+        assert!(recorded.delete_records.is_empty());
+        for batch in &recorded.apply_batches {
+            assert!(
+                !batch.iter().any(|(kind, _, _)| kind.ends_with("#update")),
+                "unexpected #update op: {batch:?}"
+            );
+            if batch.len() == 2 {
+                assert!(batch[0].0.ends_with("#create"));
+                assert!(batch[1].0.ends_with("#delete"));
+            }
+        }
+        drop(recorded);
+
+        let (rec, cid, ver) =
+            block_on(store.get_versioned_cas::<ReadStateRecord>(nsid::READ_STATE, "conv-a"))
+                .unwrap()
+                .unwrap();
+        assert_eq!(ver, 4);
+        assert_eq!(cid, expected_cid);
+        assert_eq!(rec.ciphertext.0, vec![4u8; 32]);
+    }
+
+    #[test]
+    fn legacy_multiversion_cleanup_chunks_by_max_writes_and_tolerates_concurrent_cleaners() {
+        let (host, client) = setup_host();
+
+        // Seed 1 legacy unversioned record + 205 versioned records (> MAX_WRITES = 200)
+        // plus 1 unrelated logical ID.
+        let legacy_total = MAX_WRITES + 5;
+        let mut seed_rkeys = Vec::with_capacity(legacy_total + 2);
+        seed_rkeys.push("conv-legacy".to_owned());
+        for v in 1..=legacy_total {
+            seed_rkeys.push(format!("conv-legacy-{v:012}"));
+        }
+        seed_rkeys.push("conv-untouched-000000000001".to_owned());
+
+        let mut last_cid = None;
+        for chunk in seed_rkeys.chunks(MAX_WRITES) {
+            let writes: Vec<Value> = chunk
+                .iter()
+                .map(|rkey| {
+                    json!({
+                        "$type": "com.atproto.space.applyWrites#create",
+                        "collection": nsid::READ_STATE,
+                        "rkey": rkey,
+                        "value": encode(&read_state_record(1)).unwrap(),
+                    })
+                })
+                .collect();
+            let body = serde_json::to_vec(&json!({
+                "space": SpaceRef::mailbox(ALICE).to_string(),
+                "repo": ALICE,
+                "validate": false,
+                "writes": writes,
+            }))
+            .unwrap();
+            let resp = block_on(client.procedure(endpoint::APPLY_WRITES, &body)).unwrap();
+            let out: ApplyWritesOut = decode_body(&resp).unwrap();
+            for (rkey, res) in chunk.iter().zip(out.results) {
+                if rkey == &format!("conv-legacy-{legacy_total:012}") {
+                    last_cid = res.cid;
+                }
+            }
+        }
+        let expected_cid = last_cid.expect("seeded highest version cid");
+
+        // Intercept the first post-create cleanup batch to simulate a concurrent
+        // cleaner deleting one of the stale rkeys before `applyWrites` runs.
+        let raced_cleaner = Arc::new(AtomicBool::new(false));
+        let raced_cleaner_cl = raced_cleaner.clone();
+        let host_cl = host.clone();
+        let log = Arc::new(Mutex::new(RecordedRpc::default()));
+        let spy: Arc<dyn SpaceRpc> = Arc::new(SpyRpc {
+            inner: client,
+            log: log.clone(),
+            on_query: None,
+            on_procedure: Some(Arc::new(move |nsid, body| {
+                if nsid == endpoint::APPLY_WRITES
+                    && let Some(writes) = body["writes"].as_array()
+                    && writes.iter().all(|w| {
+                        w["$type"].as_str() == Some("com.atproto.space.applyWrites#delete")
+                    })
+                    && !raced_cleaner_cl.swap(true, Ordering::SeqCst)
+                {
+                    host_cl.remove(
+                        &SpaceRef::mailbox(ALICE),
+                        ALICE,
+                        nsid::READ_STATE,
+                        "conv-legacy-000000000002",
+                    );
+                }
+            })),
+        });
+        let store = make_store(spy);
+
+        block_on(store.put_versioned_cas(
+            nsid::READ_STATE,
+            "conv-legacy",
+            &read_state_record(7),
+            Some(&expected_cid),
+        ))
+        .unwrap();
+
+        assert!(
+            raced_cleaner.load(Ordering::SeqCst),
+            "concurrent cleaner hook should have fired"
+        );
+
+        let recorded = log.lock().unwrap();
+        for batch in &recorded.apply_batches {
+            assert!(
+                batch.len() <= MAX_WRITES,
+                "applyWrites batch exceeded MAX_WRITES ({}): {}",
+                MAX_WRITES,
+                batch.len()
+            );
+        }
+        assert!(
+            !recorded.delete_records.is_empty(),
+            "expected fallback to delete_record_idempotent after concurrent cleaner NotFound"
+        );
+        drop(recorded);
+
+        let remaining: Vec<String> = block_on(store.list_raw(nsid::READ_STATE, false))
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        let expected_latest = format!("conv-legacy-{:012}", legacy_total + 1);
+        assert_eq!(
+            remaining,
+            vec![expected_latest, "conv-untouched-000000000001".to_owned()]
+        );
+    }
+
+    #[test]
+    fn get_versioned_cas_lists_without_values_and_fetches_only_latest_record() {
+        let (_host, client) = setup_host();
+
+        // Seed multiple versions + another conversation directly so `listRecords` sees >1 record.
+        let writes: Vec<Value> = [
+            ("conv-target-000000000001", 1u8),
+            ("conv-target-000000000002", 2u8),
+            ("conv-target-000000000003", 3u8),
+            ("conv-other-000000000001", 9u8),
+        ]
+        .into_iter()
+        .map(|(rkey, tag)| {
+            json!({
+                "$type": "com.atproto.space.applyWrites#create",
+                "collection": nsid::READ_STATE,
+                "rkey": rkey,
+                "value": encode(&read_state_record(tag)).unwrap(),
+            })
+        })
+        .collect();
+        let body = serde_json::to_vec(&json!({
+            "space": SpaceRef::mailbox(ALICE).to_string(),
+            "repo": ALICE,
+            "validate": false,
+            "writes": writes,
+        }))
+        .unwrap();
+        block_on(client.procedure(endpoint::APPLY_WRITES, &body)).unwrap();
+
+        let (spy, log) = SpyRpc::new(client);
+        let store = make_store(spy);
+
+        let (rec, cid, ver) =
+            block_on(store.get_versioned_cas::<ReadStateRecord>(nsid::READ_STATE, "conv-target"))
+                .unwrap()
+                .unwrap();
+        assert_eq!(ver, 3);
+        assert!(cid.is_some());
+        assert_eq!(rec.ciphertext.0, vec![3u8; 32]);
+
+        let recorded = log.lock().unwrap();
+        let list_queries: Vec<_> = recorded
+            .queries
+            .iter()
+            .filter(|(ep, _)| ep == endpoint::LIST_RECORDS)
+            .collect();
+        assert_eq!(list_queries.len(), 1);
+        assert!(
+            list_queries[0]
+                .1
+                .iter()
+                .any(|(k, v)| k == "excludeValues" && v == "true"),
+            "listRecords must pass excludeValues=true: {:?}",
+            list_queries[0].1
+        );
+
+        let get_queries: Vec<_> = recorded
+            .queries
+            .iter()
+            .filter(|(ep, _)| ep == endpoint::GET_RECORD)
+            .collect();
+        assert_eq!(get_queries.len(), 1);
+        assert!(
+            get_queries[0]
+                .1
+                .iter()
+                .any(|(k, v)| k == "rkey" && v == "conv-target-000000000003"),
+            "getRecord must fetch only the highest version: {:?}",
+            get_queries[0].1
+        );
+    }
+
+    #[test]
+    fn get_versioned_cas_retries_on_concurrent_compaction_without_false_rollback() {
+        let (host, client) = setup_host();
+        let writer_store = make_store(client.clone());
+
+        let v1_cid = block_on(writer_store.put_versioned_cas(
+            nsid::READ_STATE,
+            "conv-race",
+            &read_state_record(1),
+            None,
+        ))
+        .unwrap();
+
+        // Intercept the first `getRecord` for v1 and compact v1 -> v2 before it executes.
+        let compacted_once = Arc::new(AtomicBool::new(false));
+        let compacted_once_cl = compacted_once.clone();
+        let host_cl = host.clone();
+        let v1_cid_cl = v1_cid.clone();
+        let log = Arc::new(Mutex::new(RecordedRpc::default()));
+        let spy: Arc<dyn SpaceRpc> = Arc::new(SpyRpc {
+            inner: client.clone(),
+            log: log.clone(),
+            on_query: Some(Arc::new(move |nsid, params| {
+                if nsid == endpoint::GET_RECORD
+                    && params
+                        .iter()
+                        .any(|(k, v)| *k == "rkey" && v == "conv-race-000000000001")
+                    && !compacted_once_cl.swap(true, Ordering::SeqCst)
+                {
+                    std::thread::scope(|s| {
+                        s.spawn(|| {
+                            let concurrent = make_store(Arc::new(host_cl.client(ALICE)));
+                            block_on(concurrent.put_versioned_cas(
+                                nsid::READ_STATE,
+                                "conv-race",
+                                &read_state_record(2),
+                                Some(&v1_cid_cl),
+                            ))
+                            .unwrap();
+                        })
+                        .join()
+                        .unwrap();
+                    });
+                }
+            })),
+            on_procedure: None,
+        });
+        let reader_store = make_store(spy);
+        // Pin version floor at v1 so a spurious NotFound would have triggered rollback
+        // if retries were not in place.
+        reader_store
+            .version_floors
+            .observe(nsid::READ_STATE, "conv-race", 1)
+            .unwrap();
+
+        let (rec, cid, ver) = block_on(
+            reader_store.get_versioned_cas::<ReadStateRecord>(nsid::READ_STATE, "conv-race"),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(compacted_once.load(Ordering::SeqCst));
+        assert_eq!(ver, 2);
+        assert!(cid.is_some());
+        assert_eq!(rec.ciphertext.0, vec![2u8; 32]);
+
+        let recorded = log.lock().unwrap();
+        let list_count = recorded
+            .queries
+            .iter()
+            .filter(|(ep, _)| ep == endpoint::LIST_RECORDS)
+            .count();
+        let get_count = recorded
+            .queries
+            .iter()
+            .filter(|(ep, _)| ep == endpoint::GET_RECORD)
+            .count();
+        assert_eq!(list_count, 2, "expected initial list + 1 retry list");
+        assert_eq!(get_count, 2, "expected missed v1 get + successful v2 get");
+        drop(recorded);
+
+        // If v2 is genuinely deleted while floor is pinned at v1, rollback still fails closed.
+        block_on(reader_store.delete_record_idempotent(nsid::READ_STATE, "conv-race-000000000002"))
+            .unwrap();
+        assert_eq!(
+            block_on(
+                reader_store.get_versioned_cas::<ReadStateRecord>(nsid::READ_STATE, "conv-race")
+            )
+            .unwrap_err(),
+            Error::Malformed("owner state version rollback")
+        );
+
+        // Without a pinned floor, a genuinely absent logical ID still returns Ok(None).
+        assert!(
+            block_on(
+                reader_store.get_versioned_cas::<ReadStateRecord>(nsid::READ_STATE, "conv-absent")
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // Exhausting all 4 attempts against a continuously advancing writer must return
+        // a retryable Conflict both without and with a pinned floor.
+        for (logical_id, pin_floor) in [
+            ("conv-exhaust-unpinned", false),
+            ("conv-exhaust-pinned", true),
+        ] {
+            let initial_cid = block_on(writer_store.put_versioned_cas(
+                nsid::READ_STATE,
+                logical_id,
+                &read_state_record(1),
+                None,
+            ))
+            .unwrap();
+
+            let writer_state = Arc::new(Mutex::new((1u8, initial_cid)));
+            let writer_state_cl = writer_state.clone();
+            let compactions = Arc::new(AtomicUsize::new(0));
+            let compactions_cl = compactions.clone();
+            let host_cl = host.clone();
+            let logical_id_owned = logical_id.to_owned();
+            let exhaust_log = Arc::new(Mutex::new(RecordedRpc::default()));
+            let exhaust_spy: Arc<dyn SpaceRpc> = Arc::new(SpyRpc {
+                inner: client.clone(),
+                log: exhaust_log.clone(),
+                on_query: Some(Arc::new(move |nsid, params| {
+                    if nsid != endpoint::GET_RECORD {
+                        return;
+                    }
+                    let mut state = writer_state_cl.lock().unwrap();
+                    let expected_rkey = format!("{logical_id_owned}-{:012}", state.0);
+                    if !params
+                        .iter()
+                        .any(|(k, v)| *k == "rkey" && v == &expected_rkey)
+                    {
+                        return;
+                    }
+                    let next_ver = state.0 + 1;
+                    let prev_cid = state.1.clone();
+                    let next_cid = std::thread::scope(|s| {
+                        s.spawn(|| {
+                            let concurrent = make_store(Arc::new(host_cl.client(ALICE)));
+                            block_on(concurrent.put_versioned_cas(
+                                nsid::READ_STATE,
+                                &logical_id_owned,
+                                &read_state_record(next_ver),
+                                Some(&prev_cid),
+                            ))
+                            .unwrap()
+                        })
+                        .join()
+                        .unwrap()
+                    });
+                    *state = (next_ver, next_cid);
+                    compactions_cl.fetch_add(1, Ordering::SeqCst);
+                })),
+                on_procedure: None,
+            });
+            let exhaust_reader = make_store(exhaust_spy);
+            if pin_floor {
+                exhaust_reader
+                    .version_floors
+                    .observe(nsid::READ_STATE, logical_id, 1)
+                    .unwrap();
+            }
+
+            assert_eq!(
+                block_on(
+                    exhaust_reader
+                        .get_versioned_cas::<ReadStateRecord>(nsid::READ_STATE, logical_id)
+                )
+                .unwrap_err(),
+                Error::Conflict,
+                "exhausted compaction retries should return Conflict (pin_floor={pin_floor})"
+            );
+            assert_eq!(compactions.load(Ordering::SeqCst), 4);
+
+            let recorded = exhaust_log.lock().unwrap();
+            let list_count = recorded
+                .queries
+                .iter()
+                .filter(|(ep, _)| ep == endpoint::LIST_RECORDS)
+                .count();
+            let get_count = recorded
+                .queries
+                .iter()
+                .filter(|(ep, _)| ep == endpoint::GET_RECORD)
+                .count();
+            assert_eq!(list_count, 4, "expected 4 list attempts");
+            assert_eq!(get_count, 4, "expected 4 raced get attempts");
+            drop(recorded);
+
+            // Confirm the writer actually advanced to v5 and is readable once uncontested.
+            let (rec, cid, ver) = block_on(
+                writer_store.get_versioned_cas::<ReadStateRecord>(nsid::READ_STATE, logical_id),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(ver, 5);
+            assert!(cid.is_some());
+            assert_eq!(rec.ciphertext.0, vec![5u8; 32]);
         }
     }
 }
