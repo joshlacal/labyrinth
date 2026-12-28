@@ -613,28 +613,9 @@ fn space_ref_round_trips() {
         "at:space/did:plc:alice/blue.catbird.partridge.mailbox/self"
     );
     assert_eq!(SpaceRef::parse(&s).unwrap(), r);
-    // Alpha-form URIs read back from storage still normalize (TODO: remove before beta).
-    assert_eq!(
-        SpaceRef::parse_hedged("at://did:plc:alice/space/blue.catbird.partridge.mailbox/self")
-            .unwrap(),
-        r
-    );
-    assert_eq!(
-        SpaceRef::parse_hedged("at:space/did:plc:alice/blue.catbird.partridge.mailbox/self")
-            .unwrap(),
-        r
-    );
-    assert_eq!(
-        SpaceRef::parse_hedged("at://did:plc:alice/space/blue.catbird.partridge.mailbox/self")
-            .unwrap(),
-        r
-    );
-    assert!(
-        SpaceRef::parse_hedged("at://space/did:plc:alice/blue.catbird.partridge.mailbox/self")
-            .is_err()
-    );
     for bad in [
         "at://did:plc:alice/space/blue.catbird.partridge.mailbox/self",
+        "at://space/did:plc:alice/blue.catbird.partridge.mailbox/self",
         "did:plc:alice/space/x/y",
         "at:space/did:plc:alice/x",
         "at:space/did:plc:alice/x/y/did:plc:bob/c/k",

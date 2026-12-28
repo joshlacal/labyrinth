@@ -307,7 +307,7 @@ fn acf_b5683982_and_acf_bdbc32bd_archive_v2_device_binding_and_removed_leaf_reje
     let seq_sk = P256SigningKey::from_bytes((&[0x42u8; 32]).into()).unwrap();
     let seq_vk_sec1 = seq_sk
         .verifying_key()
-        .to_encoded_point(false)
+        .to_sec1_point(false)
         .as_bytes()
         .to_vec();
     net.set_sequencer_receipt_key(

@@ -9,12 +9,7 @@ use hmac::{Hmac, KeyInit as _, Mac as _};
 use p256::{
     AffinePoint, ProjectivePoint, Scalar, U256,
     ecdsa::{Signature, SigningKey, VerifyingKey, signature::Signer as _},
-    elliptic_curve::{
-        Group as _,
-        group::Curve as _,
-        ops::{Invert as _, Reduce},
-        point::AffineCoordinates as _,
-    },
+    elliptic_curve::{Group as _, group::Curve as _, ops::Reduce, point::AffineCoordinates as _},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -214,18 +209,88 @@ pub fn receipt_key_generation(sequencer_did: &str, key_id: &str) -> Result<u64> 
         })
 }
 
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for p256::ecdsa::SigningKey {}
+    impl Sealed for p256::ecdsa::VerifyingKey {}
+    #[cfg(feature = "p256-013-compat")]
+    impl Sealed for p256_013::ecdsa::SigningKey {}
+    #[cfg(feature = "p256-013-compat")]
+    impl Sealed for p256_013::ecdsa::VerifyingKey {}
+}
+
+/// Sealed compatibility trait allowing [`sign_sequencer_receipt`] to accept
+/// `p256 0.14` (and, when `p256-013-compat` is enabled, `p256 0.13`) ECDSA
+/// signing keys during the cross-repo `p256` migration.
+pub trait ReceiptSigningKey: sealed::Sealed {
+    #[doc(hidden)]
+    fn sign_receipt_transcript(&self, transcript: &[u8]) -> [u8; ES256_SIG_LEN];
+}
+
+impl ReceiptSigningKey for SigningKey {
+    fn sign_receipt_transcript(&self, transcript: &[u8]) -> [u8; ES256_SIG_LEN] {
+        let raw_sig: Signature = self.sign(transcript);
+        raw_sig.normalize_s().to_bytes().into()
+    }
+}
+
+#[cfg(feature = "p256-013-compat")]
+impl ReceiptSigningKey for p256_013::ecdsa::SigningKey {
+    fn sign_receipt_transcript(&self, transcript: &[u8]) -> [u8; ES256_SIG_LEN] {
+        let raw_sig: p256_013::ecdsa::Signature =
+            p256_013::ecdsa::signature::Signer::sign(self, transcript);
+        raw_sig.normalize_s().unwrap_or(raw_sig).to_bytes().into()
+    }
+}
+
+/// Sealed compatibility trait allowing [`verify_sequencer_receipt`] to accept
+/// `p256 0.14` (and, when `p256-013-compat` is enabled, `p256 0.13`) ECDSA
+/// verifying keys during the cross-repo `p256` migration.
+pub trait ReceiptVerifyingKey: sealed::Sealed {
+    #[doc(hidden)]
+    fn receipt_sec1_compressed(&self) -> Result<[u8; 33]>;
+
+    #[doc(hidden)]
+    fn as_p256_verifying_key(&self) -> Option<&VerifyingKey> {
+        None
+    }
+}
+
+impl ReceiptVerifyingKey for VerifyingKey {
+    fn receipt_sec1_compressed(&self) -> Result<[u8; 33]> {
+        let encoded = self.to_sec1_point(true);
+        encoded
+            .as_bytes()
+            .try_into()
+            .map_err(|_| ProtocolError::BadReceiptSignature)
+    }
+
+    fn as_p256_verifying_key(&self) -> Option<&VerifyingKey> {
+        Some(self)
+    }
+}
+
+#[cfg(feature = "p256-013-compat")]
+impl ReceiptVerifyingKey for p256_013::ecdsa::VerifyingKey {
+    fn receipt_sec1_compressed(&self) -> Result<[u8; 33]> {
+        let encoded = self.to_encoded_point(true);
+        encoded
+            .as_bytes()
+            .try_into()
+            .map_err(|_| ProtocolError::BadReceiptSignature)
+    }
+}
+
 /// Sign a `SequencerReceiptPayload` with ES256 (`sig.normalize_s()` low-S canonical).
-pub fn sign_sequencer_receipt(
-    sk: &SigningKey,
+pub fn sign_sequencer_receipt<K: ReceiptSigningKey + ?Sized>(
+    sk: &K,
     key_id: &str,
     payload: &SequencerReceiptPayload,
 ) -> Result<SignedSequencerReceipt> {
     payload.validate_structure()?;
     receipt_key_generation(&payload.sequencer_did, key_id)?;
     let transcript = payload.canonical_signing_bytes(key_id);
-    let raw_sig: Signature = sk.sign(&transcript);
-    let normalized = raw_sig.normalize_s().unwrap_or(raw_sig);
-    let sig_bytes: [u8; ES256_SIG_LEN] = normalized.to_bytes().into();
+    let sig_bytes = sk.sign_receipt_transcript(&transcript);
     Ok(SignedSequencerReceipt {
         payload: payload.clone(),
         key_id: key_id.to_string(),
@@ -333,11 +398,11 @@ fn verify_es256_prehashed_comb(
     sig_bytes: &[u8; ES256_SIG_LEN],
 ) -> Result<()> {
     let sig = Signature::from_slice(sig_bytes).map_err(|_| ProtocolError::BadReceiptSignature)?;
-    let normalized = sig.normalize_s().unwrap_or(sig);
+    let normalized = sig.normalize_s();
     let (r, s) = normalized.split_scalars();
     let s_inv: Scalar =
         Option::from(s.as_ref().invert_vartime()).ok_or(ProtocolError::BadReceiptSignature)?;
-    let z = <Scalar as Reduce<U256>>::reduce_bytes(digest);
+    let z = <Scalar as Reduce<U256>>::reduce(&U256::from_be_slice(digest.as_slice()));
     let u1 = z * s_inv;
     let u2 = (*r.as_ref()) * s_inv;
     let u1_bytes: [u8; 32] = u1.to_bytes().into();
@@ -374,7 +439,8 @@ fn verify_es256_prehashed_comb(
     if !started || bool::from(acc.to_affine().is_identity()) {
         return Err(ProtocolError::BadReceiptSignature);
     }
-    let x_reduced = <Scalar as Reduce<U256>>::reduce_bytes(&acc.to_affine().x());
+    let x_reduced =
+        <Scalar as Reduce<U256>>::reduce(&U256::from_be_slice(acc.to_affine().x().as_slice()));
     if x_reduced == *r.as_ref() {
         Ok(())
     } else {
@@ -399,18 +465,14 @@ fn validate_receipt_envelope(
 
 /// Verify a `SignedSequencerReceipt` against `expected_sequencer_did` and the
 /// exact P-256 verification method named by `receipt.key_id`.
-pub fn verify_sequencer_receipt(
-    pk: &VerifyingKey,
+pub fn verify_sequencer_receipt<K: ReceiptVerifyingKey + ?Sized>(
+    pk: &K,
     expected_sequencer_did: &str,
     receipt: &SignedSequencerReceipt,
 ) -> Result<()> {
     validate_receipt_envelope(expected_sequencer_did, receipt)?;
-    let encoded = pk.to_encoded_point(true);
-    let sec1: &[u8; 33] = encoded
-        .as_bytes()
-        .try_into()
-        .map_err(|_| ProtocolError::BadReceiptSignature)?;
-    let q_table = cached_q_table(sec1, Some(pk))?;
+    let sec1 = pk.receipt_sec1_compressed()?;
+    let q_table = cached_q_table(&sec1, pk.as_p256_verifying_key())?;
     let digest = receipt.payload.signing_digest(&receipt.key_id);
     verify_es256_prehashed_comb(&q_table, &digest, &receipt.signature)
 }
@@ -444,5 +506,42 @@ pub fn verify_archived_item_commitment(
         Ok(())
     } else {
         Err(ProtocolError::ReceiptCommitmentMismatch)
+    }
+}
+
+#[cfg(all(test, feature = "p256-013-compat"))]
+mod p256_compat_tests {
+    use super::*;
+
+    #[test]
+    fn p256_013_and_014_keys_interoperate_in_receipt_sign_and_verify() {
+        let raw_sk = [0x42u8; 32];
+        let sk_14 = SigningKey::from_bytes((&raw_sk).into()).unwrap();
+        let vk_14 = *sk_14.verifying_key();
+        let sk_13 = p256_013::ecdsa::SigningKey::from_bytes((&raw_sk).into()).unwrap();
+        let vk_13 = *sk_13.verifying_key();
+
+        let ds = "did:web:ds.catbird.example";
+        let kid = expected_receipt_key_id(ds);
+        let payload = SequencerReceiptPayload {
+            sequencer_did: ds.to_owned(),
+            conversation_id: "conv-compat".to_owned(),
+            group_id: vec![0xab; GROUP_ID_LEN],
+            epoch: 7,
+            sender_device_did_url: "did:plc:alice#dev1".to_owned(),
+            entry_id: "entry-1".to_owned(),
+            archive_commitment: compute_archive_commitment(&[0x11; FRAME_NONCE_LEN], b"payload"),
+            seq: 1,
+            issued_at_ms: 1_700_000_000_000,
+        };
+
+        let signed_13 = sign_sequencer_receipt(&sk_13, &kid, &payload).unwrap();
+        let signed_14 = sign_sequencer_receipt(&sk_14, &kid, &payload).unwrap();
+        assert_eq!(signed_13.signature, signed_14.signature);
+
+        verify_sequencer_receipt(&vk_14, ds, &signed_13).unwrap();
+        verify_sequencer_receipt(&vk_13, ds, &signed_14).unwrap();
+        verify_sequencer_receipt(&vk_13, ds, &signed_13).unwrap();
+        verify_sequencer_receipt(&vk_14, ds, &signed_14).unwrap();
     }
 }

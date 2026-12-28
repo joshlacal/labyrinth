@@ -279,7 +279,7 @@ fn replay_labyrinth_backup_itf() {
     let sequencer = P256SigningKey::from_bytes((&[0x42u8; 32]).into()).unwrap();
     let pub_sec1 = sequencer
         .verifying_key()
-        .to_encoded_point(true)
+        .to_sec1_point(true)
         .as_bytes()
         .to_vec();
     net.set_sequencer_receipt_key(

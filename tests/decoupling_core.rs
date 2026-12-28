@@ -171,12 +171,12 @@ fn cb44_offline_receipt_migration_and_device_bindings_survive_dead_ds() {
     let ds2_sk = SigningKey::from_bytes((&[0x22u8; 32]).into()).unwrap();
     let ds1_sec1 = ds1_sk
         .verifying_key()
-        .to_encoded_point(true)
+        .to_sec1_point(true)
         .as_bytes()
         .to_vec();
     let ds2_sec1 = ds2_sk
         .verifying_key()
-        .to_encoded_point(true)
+        .to_sec1_point(true)
         .as_bytes()
         .to_vec();
 
@@ -532,7 +532,7 @@ fn cb45_shard_status_gap_detection_owner_merge_and_idempotent_checkpoint() {
             did: DS1.to_owned(),
             public_key_sec1: ds_sk
                 .verifying_key()
-                .to_encoded_point(true)
+                .to_sec1_point(true)
                 .as_bytes()
                 .to_vec(),
         },

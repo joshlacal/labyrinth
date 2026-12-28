@@ -38,12 +38,6 @@ allow = [
 [licenses.private]
 ignore = true
 
-# First-party sibling path crate in joshlacal/catbird-atproto (internal, unpublished).
-[[licenses.clarify]]
-crate = "atproto-spaces"
-expression = "MIT OR Apache-2.0"
-license-files = []
-
 [bans]
 multiple-versions = "deny"
 wildcards = "allow"

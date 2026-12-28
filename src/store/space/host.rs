@@ -907,16 +907,14 @@ impl SpaceClient {
         let data = s.repo_lthash_digest(space, repo);
         let mut entries: Vec<_> = r
             .values()
-            .map(
-                |(collection, rkey, val)| atproto_spaces::star::StarRecordEntry {
-                    path: format!("{collection}/{rkey}"),
-                    record_dagcbor: json_to_canonical_dagcbor(val),
-                },
-            )
+            .map(|(collection, rkey, val)| super::star::StarRecordEntry {
+                path: format!("{collection}/{rkey}"),
+                record_dagcbor: json_to_canonical_dagcbor(val),
+            })
             .collect();
         entries.sort_by(|a, b| a.path.cmp(&b.path));
-        let star_bytes = atproto_spaces::star::write_star_repo(space, repo, &rev, &data, &entries)
-            .map_err(|e| err(500, "InternalServerError", e.to_string()))?;
+        let star_bytes = super::star::write_star_repo(space, repo, &rev, &data, &entries)
+            .map_err(|e| err(500, "InternalServerError", e))?;
         let mut resp_headers = Vec::new();
         if let Some(accept) = req_headers
             .iter()

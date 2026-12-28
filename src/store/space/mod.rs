@@ -2,9 +2,11 @@
 //! conversation history (`SPEC §9`, Gates 1, 3, and 5).
 
 pub mod host;
+pub(crate) mod star;
 pub mod thread;
 
 pub use petrel_spaces;
+pub use star::{ParsedStarRepo, VerifiedStarRecord};
 pub use thread::{SequencedSpaceThreadStore, SpaceThreadStore, batch_cid};
 
 use std::collections::{BTreeMap, HashMap};

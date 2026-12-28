@@ -319,11 +319,7 @@ mod tests {
             sequencer_did: ds1.to_owned(),
             key_id: kid1.clone(),
             alg: "ES256".to_owned(),
-            public_key_sec1: sk1
-                .verifying_key()
-                .to_encoded_point(true)
-                .as_bytes()
-                .to_vec(),
+            public_key_sec1: sk1.verifying_key().to_sec1_point(true).as_bytes().to_vec(),
             min_epoch: 0,
             max_epoch: Some(4),
             group_context_anchor: b"gc-0".to_vec(),
@@ -333,11 +329,7 @@ mod tests {
             sequencer_did: ds2.to_owned(),
             key_id: kid2.clone(),
             alg: "ES256".to_owned(),
-            public_key_sec1: sk2
-                .verifying_key()
-                .to_encoded_point(true)
-                .as_bytes()
-                .to_vec(),
+            public_key_sec1: sk2.verifying_key().to_sec1_point(true).as_bytes().to_vec(),
             min_epoch: 5,
             max_epoch: None,
             group_context_anchor: b"gc-5".to_vec(),

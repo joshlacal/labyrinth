@@ -6,6 +6,14 @@ rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 description = "Zero-secrets Partridge (Labyrinth) protocol verification & hybrid-PQ transit primitives (I13 receipts, archive commitments, EpochPublic chain + promotionSig, V3 PQ share transit)"
 
+[features]
+default = ["p256-013-compat"]
+# Transitional compatibility boundary allowing consumers still on `p256 0.13`
+# (`catbird-mls`, `mls-ds`) to pass `p256 0.13` ECDSA keys to
+# `receipt::{sign_sequencer_receipt, verify_sequencer_receipt}` alongside
+# `p256 0.14` callers.
+p256-013-compat = ["dep:p256_013"]
+
 [dependencies]
 aes-gcm = { workspace = true }
 base64 = { workspace = true }
@@ -17,7 +25,9 @@ hkdf = { workspace = true }
 hmac = { workspace = true }
 ml-kem = { workspace = true }
 p256 = { workspace = true }
+p256_013 = { package = "p256", version = "0.13", features = ["ecdsa"], optional = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 sha2 = { workspace = true }
 subtle = { workspace = true }
 thiserror = { workspace = true }
@@ -28,6 +38,5 @@ zeroize = { workspace = true }
 getrandom = { workspace = true, features = ["wasm_js"] }
 
 [dev-dependencies]
-serde_json = { workspace = true }
 ed25519-dalek = { workspace = true, features = ["rand_core"] }
 rand_core = { workspace = true }

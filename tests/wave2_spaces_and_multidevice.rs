@@ -279,7 +279,7 @@ fn nov12_list_writers_memberspace_authorize_mac_and_star_end_to_end() {
 
     let alice_threads = h.threads(ALICE, 1);
     let circle_space =
-        SpaceRef::parse_hedged("at:space/did:plc:alice/blue.catbird.circles.circle/close-friends")
+        SpaceRef::parse("at:space/did:plc:alice/blue.catbird.circles.circle/close-friends")
             .unwrap();
     assert_eq!(
         circle_space.to_string(),

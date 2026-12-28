@@ -98,7 +98,7 @@ impl World {
         let sequencer = SigningKey::from_bytes((&[0x42u8; 32]).into()).unwrap();
         let public_key_sec1 = sequencer
             .verifying_key()
-            .to_encoded_point(true)
+            .to_sec1_point(true)
             .as_bytes()
             .to_vec();
         net.set_sequencer_receipt_key(

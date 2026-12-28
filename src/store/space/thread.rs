@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
-use atproto_spaces::star::ParsedStarRepo;
+use super::star::{ParsedStarRepo, StarReadError, VerifiedStarRecord};
 use petrel_spaces::MacProfile;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -104,7 +104,7 @@ fn star_repo_approx_bytes(repo: &ParsedStarRepo) -> usize {
         .saturating_add(repo.rev.len());
     for rec in &repo.records {
         total = total
-            .saturating_add(core::mem::size_of::<atproto_spaces::star::VerifiedStarRecord>())
+            .saturating_add(core::mem::size_of::<VerifiedStarRecord>())
             .saturating_add(rec.path.len())
             .saturating_add(rec.collection.len())
             .saturating_add(rec.rkey.len())
@@ -869,27 +869,20 @@ impl SpaceThreadStore {
         {
             return Err(Error::BadSignature);
         }
-        let mut floor_error = None;
-        let parsed =
-            atproto_spaces::star::read_star_repo_authenticated(&body, space_str, repo, |meta| {
-                if meta.rev != verified.rev.as_str() || meta.data != verified.data {
-                    return Err(atproto_spaces::SpacesError::MacMismatch(
-                        "STAR metadata and signed commit differ".into(),
-                    ));
-                }
-                if let Err(error) = floors.observe(space_str, repo, &meta.rev) {
-                    floor_error = Some(error);
-                    return Err(atproto_spaces::SpacesError::FutureRev(meta.rev.clone()));
-                }
-                Ok(())
-            });
-        if let Some(error) = floor_error {
-            return Err(error);
-        }
-        parsed.map_err(|error| match error {
-            atproto_spaces::SpacesError::MacMismatch(_) => Error::BadSignature,
-            _ => Error::Malformed("STAR repository archive"),
-        })
+        let parsed = super::star::read_star_repo_authenticated(
+            &body,
+            space_str,
+            repo,
+            &verified.rev,
+            &verified.data,
+            MAX_SPACE_RESPONSE_BYTES,
+        )
+        .map_err(|error| match error {
+            StarReadError::MacMismatch => Error::BadSignature,
+            StarReadError::Malformed => Error::Malformed("STAR repository archive"),
+        })?;
+        floors.observe(space_str, repo, &parsed.rev)?;
+        Ok(parsed)
     }
 
     async fn fetch_repo_star_authenticated_raw(

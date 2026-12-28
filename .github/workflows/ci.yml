@@ -35,7 +35,7 @@ jobs:
           set -euo pipefail
           ws="$(mktemp -d "${RUNNER_TEMP}/labyrinth-ci.XXXXXX")"
           cp -a . "${ws}/labyrinth"
-          ./.github/scripts/checkout-siblings.sh --dest "${ws}" Petrel catbird-atproto PetrelCatbird
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" Petrel PetrelCatbird
           echo "CI_REPO=${ws}/labyrinth" >> "${GITHUB_ENV}"
           echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/target" >> "${GITHUB_ENV}"
       - name: Install Rust toolchain
@@ -89,7 +89,7 @@ jobs:
           set -euo pipefail
           ws="$(mktemp -d "${RUNNER_TEMP}/labyrinth-msrv.XXXXXX")"
           cp -a . "${ws}/labyrinth"
-          ./.github/scripts/checkout-siblings.sh --dest "${ws}" Petrel catbird-atproto
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" Petrel
           echo "CI_REPO=${ws}/labyrinth" >> "${GITHUB_ENV}"
           echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/target" >> "${GITHUB_ENV}"
       - name: Verify declared workspace MSRV matches CI pin
@@ -153,7 +153,7 @@ jobs:
           set -euo pipefail
           ws="$(mktemp -d "${RUNNER_TEMP}/labyrinth-mutants.XXXXXX")"
           cp -a . "${ws}/labyrinth"
-          ./.github/scripts/checkout-siblings.sh --dest "${ws}" Petrel catbird-atproto PetrelCatbird
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" Petrel PetrelCatbird
           echo "CI_REPO=${ws}/labyrinth" >> "${GITHUB_ENV}"
           echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/target" >> "${GITHUB_ENV}"
       - name: Install Rust toolchain
@@ -179,6 +179,10 @@ jobs:
           OUT_DIR="${RUNNER_TEMP}/mutants-pr-diff"
           mkdir -p "${OUT_DIR}"
           cargo mutants --manifest-path "${PWD}/Cargo.toml" --in-diff "${RUNNER_TEMP}/mutants.diff" --in-place --output "${OUT_DIR}" --no-times
+          if [ ! -f "${OUT_DIR}/mutants.out/outcomes.json" ]; then
+            echo "No mutants generated for PR diff; nothing to verify."
+            exit 0
+          fi
           python3 - "${OUT_DIR}/mutants.out/outcomes.json" <<'PY'
           import json, sys
           with open(sys.argv[1], "r", encoding="utf-8") as fh:

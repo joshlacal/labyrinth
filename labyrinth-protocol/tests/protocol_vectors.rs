@@ -359,8 +359,8 @@ fn es256_comb_verifier_matches_reference_and_survives_cache_eviction() {
     for k in 1..=12u8 {
         let sk = SigningKey::from_slice(&[k; 32]).expect("valid P-256 scalar");
         let vk = sk.verifying_key();
-        let sec1_comp = vk.to_encoded_point(true);
-        let sec1_uncomp = vk.to_encoded_point(false);
+        let sec1_comp = vk.to_sec1_point(true);
+        let sec1_uncomp = vk.to_sec1_point(false);
 
         let payload = SequencerReceiptPayload {
             sequencer_did: "did:web:mls.catbird.blue".to_string(),

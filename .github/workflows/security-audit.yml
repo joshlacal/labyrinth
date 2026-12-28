@@ -33,7 +33,7 @@ jobs:
           set -euo pipefail
           ws="$(mktemp -d "${RUNNER_TEMP}/labyrinth-audit.XXXXXX")"
           cp -a . "${ws}/labyrinth"
-          ./.github/scripts/checkout-siblings.sh --dest "${ws}" Petrel catbird-atproto
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" Petrel
           echo "CI_REPO=${ws}/labyrinth" >> "${GITHUB_ENV}"
 
       - name: Install Rust toolchain

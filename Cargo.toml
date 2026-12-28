@@ -5,7 +5,6 @@ resolver = "2"
 [workspace.dependencies]
 aes-gcm = "0.11"
 async-trait = "0.1"
-atproto-spaces = { path = "../catbird-atproto/atproto-spaces", default-features = false }
 axum = "0.8"
 base64 = "0.23"
 chrono = { version = "0.4", features = ["serde"] }
@@ -21,7 +20,7 @@ labyrinth-protocol = { path = "labyrinth-protocol" }
 labyrinth-service-auth = { path = "labyrinth-service-auth" }
 ml-kem = { version = "0.3", features = ["zeroize", "hazmat"] }
 multibase = "0.9"
-p256 = { version = "0.13", features = ["ecdsa"] }
+p256 = { version = "0.14", features = ["ecdsa"] }
 petrel-atproto = { path = "../Petrel/rust/petrel-atproto" }
 petrel-crypto = { path = "../Petrel/rust/petrel-crypto", default-features = false }
 petrel-spaces = { path = "../Petrel/rust/petrel-spaces", default-features = false }
@@ -53,9 +52,6 @@ repository = "https://github.com/joshlacal/labyrinth"
 
 [dependencies]
 labyrinth-protocol = { workspace = true }
-# Recovery classifies malformed legacy batch timestamps before discarding a writer.
-# This Petrel-backed codec verifies STAR blocks without narrowing their original integers.
-atproto-spaces = { workspace = true }
 petrel-spaces = { workspace = true }
 petrel-crypto = { workspace = true }
 async-trait = { workspace = true }

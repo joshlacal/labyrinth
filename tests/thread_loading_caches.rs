@@ -164,7 +164,7 @@ fn healthy_load_thread_skips_committed_owner_decryption_and_applies_tombstones()
             did: SEQUENCER.to_owned(),
             public_key_sec1: seq_sk
                 .verifying_key()
-                .to_encoded_point(true)
+                .to_sec1_point(true)
                 .as_bytes()
                 .to_vec(),
         },
@@ -297,7 +297,7 @@ fn degraded_load_thread_caches_directory_lookups_for_50_committed_owner_messages
             did: SEQUENCER.to_owned(),
             public_key_sec1: seq_sk
                 .verifying_key()
-                .to_encoded_point(true)
+                .to_sec1_point(true)
                 .as_bytes()
                 .to_vec(),
         },
