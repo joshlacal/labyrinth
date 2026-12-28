@@ -347,7 +347,14 @@ pub trait MailboxStore: MaybeSend + MaybeSync {
         self.create_virtual_device(vdevice).await?;
         let vdevice_id: Option<[u8; 16]> = vdevice.vdevice_id.0.as_slice().try_into().ok();
         if let Err(err) = self.create_epoch_member(member).await {
-            if let Some(id) = vdevice_id {
+            // On a sequential backend, `Error::Backend(_)` or `Error::Conflict`
+            // leaves member publication outcome unknown. Deleting the bundle
+            // while the member may have committed would strand synced handles
+            // with `Error::MemberTampered`, so preserve the bundle unless the
+            // failure is definitely pre-publication.
+            if !matches!(&err, Error::Backend(_) | Error::Conflict)
+                && let Some(id) = vdevice_id
+            {
                 let _ = self.delete_virtual_device(&id).await;
             }
             return Err(err);

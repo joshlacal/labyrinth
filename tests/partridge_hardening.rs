@@ -211,32 +211,44 @@ fn promotion_sig_emitted_on_publish_and_verifies_as_recovery_chain_proof() {
     ))
     .unwrap();
 
-    // Chained epoch 1 publication emitted promotionSig bound to (A, dev2_id, pk2, ep1.head).
+    // Chained epoch 2 publication emitted promotionSig bound to (A, dev2_id, pk2, ep2.head).
     let log = published.lock().unwrap();
-    assert_eq!(log.len(), 2);
     let ep0 = log[0].0.to_public().unwrap();
-    let ep1 = log[1].0.to_public().unwrap();
-    let sig1 = log[1].1.expect("chained publish emits promotionSig");
+    let ep1 = log
+        .iter()
+        .find(|(r, _)| r.current.epoch_number == 1)
+        .expect("epoch 1 published by V3 code setup")
+        .0
+        .to_public()
+        .unwrap();
+    let (last_rec, last_sig) = log.last().expect("chained epoch 2 published by restore");
+    let ep2 = last_rec.to_public().unwrap();
+    assert_eq!(ep2.seq, 2);
+    let sig2 = last_sig.expect("chained publish emits promotionSig");
     verify_promotion_sig(
         A,
         dev2_id,
         &pk2,
-        &ep1.head,
-        Some(&ep0.keys.sig.0),
-        &ep1.keys.sig.0,
-        &sig1,
+        &ep2.head,
+        Some(&ep1.keys.sig.0),
+        &ep2.keys.sig.0,
+        &sig2,
     )
     .unwrap();
 
     // Reusable as `recoveryChainProof` for peer leaf-recovery `add` admission!
-    let chain = [ep0.to_protocol_header(), ep1.to_protocol_header()];
+    let chain = [
+        ep0.to_protocol_header(),
+        ep1.to_protocol_header(),
+        ep2.to_protocol_header(),
+    ];
     let verified =
-        verify_recovery_chain_proof(A, dev2_id, &pk2, &chain, 0, Some(&ep0.head), &sig1).unwrap();
-    assert_eq!(verified.latest.seq, 1);
+        verify_recovery_chain_proof(A, dev2_id, &pk2, &chain, 0, Some(&ep0.head), &sig2).unwrap();
+    assert_eq!(verified.latest.seq, 2);
 
     // On-demand `Labyrinth::sign_promotion_sig` produces an equally valid proof.
     let (head_on_demand, sig_on_demand) = block_on(laptop.sign_promotion_sig(dev2_id)).unwrap();
-    assert_eq!(head_on_demand, ep1.head);
+    assert_eq!(head_on_demand, ep2.head);
     verify_recovery_chain_proof(A, dev2_id, &pk2, &chain, 0, Some(&ep0.head), &sig_on_demand)
         .unwrap();
 }
@@ -668,7 +680,7 @@ fn pending_approval_devices_promote_via_recovery_and_otc_with_active_only_direct
     ))
     .unwrap();
     assert_eq!(enroll2.unfinished, None);
-    assert_eq!(laptop.latest_epoch(), 1);
+    assert_eq!(laptop.latest_epoch(), 2);
     assert!(
         block_on(net.directory().device_transport_keys(A))
             .unwrap()
@@ -677,10 +689,10 @@ fn pending_approval_devices_promote_via_recovery_and_otc_with_active_only_direct
         "dev2 must be promoted to Active by publishEpochHead(promotionSig)"
     );
     block_on(phone.sync_epochs()).unwrap();
-    assert_eq!(phone.latest_epoch(), 1);
+    assert_eq!(phone.latest_epoch(), 2);
 
     // S1/S3 OTC enrollment: `dev3` is `PendingApproval` AND absent from the
-    // active-only directory, enrolls `E1 -> E2`, and promotes to `Active`.
+    // active-only directory, enrolls `E2 -> E3`, and promotes to `Active`.
     let mut offer = phone.otc_offer().unwrap();
     let (init3, hello3) = Labyrinth::otc_start(A, offer.code().as_str()).unwrap();
     let reply3 = block_on(phone.otc_respond(&mut offer, &hello3)).unwrap();
@@ -699,7 +711,7 @@ fn pending_approval_devices_promote_via_recovery_and_otc_with_active_only_direct
     ))
     .unwrap();
     assert_eq!(enroll3.unfinished, None);
-    assert_eq!(tablet.latest_epoch(), 2);
+    assert_eq!(tablet.latest_epoch(), 3);
     assert!(
         block_on(net.directory().device_transport_keys(A))
             .unwrap()
@@ -708,7 +720,7 @@ fn pending_approval_devices_promote_via_recovery_and_otc_with_active_only_direct
         "dev3 must be promoted to Active by OTC publishEpochHead(promotionSig)"
     );
     block_on(laptop.sync_epochs()).unwrap();
-    assert_eq!(laptop.latest_epoch(), 2);
+    assert_eq!(laptop.latest_epoch(), 3);
 
     // A `PendingApproval` caller that omits `promotionSig` (no device_id) MUST NOT
     // be promoted on `MemoryDsPublisher`.

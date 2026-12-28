@@ -413,3 +413,31 @@ Replaced recovery shares are now deleted after the epoch commits instead of befo
 A client can now finish a revocation that stopped before its epoch committed. The strict `sync_epochs` refuses an epoch that lists a revoked device, so `sync_epochs_for_archive` is public for reopening, and `finish_pending_revocations` completes the rotation. Epochs opened by a revoked or pending device, and committed revocations, are still refused.
 
 A pending revocation of a physical device is complete only when the recovery methods from the device's last epoch are gone too. A sibling can rotate the device out without replacing them, for example by restoring with the old code, and the device could have known that code. Only the client that made the decision tracks this. Without a configured share store, `finish_revoked_recovery_deletions` keeps the bundle and returns an error, because the bundle is the only record that a share remains.
+
+## 2026-12-27 · CB-30 and CB-39 · Keep recovery setup and removal safe across a restart
+
+A device can stop after uploading a recovery share and before learning whether the mailbox accepted the new keys. The provisional choice for [recovery setup and rotation](https://github.com/joshlacal/labyrinth/pull/55) is a device-specific journal in the client's existing encrypted vault. It records only the staged identifier and the earliest epoch for reconciliation. Clients using durable storage implement both staging callbacks on `StateSink`. Clients without a durable sink can reconcile only while their process survives.
+
+Extending the exported client state would break older readers of the version 4 and version 5 layouts. Cleaning every share missing from a local snapshot could erase another device's setup. A confirmed rollback retries deletion of the share before deleting the bundle. An uncertain epoch write waits for a verified mailbox view, which can delay cleanup until the mailbox advances.
+
+A client that can display one replacement code can explicitly choose `single_code_with_receipt`. It must display the code or save a reminder and identify passkeys that need registering again. One-time codes never produce a reusable code. This plan refuses an active Keychain method before recording a new removal because it cannot deliver a replacement Keychain secret. Clients that can supply new passkey or Keychain material use their own recovery plan.
+
+This decision is reversible before the paired library and client changes merge. Override it by updating the staging callbacks or the selected recovery plan in both repositories and rerunning the restart, recovery receipt and mixed-version tests.
+
+## 2026-12-28 · CB-39, CB-48 · Atomic share-backed recovery code setup and downstream test migration
+
+Share-backed (`set_recovery_shares(Some(_))`) `Labyrinth::create_recovery_code(Mechanism::Code)` now stages the new virtual device inside an epoch rotation (`E -> E + 1`), matching `create_passkey_recovery*`. This keeps atomic publication in place so a stale in-flight rotation conflicts, syncs the new epoch, and carries the recovery code forward instead of dropping it. Post-publication verification failures and unknown write outcomes preserve the published method and share without rolling them back, return an error with no code, and defer any cleanup to `reconcile_recovery_shares`.
+
+**Downstream test migration (`catbird-mls`):**
+
+- `catbird-mls` (`main` `16fdeb96`) assigns a recovery share store to every session in `src/labyrinth/session.rs:1433` (`lab.set_recovery_shares(Some(self.recovery_shares()))`).
+- Because share-backed `create_recovery_code(Mechanism::Code)` now commits a new epoch, callers and tests with a configured share store must not assume the account stays at its pre-call epoch (e.g. genesis epoch `0`) or hardcode epoch `1` (`000000000001`) as the next empty epoch slot.
+- Consumers must derive the next empty slot from the committed epoch after setup (`let committed = session.latest_epoch(); let next_slot = committed + 1;`, formatted as `format!("{next_slot:012}")` for Space epoch rkeys).
+- Specifically, in `catbird-mls` `main` `16fdeb96`:
+  - `src/labyrinth/tests.rs:1014` (`fault_line_3_session_heals_unanchored_squatted_epoch_and_preserves_anchored_revocation_quarantine`) asserts `assert_eq!(alice_s1.latest_epoch(), 0)` after `create_recovery_code()` and injects a squatted epoch at `epochNumber = 1` / rkey `"000000000001"`. Migrate it to read `let committed_epoch = alice_s1.latest_epoch();` (now `1`), inject the unanchored squat at `squatted_epoch = committed_epoch + 1` (rkey `format!("{squatted_epoch:012}")`), and assert `alice_s2.latest_epoch() >= squatted_epoch`.
+  - `src/labyrinth/tests.rs:2855` and `2869` (`workstream_d_explicit_hard_shred_compaction_cut_and_ggm_vault_key_table`) assert `report.new_epoch == 1` and read `space_mailbox.get_epoch(1)` after `create_recovery_code()` followed by `hard_shred_partridge_vault(&table)`. Derive `expected_shred_epoch = alice_s.latest_epoch() + 1` (now `2`) after `create_recovery_code()` and inspect `space_mailbox.get_epoch(report.new_epoch)`.
+  - `src/labyrinth/session.rs:4976` (`rotation_exclusions_keep_recovery_method_identity`) constructs `labyrinth::client::RotationReport` directly and must populate the new fields (`rekeyed_recoveries`, `unreplaced_recovery_methods`, `staged_passkey_recovery`).
+- Both migrated recovery tests were verified locally against `catbird-mls` `main` `16fdeb96` paired with this branch (`fault_line_3_session_heals_unanchored_squatted_epoch_and_preserves_anchored_revocation_quarantine` and `workstream_d_explicit_hard_shred_compaction_cut_and_ggm_vault_key_table` both pass).
+
+Reversible before merge only by reverting atomic epoch-staged V3 code publication in `src/client/enroll.rs` and `src/client/epochs.rs` (not recommended, as that reopens the in-flight rotation race). Keep atomic publication in place and land the downstream test update when bumping the `labyrinth` pin in `catbird-mls`.
+

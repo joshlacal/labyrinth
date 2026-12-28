@@ -315,6 +315,41 @@ async fn fetch_share(
         .map(Some)
 }
 
+/// Only an uncommitted bundle write permits rollback of its staged recovery
+/// material. A failed readback or persisted record may hide a published method.
+enum BundleWriteFailure {
+    Uncommitted(Error),
+    Unknown(Error),
+}
+
+async fn create_recovery_bundle_reconciled(
+    mb: &dyn crate::store::MailboxStore,
+    device: &Device,
+    bundle: &VirtualDevice,
+    member: &EpochMember,
+    device_key_pub: &XVerifyingKey,
+    vdevice_id: &[u8; 16],
+) -> std::result::Result<(), BundleWriteFailure> {
+    use BundleWriteFailure::{Uncommitted, Unknown};
+    let failure = match mb.create_recovery_bundle(device, bundle, member).await {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
+    };
+    if !matches!(&failure, Error::Backend(_) | Error::Conflict) {
+        return Err(Uncommitted(failure));
+    }
+    let persisted_device = mb.get_device(device_key_pub).await.map_err(Unknown)?;
+    let persisted_bundle = mb.get_virtual_device(vdevice_id).await.map_err(Unknown)?;
+    let persisted_member = mb
+        .get_epoch_member(member.epoch_number, device_key_pub)
+        .await
+        .map_err(Unknown)?;
+    if persisted_device.is_none() && persisted_bundle.is_none() && persisted_member.is_none() {
+        return Err(Uncommitted(failure));
+    }
+    Err(Unknown(failure))
+}
+
 impl Labyrinth {
     /// Install (or remove) the recovery-share configuration. With a store,
     /// version-3 codes restore and removing or re-keying a method deletes its
@@ -323,10 +358,20 @@ impl Labyrinth {
         self.shares = shares;
     }
 
-    /// Create a recovery bundle in the current epoch (SPEC §6.2). The
-    /// bundle's virtual device is carried over by later rotations.
+    /// Create a recovery bundle (SPEC §6.2). Share-backed `Mechanism::Code`
+    /// setups (`set_recovery_shares(Some(_))`) stage atomically inside an epoch
+    /// rotation (`E -> E + 1`) so an in-flight rotation cannot drop the
+    /// returned code; callers and downstream tests with a configured share
+    /// store must derive the next empty epoch slot from [`Self::latest_epoch`]
+    /// after setup rather than assuming the account stays at the pre-call
+    /// epoch. Other mechanisms (and V2 codes without a share store) join the
+    /// current epoch and are carried over by later rotations.
     pub async fn create_recovery_code(&mut self, mechanism: Mechanism) -> Result<RecoverySetup> {
-        self.create_bundle(mechanism, None).await
+        if self.shares.is_some() && mechanism == Mechanism::Code {
+            self.stage_code_in_rotation().await
+        } else {
+            self.create_bundle(mechanism, None).await
+        }
     }
 
     /// Create a recovery bundle whose code is also stored wrapped under a
@@ -349,17 +394,22 @@ impl Labyrinth {
     /// [`create_passkey_recovery`](Self::create_passkey_recovery) tagging the
     /// `virtualDevice` record with WebAuthn `rp_id` (e.g. `Some("passkey.catbird.blue")`)
     /// so clients filter passkey prompts by Relying Party ID (`U3`).
+    ///
+    /// Stages the passkey virtual device and custodian share directly inside
+    /// the new epoch rotation (`E -> E + 1`) and rolls back both the virtual
+    /// device bundle and custodian share if epoch commit fails.
     pub async fn create_passkey_recovery_with_rp_id(
         &mut self,
         prf_output: &[u8],
         credential_id: &[u8],
         rp_id: Option<&str>,
     ) -> Result<RecoverySetup> {
-        let setup = self
-            .create_bundle(Mechanism::Passkey, Some((prf_output, credential_id, rp_id)))
-            .await?;
-        self.rotate_epoch().await?;
-        Ok(setup)
+        let material = super::epochs::PasskeyRekeyMaterial::new(
+            prf_output,
+            credential_id.to_vec(),
+            rp_id.map(str::to_owned),
+        )?;
+        self.stage_passkey_in_rotation(&material).await
     }
 
     async fn create_bundle(
@@ -400,41 +450,82 @@ impl Labyrinth {
 
         // Store and verify the V3 erasable recovery share on the home delivery
         // service BEFORE publishing the bundle or returning the code to the user.
-        if let (Some(shares), Some(share)) = (&self.shares, &share) {
+        if let Some(share) = &share {
             let d = code.derive_v3(&self.did)?;
             let verifier = d.fetch_verifier(&self.did);
-            shares
-                .store
-                .put_share(&d.vdevice_id, share, &verifier, mechanism)
-                .await?;
-            let readback = shares.store.get_share(&d.vdevice_id, &d.fetch_token).await;
-            match readback {
-                Ok(Some(got)) if got == *share => {}
-                Ok(_) => {
-                    let _ = shares.store.delete_share(&d.vdevice_id).await;
-                    return Err(Error::RecoveryShareUnavailable);
+            // Codes join the current epoch, so until a later one opens without
+            // this method, another handle cannot tell a setup still running
+            // from an abandoned one and must keep the share. A setup known to
+            // have failed is rolled back at once.
+            let settled = current
+                .seq()
+                .checked_add(1)
+                .ok_or(Error::Malformed("epoch sequence overflow"))?;
+            let shares = self.stage_recovery_share(d.vdevice_id, settled)?;
+            let upload = async {
+                shares
+                    .store
+                    .put_share(&d.vdevice_id, share, &verifier, mechanism)
+                    .await?;
+                match shares
+                    .store
+                    .get_share(&d.vdevice_id, &d.fetch_token)
+                    .await?
+                {
+                    Some(got) if got == *share => Ok(()),
+                    _ => Err(Error::RecoveryShareUnavailable),
                 }
-                Err(err) => {
-                    let _ = shares.store.delete_share(&d.vdevice_id).await;
-                    return Err(err);
-                }
+            }
+            .await;
+            if let Err(err) = upload {
+                self.rollback_staged_recovery(&[], &[d.vdevice_id]).await;
+                return Err(err);
             }
         }
 
         let mb = self.b.mailbox.as_ref();
+        if let Some(settled) = current.seq().checked_add(1) {
+            match mb.get_epoch(settled).await {
+                Ok(Some(_)) => {
+                    if share.is_some() {
+                        self.rollback_staged_recovery(&[], &[rec.vdevice_id]).await;
+                    }
+                    return Err(Error::Conflict);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    if share.is_some() {
+                        self.rollback_staged_recovery(&[], &[rec.vdevice_id]).await;
+                    }
+                    return Err(err);
+                }
+            }
+        }
         let device = Device::from_public(&rec.public, now.clone());
         let bundle = VirtualDevice::from_bundle(&rec, wrap.as_ref(), now.clone());
         let epoch_member = EpochMember::from_record(&member, now);
-        if let Err(err) = mb
-            .create_recovery_bundle(&device, &bundle, &epoch_member)
-            .await
+        match create_recovery_bundle_reconciled(
+            mb,
+            &device,
+            &bundle,
+            &epoch_member,
+            &rec.public.device_key_pub,
+            &rec.vdevice_id,
+        )
+        .await
         {
-            if share.is_some()
-                && let Some(shares) = &self.shares
-            {
-                let _ = shares.store.delete_share(&rec.vdevice_id).await;
+            Ok(()) => {}
+            Err(BundleWriteFailure::Uncommitted(err)) => {
+                if share.is_some() {
+                    self.rollback_staged_recovery(&[], &[rec.vdevice_id]).await;
+                }
+                return Err(err);
             }
-            return Err(err);
+            // Outcome is committed or unknown: preserve any published method
+            // and staged share until reconciliation can confirm cleanup is safe.
+            Err(BundleWriteFailure::Unknown(err)) => {
+                return Err(err);
+            }
         }
 
         // Registration succeeds only after the complete passkey/recovery
@@ -474,15 +565,54 @@ impl Labyrinth {
             Ok(())
         }
         .await;
-        if let Err(err) = verify_persisted {
-            let _ = mb.delete_virtual_device(&rec.vdevice_id).await;
-            if share.is_some()
-                && let Some(shares) = &self.shares
-            {
-                let _ = shares.store.delete_share(&rec.vdevice_id).await;
+        // Hand out a share-backed code only while it can still recover: its
+        // method is in the latest epoch and the share is still held. Once an
+        // epoch opens without the method, cleanup may delete the share.
+        let verify_usable: Result<()> = async {
+            verify_persisted?;
+            let Some(share) = &share else {
+                return Ok(());
+            };
+            // Read the mailbox without syncing: a sync would remember the new
+            // recovery device, and a rollback after it would read as tampering.
+            let mut latest = current.seq();
+            while let Some(next) = latest.checked_add(1) {
+                if self.b.mailbox.get_epoch(next).await?.is_none() {
+                    break;
+                }
+                latest = next;
             }
-            return Err(err);
+            if latest != current.seq()
+                && self
+                    .b
+                    .mailbox
+                    .get_epoch_member(latest, &rec.public.device_key_pub)
+                    .await?
+                    .is_none()
+            {
+                return Err(Error::Conflict);
+            }
+            let d = code.derive_v3(&self.did)?;
+            let shares = self
+                .shares
+                .as_ref()
+                .ok_or(Error::RecoveryShareUnavailable)?;
+            match shares
+                .store
+                .get_share(&d.vdevice_id, &d.fetch_token)
+                .await?
+            {
+                Some(got) if got == *share => Ok(()),
+                _ => Err(Error::RecoveryShareUnavailable),
+            }
         }
+        .await;
+        // The bundle is already published: never delete it or its share
+        // here, because another handle may have already synced the method.
+        // Leave any staged share tracked for reconciliation and return no
+        // recovery code on verification failure.
+        verify_usable?;
+        let _ = self.retire_staged_share(rec.vdevice_id);
         Ok(RecoverySetup {
             code,
             vdevice_id: rec.vdevice_id,
