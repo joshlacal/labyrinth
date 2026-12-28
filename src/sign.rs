@@ -93,6 +93,20 @@ impl ZeroizeOnDrop for XSigningKey {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct XVerifyingKey(pub [u8; 32]);
 
+impl XVerifyingKey {
+    /// Convert to a typed [`x25519_dalek::PublicKey`].
+    pub fn to_x25519_public(&self) -> x25519_dalek::PublicKey {
+        x25519_dalek::PublicKey::from(self.0)
+    }
+}
+
+impl XSigningKey {
+    /// Convert to a typed [`x25519_dalek::StaticSecret`].
+    pub fn to_x25519_static_secret(&self) -> x25519_dalek::StaticSecret {
+        x25519_dalek::StaticSecret::from(self.raw)
+    }
+}
+
 /// `calculate_key_pair(k)`: the Edwards public key `A` (sign bit 0) and the
 /// matching private scalar `a`.
 #[cfg(test)]
@@ -239,23 +253,8 @@ impl XVerifyCache {
     }
 }
 
-struct EdVerifyCache {
-    entries: [Option<([u8; 32], ed25519_dalek::VerifyingKey)>; VERIFY_PK_CACHE_LEN],
-    next: usize,
-}
-
-impl EdVerifyCache {
-    const fn new() -> Self {
-        Self {
-            entries: [None; VERIFY_PK_CACHE_LEN],
-            next: 0,
-        }
-    }
-}
-
 std::thread_local! {
     static X_VERIFY_CACHE: std::cell::RefCell<XVerifyCache> = const { std::cell::RefCell::new(XVerifyCache::new()) };
-    static ED_VERIFY_CACHE: std::cell::RefCell<EdVerifyCache> = const { std::cell::RefCell::new(EdVerifyCache::new()) };
 }
 
 fn decode_x_verifying_key(u: &[u8; 32]) -> crate::Result<(EdwardsPoint, [u8; 32])> {
@@ -342,30 +341,15 @@ pub trait TransportSigner: crate::store::MaybeSend + crate::store::MaybeSync {
 }
 
 /// Verify an Ed25519 transport signature (RFC 8032 strict: canonical `s`,
-/// canonical `R`/`A`, no small-order `A` or `R`).
+/// canonical `R`/`A`, no small-order `A` or `R`), reusing the single
+/// `ed25519_dalek::VerifyingKey` cache in `labyrinth-protocol`.
 pub fn verify_transport(public: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> crate::Result<()> {
-    let vk = if let Some(cached) = ED_VERIFY_CACHE.with(|c| {
-        c.borrow()
-            .entries
-            .iter()
-            .flatten()
-            .find(|(k, _)| k == public)
-            .map(|(_, vk)| *vk)
-    }) {
-        cached
-    } else {
-        let parsed =
-            ed25519_dalek::VerifyingKey::from_bytes(public).map_err(|_| Error::BadPublicKey)?;
-        ED_VERIFY_CACHE.with(|c| {
-            let mut cache = c.borrow_mut();
-            let idx = cache.next;
-            cache.entries[idx] = Some((*public, parsed));
-            cache.next = (idx + 1) % VERIFY_PK_CACHE_LEN;
-        });
-        parsed
-    };
-    let sig = ed25519_dalek::Signature::from_bytes(sig);
-    vk.verify_strict(msg, &sig).map_err(|_| Error::BadSignature)
+    labyrinth_protocol::epoch_chain::ed25519_verify_strict(public, msg, sig).map_err(
+        |err| match err {
+            labyrinth_protocol::ProtocolError::BadPublicKey(_) => Error::BadPublicKey,
+            _ => Error::BadSignature,
+        },
+    )
 }
 
 /// In-memory Ed25519 transport signer (tests, and clients holding raw keys).

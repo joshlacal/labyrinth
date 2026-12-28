@@ -38,7 +38,6 @@ use labyrinth_protocol::{
     validate_recovery_recipient_public_key,
 };
 use labyrinth_service_auth::{CallerAuth, CallerAuthError, ServiceAuthKeyResolver};
-use rand::RngCore as _;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
@@ -620,11 +619,12 @@ impl RecoveryCrypto {
         arr.copy_from_slice(&key);
         let this = Self { key_id, key: arr };
         let mut nonce = [0u8; 12];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        getrandom::fill(&mut nonce).expect("OS CSPRNG");
+        let nonce_val = Nonce::from(nonce);
         let ct = this
             .cipher()
             .encrypt(
-                Nonce::from_slice(&nonce),
+                &nonce_val,
                 Payload {
                     msg: CANARY,
                     aad: STORAGE_AAD,
@@ -634,7 +634,7 @@ impl RecoveryCrypto {
         let pt = this
             .cipher()
             .decrypt(
-                Nonce::from_slice(&nonce),
+                &nonce_val,
                 Payload {
                     msg: &ct,
                     aad: STORAGE_AAD,
@@ -680,11 +680,11 @@ impl RecoveryCrypto {
         share: &[u8; 32],
     ) -> Result<(String, [u8; 12], [u8; 48])> {
         let mut nonce = [0u8; 12];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        getrandom::fill(&mut nonce).expect("OS CSPRNG");
         let sealed = self
             .cipher()
             .encrypt(
-                Nonce::from_slice(&nonce),
+                &Nonce::from(nonce),
                 Payload {
                     msg: share,
                     aad: &self.storage_aad(did, vid),
@@ -709,10 +709,11 @@ impl RecoveryCrypto {
         if key_id != self.key_id || nonce.len() != 12 || ciphertext.len() != 48 {
             return Err(RecoveryError::internal());
         }
+        let nonce_val = Nonce::try_from(nonce).map_err(|_| RecoveryError::internal())?;
         let opened = Zeroizing::new(
             self.cipher()
                 .decrypt(
-                    Nonce::from_slice(nonce),
+                    &nonce_val,
                     Payload {
                         msg: ciphertext,
                         aad: &self.storage_aad(did, vid),
@@ -739,7 +740,7 @@ struct TombstoneJournal {
 
 impl TombstoneJournal {
     fn compute_mac(key: &[u8; 32], body: &str) -> String {
-        let mut mac = <HmacSha256 as Mac>::new_from_slice(key).expect("32-byte key");
+        let mut mac = HmacSha256::new_from_slice(key).expect("32-byte key");
         mac.update(TOMBSTONE_MAC_DOMAIN);
         mac.update(body.as_bytes());
         hex::encode(mac.finalize().into_bytes())
@@ -749,7 +750,7 @@ impl TombstoneJournal {
         let Ok(got) = hex::decode(got_hex.trim()) else {
             return false;
         };
-        let mut mac = <HmacSha256 as Mac>::new_from_slice(key).expect("32-byte key");
+        let mut mac = HmacSha256::new_from_slice(key).expect("32-byte key");
         mac.update(TOMBSTONE_MAC_DOMAIN);
         mac.update(body.as_bytes());
         mac.verify_slice(&got).is_ok()
@@ -761,11 +762,21 @@ impl TombstoneJournal {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let mut file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .open(path)?;
+        let mut create_opts = OpenOptions::new();
+        create_opts.create_new(true).read(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            create_opts.mode(0o600);
+        }
+        let mut file = match create_opts.open(path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                validate_private_file_permissions(path, "tombstone journal file")?;
+                OpenOptions::new().read(true).append(true).open(path)?
+            }
+            Err(err) => return Err(RecoveryError::Io(err)),
+        };
         let len = file.metadata()?.len();
         let mut entries = HashMap::new();
         let mut counts_by_did = HashMap::new();
@@ -1507,8 +1518,8 @@ impl RecoveryServer {
     ) -> Result<Self> {
         let mut ed_signing_seed = Zeroizing::new([0u8; 32]);
         let mut kem_secret = Zeroizing::new([0u8; 32]);
-        rand::rngs::OsRng.fill_bytes(&mut *ed_signing_seed);
-        rand::rngs::OsRng.fill_bytes(&mut *kem_secret);
+        getrandom::fill(&mut *ed_signing_seed).expect("OS CSPRNG");
+        getrandom::fill(&mut *kem_secret).expect("OS CSPRNG");
         let config = RecoveryConfig {
             service_did: service_did.into(),
             service_endpoint: None,
@@ -1844,17 +1855,19 @@ async fn put_recovery_share(
 fn check_tombstone_quota(
     tombstones: &TombstoneJournal,
     did: &str,
+    live_for_did: usize,
+    live_total: usize,
     max_per_did: usize,
     max_total: usize,
 ) -> Result<()> {
-    if tombstones.count_for_did(did) >= max_per_did {
+    if tombstones.count_for_did(did).saturating_add(live_for_did) >= max_per_did {
         return Err(RecoveryError::api(
             StatusCode::TOO_MANY_REQUESTS,
             "RecoveryTombstoneLimitReached",
             "maximum deleted recovery shares per account reached",
         ));
     }
-    if tombstones.total_count() >= max_total {
+    if tombstones.total_count().saturating_add(live_total) >= max_total {
         return Err(RecoveryError::api(
             StatusCode::TOO_MANY_REQUESTS,
             "RecoveryTombstoneLimitReached",
@@ -1951,6 +1964,8 @@ fn store_share_with_conn(
             "maximum live recovery shares per account reached",
         ));
     }
+    let total_live: i64 =
+        tx.query_row("SELECT COUNT(*) FROM recovery_shares", [], |row| row.get(0))?;
     {
         let tombstones = state
             .tombstones
@@ -1959,6 +1974,8 @@ fn store_share_with_conn(
         check_tombstone_quota(
             &tombstones,
             did,
+            count as usize,
+            total_live as usize,
             state.max_tombstones_per_did,
             state.max_tombstones_total,
         )?;
@@ -2236,12 +2253,6 @@ async fn delete_recovery_share(
         if let Some(existing_deleted_at) = tombstones.get(&did_for_fsync, &vid) {
             return Ok(existing_deleted_at.to_owned());
         }
-        check_tombstone_quota(
-            &tombstones,
-            &did_for_fsync,
-            state_for_fsync.max_tombstones_per_did,
-            state_for_fsync.max_tombstones_total,
-        )?;
         tombstones.record_and_fsync(&did_for_fsync, &vid, &deleted_at)
     })
     .await
@@ -3917,7 +3928,7 @@ mod tests {
         let db_path = dir.path().join("recovery.db");
         let tombstone_path = dir.path().join("tombstones.log");
 
-        let open_server = || {
+        let open_server = |max_total: usize| {
             let state = RecoveryState::open(RecoveryConfig {
                 service_did: SERVICE_DID.to_owned(),
                 service_endpoint: None,
@@ -3933,20 +3944,20 @@ mod tests {
                 rate_limiter_max_entries: DEFAULT_RATE_LIMITER_MAX_ENTRIES,
                 trusted_proxies: Vec::new(),
                 max_tombstones_per_did: 2,
-                max_tombstones_total: 3,
+                max_tombstones_total: max_total,
                 key_resolver: TestCaller::key_resolver(&[&alice, &bob]),
             })
             .unwrap();
             RecoveryServer::serve_on("127.0.0.1:0", state)
         };
 
-        let server = open_server().await.unwrap();
+        let server = open_server(3).await.unwrap();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let base = server.base_url().to_owned();
         let token = [0x44u8; 32];
 
-        // Alice creates 3 shares before any deletions.
-        for i in 1..=3u8 {
+        // Alice creates 2 shares, reaching max_tombstones_per_did = 2 via live shares.
+        for i in 1..=2u8 {
             let vid = [i; 16];
             assert_eq!(
                 put_share_http(&client, &base, &alice, vid, token)
@@ -3956,7 +3967,25 @@ mod tests {
             );
         }
 
-        // Alice deletes 2 shares (reaches max_tombstones_per_did = 2).
+        // A 3rd share for Alice is rejected at admission because tombstones (0) + live (2) >= 2.
+        let alice_put_3 = put_share_http(&client, &base, &alice, [3; 16], token).await;
+        assert_eq!(alice_put_3.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Bob can still store 1 share, reaching max_tombstones_total = 3 (0 tombstones + 3 live).
+        assert_eq!(
+            put_share_http(&client, &base, &bob, [10; 16], token)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            put_share_http(&client, &base, &bob, [11; 16], token)
+                .await
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+
+        // Alice deletes both live shares (reaching 2 tombstones for Alice).
         assert_eq!(
             delete_share_http(&client, &base, &alice, [1; 16])
                 .await
@@ -3970,10 +3999,6 @@ mod tests {
             StatusCode::OK
         );
 
-        // Deleting a 3rd live share fails with 429 and does NOT write a tombstone or delete the row.
-        let third_del = delete_share_http(&client, &base, &alice, [3; 16]).await;
-        assert_eq!(third_del.status(), StatusCode::TOO_MANY_REQUESTS);
-
         // Idempotent re-delete of an already-tombstoned share still succeeds with 200 OK.
         assert_eq!(
             delete_share_http(&client, &base, &alice, [1; 16])
@@ -3982,44 +4007,18 @@ mod tests {
             StatusCode::OK
         );
 
-        // Storing a new share for Alice fails with 429 once her tombstone quota is reached.
+        // Storing a new share for Alice still fails with 429 once her tombstone quota is reached.
         let alice_put_4 = put_share_http(&client, &base, &alice, [4; 16], token).await;
         assert_eq!(alice_put_4.status(), StatusCode::TOO_MANY_REQUESTS);
 
-        // Restarting preserves per-DID tombstone counts from the journal file.
+        // Restart with max_tombstones_total = 2 (already completely full of Alice's 2 tombstones!).
         server.shutdown().await;
-        let restarted = open_server().await.unwrap();
+        let restarted = open_server(2).await.unwrap();
         let rbase = restarted.base_url().to_owned();
 
-        let alice_put_after_restart = put_share_http(&client, &rbase, &alice, [5; 16], token).await;
+        // New puts are rejected with 429 for both Alice and Bob because max_tombstones_total is full.
         assert_eq!(
-            alice_put_after_restart.status(),
-            StatusCode::TOO_MANY_REQUESTS
-        );
-
-        // Bob can still store and delete 1 share, hitting max_tombstones_total = 3.
-        assert_eq!(
-            put_share_http(&client, &rbase, &bob, [10; 16], token)
-                .await
-                .status(),
-            StatusCode::OK
-        );
-        assert_eq!(
-            put_share_http(&client, &rbase, &bob, [11; 16], token)
-                .await
-                .status(),
-            StatusCode::OK
-        );
-        assert_eq!(
-            delete_share_http(&client, &rbase, &bob, [10; 16])
-                .await
-                .status(),
-            StatusCode::OK
-        );
-
-        // Global ceiling (3) now blocks both delete and new put for Bob with 429.
-        assert_eq!(
-            delete_share_http(&client, &rbase, &bob, [11; 16])
+            put_share_http(&client, &rbase, &alice, [5; 16], token)
                 .await
                 .status(),
             StatusCode::TOO_MANY_REQUESTS
@@ -4031,10 +4030,204 @@ mod tests {
             StatusCode::TOO_MANY_REQUESTS
         );
 
-        // Verify tombstone journal stayed bounded at exactly 3 entries.
+        // Even with max_tombstones_total already full, Bob can STILL delete his existing live share!
+        assert_eq!(
+            delete_share_http(&client, &rbase, &bob, [10; 16])
+                .await
+                .status(),
+            StatusCode::OK
+        );
+
+        // Verify Bob's tombstone was recorded and his SQLite row was deleted.
         assert_eq!(
             restarted.state().tombstones.lock().unwrap().total_count(),
             3
+        );
+        assert!(
+            restarted
+                .state()
+                .tombstones
+                .lock()
+                .unwrap()
+                .contains(bob.did(), &[10; 16])
+        );
+        restarted.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tombstone_journal_enforces_0600_unix_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let journal_path = dir.path().join("tombstones.log");
+        let mac_key = Zeroizing::new([0x5au8; 32]);
+
+        // Creating a fresh tombstone journal sets mode 0600.
+        let journal = TombstoneJournal::open(&journal_path, mac_key.clone()).unwrap();
+        drop(journal);
+        let mode = std::fs::metadata(&journal_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "expected 0o600, got {mode:#o}");
+
+        // Widening permissions to 0644 causes TombstoneJournal::open to reject it.
+        std::fs::set_permissions(&journal_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = TombstoneJournal::open(&journal_path, mac_key.clone());
+        assert!(matches!(err, Err(RecoveryError::Config(_))));
+
+        // Restoring 0600 allows reopening.
+        std::fs::set_permissions(&journal_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(TombstoneJournal::open(&journal_path, mac_key).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tombstone_journal_upgrade_restart_preserves_nonempty_journal_contents() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let alice = TestCaller::new("did:plc:upgradealice234567234567");
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("recovery.db");
+        let tombstone_path = dir.path().join("tombstones.log");
+
+        let make_config = || RecoveryConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: Some(db_path.clone()),
+            tombstone_path: tombstone_path.clone(),
+            ed_signing_seed: Zeroizing::new([0x11; 32]),
+            kem_secret: Zeroizing::new([0x22; 32]),
+            scrub_legacy_keys: false,
+            kek_id: "test-kek".to_owned(),
+            kek_bytes: Zeroizing::new(vec![0x5a; 32]),
+            max_bad_attempts: MAX_BAD_ATTEMPTS,
+            lockout_secs: DEFAULT_LOCKOUT_SECS,
+            rate_limiter_max_entries: DEFAULT_RATE_LIMITER_MAX_ENTRIES,
+            trusted_proxies: Vec::new(),
+            max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
+            max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        };
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let token = [0x44u8; 32];
+        let vid1 = [0x01u8; 16];
+        let vid2 = [0x02u8; 16];
+
+        // 1. Populate a nonempty tombstone journal via normal server operation, then stop.
+        let initial_state = RecoveryState::open(make_config()).unwrap();
+        let server = RecoveryServer::serve_on("127.0.0.1:0", initial_state)
+            .await
+            .unwrap();
+        let base = server.base_url().to_owned();
+        assert_eq!(
+            put_share_http(&client, &base, &alice, vid1, token)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            put_share_http(&client, &base, &alice, vid2, token)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            delete_share_http(&client, &base, &alice, vid1)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        server.shutdown().await;
+
+        let original_bytes = std::fs::read(&tombstone_path).unwrap();
+        let original_text = std::str::from_utf8(&original_bytes).unwrap();
+        assert_eq!(
+            original_text.lines().count(),
+            2,
+            "pre-existing journal should contain header plus one tombstone entry"
+        );
+
+        // 2. Simulate an earlier version's umask-inherited broader file mode (0644).
+        std::fs::set_permissions(&tombstone_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Startup must fail closed without modifying the journal file.
+        let err = match RecoveryState::open(make_config()) {
+            Ok(_) => panic!("expected 0644 tombstone journal to fail startup validation"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(&err, RecoveryError::Config(msg) if msg.contains("group/other")),
+            "expected Config error about group/other permissions, got {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(&tombstone_path).unwrap(),
+            original_bytes,
+            "failed startup must not modify journal contents"
+        );
+
+        // 3. Follow the supported upgrade procedure: tighten permissions in place to 0600.
+        std::fs::set_permissions(&tombstone_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // 4. Restart using the pre-existing nonempty journal and verify contents & enforcement.
+        let restarted_state = RecoveryState::open(make_config()).unwrap();
+        assert_eq!(
+            std::fs::read(&tombstone_path).unwrap(),
+            original_bytes,
+            "restart must preserve pre-existing journal contents byte-for-byte"
+        );
+        {
+            let tombstones = restarted_state.tombstones.lock().unwrap();
+            assert_eq!(tombstones.total_count(), 1);
+            assert!(tombstones.contains(alice.did(), &vid1));
+        }
+
+        let restarted = RecoveryServer::serve_on("127.0.0.1:0", restarted_state)
+            .await
+            .unwrap();
+        let rbase = restarted.base_url().to_owned();
+
+        // Pre-existing tombstone for vid1 is still enforced (cannot resurrect).
+        assert_eq!(
+            put_share_http(&client, &rbase, &alice, vid1, token)
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+
+        // Pre-existing live share vid2 remains readable.
+        let eph_pk = RecoveryTransitKeypair::generate()
+            .unwrap()
+            .public_key_bytes();
+        assert_eq!(
+            get_share_http(&client, &rbase, &alice, vid2, token, &eph_pk, None)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+
+        // Appending a new tombstone after restart preserves all prior journal bytes verbatim.
+        assert_eq!(
+            delete_share_http(&client, &rbase, &alice, vid2)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        let updated_bytes = std::fs::read(&tombstone_path).unwrap();
+        assert!(
+            updated_bytes.starts_with(&original_bytes),
+            "new tombstone entries must append without altering pre-existing journal bytes"
+        );
+        assert_eq!(
+            std::str::from_utf8(&updated_bytes).unwrap().lines().count(),
+            3
+        );
+        assert_eq!(
+            restarted.state().tombstones.lock().unwrap().total_count(),
+            2
         );
         restarted.shutdown().await;
     }

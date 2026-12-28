@@ -1777,7 +1777,7 @@ fn circle_roster_updates_survive_a_lost_create_race() {
     assert!(added.state.is_approved("did:plc:dave"));
     assert!(!added.state.is_approved(BOB) && !added.state.is_approved(CAROL));
 
-    // Verify ZERO `#update` or `#delete` ops were emitted on circleOwnerState, and all append-only rkeys v1..=v4 remain!
+    // Verify ZERO `#update` ops were emitted on circleOwnerState, and superseded rkeys v1..=v3 were compacted so only v4 remains!
     let audit = race_log.lock().unwrap();
     assert!(
         !audit
@@ -1821,12 +1821,7 @@ fn circle_roster_updates_survive_a_lost_create_race() {
     remaining_rkeys.sort_unstable();
     assert_eq!(
         remaining_rkeys,
-        vec![
-            format!("{circle_id}-000000000001").as_str(),
-            format!("{circle_id}-000000000002").as_str(),
-            format!("{circle_id}-000000000003").as_str(),
-            format!("{circle_id}-000000000004").as_str(),
-        ]
+        vec![format!("{circle_id}-000000000004").as_str()]
     );
 
     // Replaying v4 ciphertext into v5 fails AEAD (`cas_version` bound in AAD),

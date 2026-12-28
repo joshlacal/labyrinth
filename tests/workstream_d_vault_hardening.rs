@@ -1045,7 +1045,7 @@ fn hard_shred_vault_bleed_end_to_end() {
     assert_eq!(alice.cached_epoch_seqs(), vec![1]);
     assert!(matches!(
         block_on(alice.mailbox_keys_for(0)),
-        Err(Error::NotRecipient)
+        Err(Error::Shredded)
     ));
     // Persisted state export/reload ALSO holds zero Epoch 0 root key!
     let exported = alice.export_state().expect("export state");
@@ -1060,7 +1060,7 @@ fn hard_shred_vault_bleed_end_to_end() {
     assert_eq!(reloaded.cached_epoch_seqs(), vec![1]);
     assert!(matches!(
         block_on(reloaded.mailbox_keys_for(0)),
-        Err(Error::NotRecipient)
+        Err(Error::Shredded)
     ));
 
     // Assertion 2: `EpochPublic` hash chain (`seq 0 -> 1`, `prev_head`, `prev_sig`)
@@ -1126,7 +1126,7 @@ fn hard_shred_vault_bleed_end_to_end() {
     assert_eq!(dev2.cached_epoch_seqs(), vec![1, 2]);
     assert!(matches!(
         block_on(dev2.mailbox_keys_for(0)),
-        Err(Error::NotRecipient)
+        Err(Error::Shredded)
     ));
 
     // Verify full 0 -> 1 -> 2 public hash chain is valid!
@@ -1165,10 +1165,10 @@ fn hard_shred_vault_bleed_end_to_end() {
     assert!(shred_hist.messages.is_empty());
     assert_eq!(shred_hist.undecryptable.len(), 1);
     assert_eq!(shred_hist.undecryptable[0].message_id, "msg-shred-conv");
-    assert_eq!(shred_hist.undecryptable[0].error, Error::NotRecipient);
+    assert_eq!(shred_hist.undecryptable[0].error, Error::Shredded);
 
-    // Device 2 reads surviving GGM ownerBatch message (slot 7) and CANNOT decrypt
-    // punctured GGM ownerBatch message (slot 8)!
+    // Device 2 reads surviving GGM ownerBatch message (slot 7) and places
+    // punctured GGM ownerBatch message (slot 8) in `shredded` (not `undecryptable`)!
     let owner_hist = block_on(dev2.load_owner_thread(THREAD_OWNER)).unwrap();
     assert_eq!(owner_hist.messages.len(), 1);
     assert_eq!(owner_hist.messages[0].message_id, "msg-keep-ggm");
@@ -1177,9 +1177,13 @@ fn hard_shred_vault_bleed_end_to_end() {
         b"surviving GGM owner message 3"
     );
     assert_eq!(owner_hist.messages[0].source, MessageSource::Owner);
-    assert_eq!(owner_hist.undecryptable.len(), 1);
-    assert_eq!(owner_hist.undecryptable[0].message_id, "msg-shred-ggm");
-    assert_eq!(owner_hist.undecryptable[0].error, Error::NotRecipient);
+    assert!(
+        owner_hist.undecryptable.is_empty(),
+        "{:?}",
+        owner_hist.undecryptable
+    );
+    assert_eq!(owner_hist.shredded.len(), 1);
+    assert_eq!(owner_hist.shredded[0].message_id, "msg-shred-ggm");
 
     // Device 1 (after reload) ALSO sees the exact same survival/shred results!
     let d1_keep = block_on(reloaded.load_thread(THREAD_KEEP, TimeRange::default())).unwrap();
@@ -1191,13 +1195,17 @@ fn hard_shred_vault_bleed_end_to_end() {
     let d1_shred = block_on(reloaded.load_thread(THREAD_SHRED, TimeRange::default())).unwrap();
     assert!(d1_shred.messages.is_empty());
     assert_eq!(d1_shred.undecryptable.len(), 1);
-    assert_eq!(d1_shred.undecryptable[0].error, Error::NotRecipient);
+    assert_eq!(d1_shred.undecryptable[0].error, Error::Shredded);
     let d1_owner = block_on(reloaded.load_owner_thread(THREAD_OWNER)).unwrap();
     assert_eq!(d1_owner.messages.len(), 1);
     assert_eq!(d1_owner.messages[0].message_id, "msg-keep-ggm");
-    assert_eq!(d1_owner.undecryptable.len(), 1);
-    assert_eq!(d1_owner.undecryptable[0].message_id, "msg-shred-ggm");
-    assert_eq!(d1_owner.undecryptable[0].error, Error::NotRecipient);
+    assert!(
+        d1_owner.undecryptable.is_empty(),
+        "{:?}",
+        d1_owner.undecryptable
+    );
+    assert_eq!(d1_owner.shredded.len(), 1);
+    assert_eq!(d1_owner.shredded[0].message_id, "msg-shred-ggm");
 }
 
 #[test]
@@ -1410,5 +1418,141 @@ fn hard_shred_sibling_device_sync_evicts_pre_cut_roots() {
     assert_eq!(
         dev2.vault_key_table().unwrap().compacted_through_epoch,
         Some(1)
+    );
+}
+
+#[test]
+fn shredded_owner_items_route_to_shredded_while_tampered_and_not_recipient_stay_undecryptable() {
+    let net = MemoryBackend::new();
+    let host = MemorySpaceHost::new();
+    let keep_space = SpaceRef::parse(&format!(
+        "at:space/{ALICE_DID}/blue.catbird.partridge.conversation/{THREAD_KEEP}"
+    ))
+    .unwrap();
+    let spaces = [(THREAD_KEEP, &keep_space)];
+
+    let dev1_t = transport(51);
+    net.set_chat_devices(ALICE_DID, vec![dev1_t.transport_public_key()]);
+
+    let mut alice = block_on(Labyrinth::initialize(
+        ALICE_DID,
+        Box::new(transport(51)),
+        space_backends_multi(ALICE_DID, &net, &host, &spaces),
+    ))
+    .unwrap();
+
+    // 1. Archive a legacy/epoch-root owner message in Epoch 0 (will be evicted by Hard Shred).
+    block_on(alice.archive_owner(
+        THREAD_OWNER,
+        "msg-evicted-epoch0",
+        100,
+        b"epoch-0 owner message",
+    ))
+    .unwrap();
+    block_on(alice.flush()).unwrap();
+
+    // 2. Archive GGM owner messages in bucket 0 (slots 1, 2, 3) and a missing-bucket GGM message
+    //    in bucket 99 (not present in the compacted VaultKeyTable).
+    let mut table = VaultKeyTable::new();
+    table.insert_bucket(THREAD_OWNER, 0, GgmBucket::new([0x88u8; 32]));
+    let mut missing_bucket_table = VaultKeyTable::new();
+    missing_bucket_table.insert_bucket(THREAD_OWNER, 99, GgmBucket::new([0x99u8; 32]));
+
+    let ggm_live = labyrinth::vault_key_table::seal_owner_ggm_item(
+        &table,
+        0,
+        THREAD_OWNER,
+        0,
+        1,
+        "msg-ggm-live",
+        200,
+        b"live ggm",
+    )
+    .unwrap();
+    let ggm_punctured = labyrinth::vault_key_table::seal_owner_ggm_item(
+        &table,
+        0,
+        THREAD_OWNER,
+        0,
+        2,
+        "msg-ggm-punctured",
+        300,
+        b"punctured ggm",
+    )
+    .unwrap();
+    let mut ggm_tampered = labyrinth::vault_key_table::seal_owner_ggm_item(
+        &table,
+        0,
+        THREAD_OWNER,
+        0,
+        3,
+        "msg-ggm-tampered",
+        400,
+        b"tampered ggm",
+    )
+    .unwrap();
+    let last = ggm_tampered.encrypted.len() - 1;
+    ggm_tampered.encrypted[last] ^= 0xFF;
+
+    let ggm_missing_bucket = labyrinth::vault_key_table::seal_owner_ggm_item(
+        &missing_bucket_table,
+        0,
+        THREAD_OWNER,
+        99,
+        0,
+        "msg-ggm-missing-bucket",
+        500,
+        b"missing bucket",
+    )
+    .unwrap();
+
+    let mb_space = SpaceRef::parse(&format!(
+        "at:space/{ALICE_DID}/blue.catbird.partridge.mailbox/self"
+    ))
+    .unwrap();
+    let mb_writer = SpaceMailboxStore::new(host.client(ALICE_DID), mb_space, ALICE_DID.to_owned());
+    let ggm_batch = labyrinth::records::OwnerBatch::from_messages(
+        &[ggm_live, ggm_punctured, ggm_tampered, ggm_missing_bucket],
+        datetime_from_ms(1_791_181_740_000),
+    )
+    .unwrap();
+    block_on(mb_writer.append_owner_batch(&ggm_batch)).unwrap();
+
+    // Puncture slot 2 and trigger Hard Shred Compaction Cut (Epoch 0 -> Epoch 1).
+    table.puncture_slot(THREAD_OWNER, 0, 2).unwrap();
+    block_on(alice.hard_shred_compaction_cut(&table)).unwrap();
+
+    // Load the owner thread:
+    // - `msg-ggm-live` decrypts normally into `messages`.
+    // - `msg-evicted-epoch0` (HardShredBoundary) and `msg-ggm-punctured` (punctured GGM slot)
+    //   land in `shredded`, NOT `undecryptable`.
+    // - `msg-ggm-tampered` (`Error::Decrypt`) and `msg-ggm-missing-bucket` (`Error::NotRecipient`)
+    //   stay in `undecryptable`, NOT `shredded`.
+    let hist = block_on(alice.load_owner_thread(THREAD_OWNER)).unwrap();
+    assert_eq!(hist.messages.len(), 1);
+    assert_eq!(hist.messages[0].message_id, "msg-ggm-live");
+    assert_eq!(hist.messages[0].frame, b"live ggm");
+
+    let shredded_ids: Vec<(&str, u64)> = hist
+        .shredded
+        .iter()
+        .map(|s| (s.message_id.as_str(), s.timestamp))
+        .collect();
+    assert_eq!(
+        shredded_ids,
+        vec![("msg-evicted-epoch0", 100), ("msg-ggm-punctured", 300)]
+    );
+
+    let undecryptable: Vec<(&str, Error)> = hist
+        .undecryptable
+        .iter()
+        .map(|u| (u.message_id.as_str(), u.error.clone()))
+        .collect();
+    assert_eq!(
+        undecryptable,
+        vec![
+            ("msg-ggm-tampered", Error::Decrypt),
+            ("msg-ggm-missing-bucket", Error::NotRecipient),
+        ]
     );
 }

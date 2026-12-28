@@ -57,7 +57,8 @@ pub struct RecoveryTransitKeypair {
 
 impl Zeroize for RecoveryTransitKeypair {
     fn zeroize(&mut self) {
-        self.x25519_sk.zeroize();
+        // x25519-dalek 3 StaticSecret implements ZeroizeOnDrop; replacing it drops and zeroizes the previous secret.
+        self.x25519_sk = X25519StaticSecret::from([0u8; 32]);
         self.x25519_pk.zeroize();
         self.mlkem_seed.zeroize();
         self.mlkem_ek.zeroize();

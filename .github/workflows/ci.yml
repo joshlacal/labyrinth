@@ -17,9 +17,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  PETREL_REV: bda23aaafbfed16454bc1f70c389302b42d8d1ae
-  CATBIRD_ATPROTO_REV: a6ab4f711d22f492602930ec107bb8936f7fd9ab
-  PETREL_CATBIRD_REV: 8f7801f4c10f3e78ef3431c2821e0d4ba6cf9c9e
 
 jobs:
   rust:
@@ -29,18 +26,20 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check out Petrel, PetrelCatbird, and the Spaces compatibility crate
+      - name: Check sibling pin consistency
+        run: python3 .github/scripts/check-sibling-pins.py
+      - name: Test sibling checkout helpers
+        run: python3 .github/scripts/test-sibling-helpers.py
+      - name: Prepare fresh temporary workspace and check out pinned siblings
         run: |
-          git init -q ../Petrel
-          git -C ../Petrel fetch -q --depth 1 https://github.com/joshlacal/Petrel "${PETREL_REV}"
-          git -C ../Petrel checkout -q FETCH_HEAD
-          git init -q ../catbird-atproto
-          git -C ../catbird-atproto fetch -q --depth 1 https://github.com/joshlacal/catbird-atproto "${CATBIRD_ATPROTO_REV}"
-          git -C ../catbird-atproto checkout -q FETCH_HEAD
-          git init -q ../PetrelCatbird
-          git -C ../PetrelCatbird fetch -q --depth 1 https://github.com/joshlacal/PetrelCatbird "${PETREL_CATBIRD_REV}"
-          git -C ../PetrelCatbird checkout -q FETCH_HEAD
+          set -euo pipefail
+          ws="$(mktemp -d "${RUNNER_TEMP}/labyrinth-ci.XXXXXX")"
+          cp -a . "${ws}/labyrinth"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" Petrel catbird-atproto PetrelCatbird
+          echo "CI_REPO=${ws}/labyrinth" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/target" >> "${GITHUB_ENV}"
       - name: Install Rust toolchain
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           rustup install
@@ -53,17 +52,26 @@ jobs:
         with:
           tool: cargo-machete@0.9.1,nextest
       - name: Check unused dependencies
+        working-directory: ${{ env.CI_REPO }}
         run: cargo machete
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - working-directory: ${{ env.CI_REPO }}
+        run: cargo fmt --all --check
+      - working-directory: ${{ env.CI_REPO }}
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - working-directory: ${{ env.CI_REPO }}
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Check wasm32-unknown-unknown portability
+        working-directory: ${{ env.CI_REPO }}
         run: cargo check --locked -p labyrinth -p labyrinth-protocol --target wasm32-unknown-unknown
       - name: Verify frozen v2/v3 recovery-code test vectors
+        working-directory: ${{ env.CI_REPO }}
         run: python3 tests/check_recovery_code_v3_vectors.py
-      - run: cargo nextest run --workspace --release --locked
-      - run: cargo nextest run --workspace --all-features --release --locked
-      - run: cargo test --workspace --doc --locked
+      - working-directory: ${{ env.CI_REPO }}
+        run: cargo nextest run --workspace --release --locked
+      - working-directory: ${{ env.CI_REPO }}
+        run: cargo nextest run --workspace --all-features --release --locked
+      - working-directory: ${{ env.CI_REPO }}
+        run: cargo test --workspace --doc --locked
 
   msrv:
     name: MSRV (Rust 1.89)
@@ -76,15 +84,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check out Petrel and the Spaces compatibility crate
+      - name: Prepare fresh temporary workspace and check out pinned siblings
         run: |
-          git init -q ../Petrel
-          git -C ../Petrel fetch -q --depth 1 https://github.com/joshlacal/Petrel "${PETREL_REV}"
-          git -C ../Petrel checkout -q FETCH_HEAD
-          git init -q ../catbird-atproto
-          git -C ../catbird-atproto fetch -q --depth 1 https://github.com/joshlacal/catbird-atproto "${CATBIRD_ATPROTO_REV}"
-          git -C ../catbird-atproto checkout -q FETCH_HEAD
+          set -euo pipefail
+          ws="$(mktemp -d "${RUNNER_TEMP}/labyrinth-msrv.XXXXXX")"
+          cp -a . "${ws}/labyrinth"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" Petrel catbird-atproto
+          echo "CI_REPO=${ws}/labyrinth" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/target" >> "${GITHUB_ENV}"
       - name: Verify declared workspace MSRV matches CI pin
+        working-directory: ${{ env.CI_REPO }}
         run: |
           python3 - <<'PY'
           import pathlib, re
@@ -109,8 +118,10 @@ jobs:
         with:
           shared-key: msrv-1.89
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo check --locked --workspace --all-targets
-      - run: cargo check --locked --workspace --all-targets --all-features
+      - working-directory: ${{ env.CI_REPO }}
+        run: cargo check --locked --workspace --all-targets
+      - working-directory: ${{ env.CI_REPO }}
+        run: cargo check --locked --workspace --all-targets --all-features
 
   mutants-pr-diff:
     name: cargo-mutants PR diff gate
@@ -136,21 +147,18 @@ jobs:
             echo "changed=false" >> "${GITHUB_OUTPUT}"
             echo "No changes to src/client/owner_state.rs or src/client/circle_roster.rs; skipping mutants-pr-diff."
           fi
-      - name: Check out Petrel, PetrelCatbird, and the Spaces compatibility crate
+      - name: Prepare fresh temporary workspace and check out pinned siblings
         if: steps.diff.outputs.changed == 'true'
         run: |
           set -euo pipefail
-          git init -q ../Petrel
-          git -C ../Petrel fetch -q --depth 1 https://github.com/joshlacal/Petrel "${PETREL_REV}"
-          git -C ../Petrel checkout -q FETCH_HEAD
-          git init -q ../catbird-atproto
-          git -C ../catbird-atproto fetch -q --depth 1 https://github.com/joshlacal/catbird-atproto "${CATBIRD_ATPROTO_REV}"
-          git -C ../catbird-atproto checkout -q FETCH_HEAD
-          git init -q ../PetrelCatbird
-          git -C ../PetrelCatbird fetch -q --depth 1 https://github.com/joshlacal/PetrelCatbird "${PETREL_CATBIRD_REV}"
-          git -C ../PetrelCatbird checkout -q FETCH_HEAD
+          ws="$(mktemp -d "${RUNNER_TEMP}/labyrinth-mutants.XXXXXX")"
+          cp -a . "${ws}/labyrinth"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" Petrel catbird-atproto PetrelCatbird
+          echo "CI_REPO=${ws}/labyrinth" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/target" >> "${GITHUB_ENV}"
       - name: Install Rust toolchain
         if: steps.diff.outputs.changed == 'true'
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           rustup install
@@ -165,6 +173,7 @@ jobs:
           tool: cargo-mutants@27.1.0
       - name: Run cargo-mutants on PR diff
         if: steps.diff.outputs.changed == 'true'
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           OUT_DIR="${RUNNER_TEMP}/mutants-pr-diff"
