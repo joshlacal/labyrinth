@@ -1,4 +1,5 @@
 use super::*;
+use crate::client::owner_state::from_legacy_space_uri;
 
 const OWNER: &str = "did:plc:owner";
 const A: &str = "did:plc:a";
@@ -253,7 +254,7 @@ fn counters_never_wrap() {
 fn a_payload_without_a_version_reads_as_no_roster() {
     let old = serde_json::json!({
         "circleId": "c1",
-        "spaceUri": URI,
+        "spaceUri": "at://did:plc:owner/space/blue.catbird.circle.encrypted/c1",
         "currentKeyVersion": 4,
         "joinedAtVersionByDid": { A: 1 },
         "pendingOps": { "k": "v" },
@@ -441,4 +442,14 @@ fn confirming_again_keeps_the_record_of_an_earlier_removal() {
     s.confirm(OWNER, &answer(&[A], &[], &[A]), T1).unwrap();
     assert_eq!(s.roster[B], removed);
     assert_eq!(s.roster[A].decided_at, T1);
+}
+
+#[test]
+fn an_old_form_space_uri_needs_both_a_did_and_a_space() {
+    assert_eq!(
+        from_legacy_space_uri("at://did:plc:a/space/x/y").as_deref(),
+        Some("at:space/did:plc:a/x/y")
+    );
+    assert_eq!(from_legacy_space_uri("at://handle.test/space/x/y"), None);
+    assert_eq!(from_legacy_space_uri("at://did:plc:a/space/"), None);
 }

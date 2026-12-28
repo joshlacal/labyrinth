@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::owner_state::newer_datetime;
+use super::owner_state::{newer_datetime, normalize_space_uri};
 use crate::records::ms_from_datetime;
 use crate::{Error, Result};
 
@@ -265,7 +265,11 @@ impl CircleOwnerState {
             Some(_) => Err(Error::Malformed("circleOwnerState payload version")),
             None => Ok(Self {
                 current_key_version: probe.current_key_version,
-                ..Self::without_roster(&probe.circle_id, &probe.space_uri, &probe.updated_at)
+                ..Self::without_roster(
+                    &probe.circle_id,
+                    &normalize_space_uri(&probe.space_uri),
+                    &probe.updated_at,
+                )
             }),
         }
     }

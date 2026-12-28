@@ -35,6 +35,7 @@ const DIDS: [&str; 4] = [
 ];
 const CIRCLE_ID: &str = "550e8400-e29b-41d4-a716-4466554400cc";
 const SPACE_CANON: &str = "at:space/did:plc:alice0000000000000000000/blue.catbird.circles.circle/550e8400-e29b-41d4-a716-4466554400cc";
+const SPACE_ALPHA: &str = "at://did:plc:alice0000000000000000000/space/blue.catbird.circles.circle/550e8400-e29b-41d4-a716-4466554400cc";
 
 const OWNER_STATE_AAD_PREFIX_LEGACY_V1: &[u8] = b"catbird.labyrinth.owner_state_aad.v1\0";
 const CIRCLE_OWNER_STATE_KDF_LABEL: &[u8] = b"catbird.labyrinth.circle_owner_state.v1\0";
@@ -229,7 +230,7 @@ proptest! {
     ) {
         let host = MemorySpaceHost::new();
         let net = MemoryBackend::new();
-        let owner_space = SpaceRef::parse(&format!(
+        let owner_space = SpaceRef::parse_hedged(&format!(
             "at:space/{ALICE}/blue.catbird.partridge.mailbox/self"
         ))
         .expect("owner space");
@@ -297,7 +298,7 @@ proptest! {
         let joined: BTreeMap<&str, u64> = listed.iter().map(|d| (*d, 1)).collect();
         let old = serde_json::json!({
             "circleId": CIRCLE_ID,
-            "spaceUri": SPACE_CANON,
+            "spaceUri": SPACE_ALPHA,
             "currentKeyVersion": old_version,
             "joinedAtVersionByDid": joined,
             "pendingOps": {},

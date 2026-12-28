@@ -15,9 +15,6 @@ concurrency:
 
 env:
   REGISTRY: ghcr.io
-  # Explicit sibling repository pins matching .github/workflows/ci.yml.
-  PETREL_REV: bda23aaafbfed16454bc1f70c389302b42d8d1ae
-  CATBIRD_ATPROTO_REV: a6ab4f711d22f492602930ec107bb8936f7fd9ab
 
 jobs:
   build:
@@ -45,18 +42,15 @@ jobs:
       - name: Check out pinned sibling repositories
         run: |
           set -euo pipefail
-          git init -q ../Petrel
-          git -C ../Petrel fetch -q --depth 1 https://github.com/joshlacal/Petrel "${PETREL_REV}"
-          git -C ../Petrel checkout -q FETCH_HEAD
-          git init -q ../catbird-atproto
-          git -C ../catbird-atproto fetch -q --depth 1 https://github.com/joshlacal/catbird-atproto "${CATBIRD_ATPROTO_REV}"
-          git -C ../catbird-atproto checkout -q FETCH_HEAD
+          dest="$(mktemp -d "${RUNNER_TEMP}/labyrinth-release-siblings.XXXXXX")"
+          ./.github/scripts/checkout-siblings.sh --dest "${dest}" Petrel catbird-atproto
+          echo "SIBLINGS_DIR=${dest}" >> "${GITHUB_ENV}"
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2 # v3.10.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to Container Registry
-        uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -64,7 +58,7 @@ jobs:
 
       - name: Extract image metadata
         id: meta
-        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.REGISTRY }}/${{ github.repository }}/${{ matrix.service }}
           tags: |
@@ -74,13 +68,13 @@ jobs:
 
       - name: Build and push Docker image
         id: build
-        uses: docker/build-push-action@14487ce63c7a62a4a324b0bfb37086795e31c6c1 # v6.14.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v6.14.0
         with:
           context: .
           file: ./${{ matrix.service }}/Dockerfile
           build-contexts: |
-            petrel=../Petrel/rust
-            catbird-atproto=../catbird-atproto
+            petrel=${{ env.SIBLINGS_DIR }}/Petrel/rust
+            catbird-atproto=${{ env.SIBLINGS_DIR }}/catbird-atproto
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
@@ -114,6 +108,8 @@ jobs:
           docker rm "${cid}" > /dev/null
           binary_sha="$(sha256sum "${RUNNER_TEMP}/${SERVICE}" | cut -d' ' -f1)"
           runtime_id="$(docker run --rm --entrypoint id "${IMAGE_REF}")"
+          petrel_rev="$(jq -er '.Petrel' .github/sibling-pins.json)"
+          catbird_atproto_rev="$(jq -er '.["catbird-atproto"]' .github/sibling-pins.json)"
           mkdir -p release
           jq -n \
             --arg service "${SERVICE}" \
@@ -122,8 +118,8 @@ jobs:
             --arg image "${IMAGE_REF}" \
             --arg binary_sha256 "${binary_sha}" \
             --arg runtime_id "${runtime_id}" \
-            --arg petrel "${PETREL_REV}" \
-            --arg catbird_atproto "${CATBIRD_ATPROTO_REV}" \
+            --arg petrel "${petrel_rev}" \
+            --arg catbird_atproto "${catbird_atproto_rev}" \
             --arg run "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
             '{schema: 1, service: $service, repository: $repository, commit: $commit,
               image: $image, binary_sha256: $binary_sha256, runtime_id: $runtime_id,
@@ -132,7 +128,7 @@ jobs:
           cat "release/${SERVICE}-release-manifest.json"
 
       - name: Generate SBOM
-        uses: anchore/sbom-action@f325610c9f50a54015d37c8d16cb3b0e2c8f4de0 # v0.18.0
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           image: ${{ steps.image_ref.outputs.ref }}
           format: spdx-json

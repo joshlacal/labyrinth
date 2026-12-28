@@ -942,13 +942,18 @@ fn seal_with_root(
 }
 
 fn epoch_root(device: &Labyrinth, epoch: u64) -> [u8; 32] {
+    // Match the whole header (seq, id length, id). The id alone can also match
+    // the end of the previous epoch's id plus the first byte of its secret.
     let id = labyrinth::epoch::space_epoch_id(epoch);
+    let mut header = epoch.to_be_bytes().to_vec();
+    header.extend_from_slice(&u16::try_from(id.len()).unwrap().to_be_bytes());
+    header.extend_from_slice(id.as_bytes());
     let exported = device.export_state().unwrap();
     let at = exported
-        .windows(id.len())
-        .position(|w| w == id.as_bytes())
+        .windows(header.len())
+        .position(|w| w == header)
         .expect("epoch in exported state")
-        + id.len();
+        + header.len();
     exported[at..at + 32].try_into().unwrap()
 }
 

@@ -15,9 +15,6 @@ concurrency:
   group: security-audit-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
-env:
-  PETREL_REV: bda23aaafbfed16454bc1f70c389302b42d8d1ae
-
 jobs:
   audit:
     name: cargo-deny & OSV-Scanner
@@ -31,14 +28,16 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check out sibling Petrel repository
+      - name: Prepare fresh temporary workspace and check out pinned siblings
         run: |
           set -euo pipefail
-          git init -q ../Petrel
-          git -C ../Petrel fetch -q --depth 1 https://github.com/joshlacal/Petrel "${PETREL_REV}"
-          git -C ../Petrel checkout -q FETCH_HEAD
+          ws="$(mktemp -d "${RUNNER_TEMP}/labyrinth-audit.XXXXXX")"
+          cp -a . "${ws}/labyrinth"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" Petrel
+          echo "CI_REPO=${ws}/labyrinth" >> "${GITHUB_ENV}"
 
       - name: Install Rust toolchain
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           rustup install
@@ -49,6 +48,7 @@ jobs:
           tool: cargo-deny
 
       - name: Run cargo-deny policy check
+        working-directory: ${{ env.CI_REPO }}
         run: cargo-deny check
 
       - name: Install verified osv-scanner
@@ -62,4 +62,5 @@ jobs:
           echo "${RUNNER_TEMP}" >> "${GITHUB_PATH}"
 
       - name: Run OSV-Scanner on Cargo.lock
+        working-directory: ${{ env.CI_REPO }}
         run: osv-scanner scan source --lockfile=Cargo.lock --config=osv-scanner.toml
