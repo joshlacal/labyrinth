@@ -740,6 +740,7 @@ impl Drop for WitnessServer {
 
 pub fn router(state: Arc<WitnessState>) -> Router {
     Router::new()
+        .route("/health", get(health))
         .route("/.well-known/did.json", get(well_known_did))
         .route(
             &format!("/xrpc/{PUBLISH_EPOCH_HEAD}"),
@@ -772,6 +773,25 @@ fn require_own_account(caller: &str, stated: Option<&str>) -> Result<()> {
             "the stated account is not the authenticated caller",
         )),
         _ => Ok(()),
+    }
+}
+
+/// `GET /health`: 200 while the database answers, 503 otherwise.
+async fn health(State(state): State<Arc<WitnessState>>) -> Response {
+    let probe = state
+        .db
+        .read(|conn| Ok(conn.query_row("SELECT 1", [], |row| row.get::<_, i64>(0))?))
+        .await;
+    match probe {
+        Ok(_) => Json(json!({ "status": "ok" })).into_response(),
+        Err(error) => {
+            tracing::error!(%error, "health check failed");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "status": "unavailable" })),
+            )
+                .into_response()
+        }
     }
 }
 
