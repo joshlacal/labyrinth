@@ -62,7 +62,11 @@ jobs:
           git init -q ../catbird-atproto
           git -C ../catbird-atproto fetch -q --depth 1 https://github.com/joshlacal/catbird-atproto "${CATBIRD_ATPROTO_REV}"
           git -C ../catbird-atproto checkout -q FETCH_HEAD
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Install Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup install
+          rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install mdBook
         run: |
