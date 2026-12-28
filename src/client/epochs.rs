@@ -1575,7 +1575,7 @@ impl Labyrinth {
                     if inserted {
                         self.checkpoint_state()?;
                     }
-                    return Err(Error::NotRecipient);
+                    return Err(Error::Shredded);
                 }
             }
         }
