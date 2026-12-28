@@ -153,10 +153,21 @@ pub async fn delete_account_remote(
 /// Passing persisted `pending_share_ids` from
 /// [`PurgeReport::pending_share_deletions`] allows a single retry path to
 /// finish cleanup after both simultaneous mailbox+share failures and process
-/// restarts where the mailbox records were already purged. Returns
-/// [`Error::RecoveryShareUnavailable`] if `shares` is `None` while
-/// `pending_share_ids` is non-empty, preventing silent loss of pending share
-/// deletions.
+/// restarts where the mailbox records were already purged. Persisted
+/// `pending_share_ids` are retried independently of mailbox virtual-device
+/// discovery:
+/// - If `mailbox.list_virtual_devices()` returns `Err(Error::NotFound("space"))`
+///   (confirmed absence of the mailbox Space), `pending_share_ids` are still
+///   deleted against `shares`, and `delete_account_data` / `purge_mailbox`
+///   still executes (propagating any error rather than treating a missing
+///   Space alone as proof that every remote operation completed).
+/// - If `mailbox.list_virtual_devices()` fails with any other (transient)
+///   error, `pending_share_ids` are still retried against `shares`, and the
+///   function returns an error without wiping the mailbox so undiscovered
+///   virtual devices and pending work are preserved for the next retry.
+/// - Returns [`Error::RecoveryShareUnavailable`] if `shares` is `None` while
+///   `pending_share_ids` is non-empty, preventing silent loss of pending share
+///   deletions.
 ///
 /// # Consumer rollout checklist
 ///
@@ -183,14 +194,19 @@ pub async fn delete_account_remote_with_shares(
         }
     }
     if let Some(shares) = shares {
-        let mut vids: BTreeSet<[u8; 16]> = collect_virtual_device_ids(mailbox)
-            .await?
-            .into_iter()
-            .collect();
+        let (discovered, listing_err) = match collect_virtual_device_ids(mailbox).await {
+            Ok(ids) => (ids, None),
+            Err(Error::NotFound("space")) => (Vec::new(), None),
+            Err(err) => (Vec::new(), Some(err)),
+        };
+        let mut vids: BTreeSet<[u8; 16]> = discovered.into_iter().collect();
         vids.extend(pending_share_ids.iter().copied());
         let vids: Vec<[u8; 16]> = vids.into_iter().collect();
         let failed = delete_v3_shares(shares, &vids).await;
         if let Some((_, err)) = failed.into_iter().next() {
+            return Err(err);
+        }
+        if let Some(err) = listing_err {
             return Err(err);
         }
     } else if !pending_share_ids.is_empty() {

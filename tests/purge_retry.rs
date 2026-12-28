@@ -5,8 +5,8 @@
 #[path = "support/shares.rs"]
 mod shares;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use futures::executor::block_on;
 use labyrinth::Error;
@@ -21,7 +21,7 @@ use labyrinth::recovery_share::RecoveryShares;
 use labyrinth::sign::{Ed25519Transport, XVerifyingKey};
 use labyrinth::store::memory::{MemoryBackend, MemoryMailbox};
 use labyrinth::store::{
-    AtomicEnrollBundle, MailboxDirectory as _, MailboxStore, Stored, TimeRange,
+    AtomicEnrollBundle, KeyPublisher, MailboxDirectory as _, MailboxStore, Stored, TimeRange,
 };
 use labyrinth::virtual_device::Mechanism;
 use shares::MemoryShares;
@@ -866,4 +866,374 @@ fn delete_account_remote_with_shares_deletes_v3_shares_retries_on_failure_and_is
         &report.pending_share_deletions(),
     ))
     .unwrap();
+}
+
+/// Configurable mailbox wrapper for testing confirmed Space absence
+/// (`Error::NotFound("space")`) and transient listing / deletion errors.
+#[derive(Clone)]
+struct ControlledMailbox {
+    inner: Arc<MemoryMailbox>,
+    purged: Arc<AtomicBool>,
+    list_error_when_purged: Arc<Mutex<Option<Error>>>,
+    list_override_error: Arc<Mutex<Option<Error>>>,
+    delete_account_override_error: Arc<Mutex<Option<Error>>>,
+    purge_mailbox_override_error: Arc<Mutex<Option<Error>>>,
+}
+
+impl ControlledMailbox {
+    fn new(inner: MemoryMailbox) -> Self {
+        Self {
+            inner: Arc::new(inner),
+            purged: Arc::new(AtomicBool::new(false)),
+            list_error_when_purged: Arc::new(Mutex::new(None)),
+            list_override_error: Arc::new(Mutex::new(None)),
+            delete_account_override_error: Arc::new(Mutex::new(None)),
+            purge_mailbox_override_error: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn set_list_error_when_purged(&self, err: Option<Error>) {
+        *self.list_error_when_purged.lock().unwrap() = err;
+    }
+
+    fn set_list_override_error(&self, err: Option<Error>) {
+        *self.list_override_error.lock().unwrap() = err;
+    }
+
+    fn set_delete_account_override_error(&self, err: Option<Error>) {
+        *self.delete_account_override_error.lock().unwrap() = err;
+    }
+
+    fn set_purge_mailbox_override_error(&self, err: Option<Error>) {
+        *self.purge_mailbox_override_error.lock().unwrap() = err;
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl MailboxStore for ControlledMailbox {
+    fn owner(&self) -> &str {
+        self.inner.owner()
+    }
+    async fn create_device(&self, d: &Device) -> labyrinth::Result<()> {
+        self.inner.create_device(d).await
+    }
+    async fn set_device_revoked(&self, k: &XVerifyingKey, at: &str) -> labyrinth::Result<()> {
+        self.inner.set_device_revoked(k, at).await
+    }
+    async fn set_device_revocation(
+        &self,
+        k: &XVerifyingKey,
+        at: &str,
+        rev: &labyrinth::records::DeviceRevocationDef,
+    ) -> labyrinth::Result<()> {
+        self.inner.set_device_revocation(k, at, rev).await
+    }
+    async fn get_device(&self, k: &XVerifyingKey) -> labyrinth::Result<Option<Device>> {
+        self.inner.get_device(k).await
+    }
+    async fn list_devices(&self) -> labyrinth::Result<Vec<Device>> {
+        self.inner.list_devices().await
+    }
+    async fn create_epoch(&self, e: &Epoch, m: &[EpochMember]) -> labyrinth::Result<String> {
+        self.inner.create_epoch(e, m).await
+    }
+    async fn atomic_enroll(&self, bundle: &AtomicEnrollBundle) -> labyrinth::Result<String> {
+        self.inner.atomic_enroll(bundle).await
+    }
+    async fn get_epoch(&self, s: u64) -> labyrinth::Result<Option<Stored<Epoch>>> {
+        self.inner.get_epoch(s).await
+    }
+    async fn list_epochs(&self) -> labyrinth::Result<Vec<Stored<Epoch>>> {
+        self.inner.list_epochs().await
+    }
+    async fn create_epoch_member(&self, m: &EpochMember) -> labyrinth::Result<()> {
+        self.inner.create_epoch_member(m).await
+    }
+    async fn list_epoch_members(&self, s: u64) -> labyrinth::Result<Vec<EpochMember>> {
+        self.inner.list_epoch_members(s).await
+    }
+    async fn create_virtual_device(&self, v: &VirtualDevice) -> labyrinth::Result<()> {
+        self.inner.create_virtual_device(v).await
+    }
+    async fn get_virtual_device(&self, id: &[u8; 16]) -> labyrinth::Result<Option<VirtualDevice>> {
+        self.inner.get_virtual_device(id).await
+    }
+    async fn list_virtual_devices(&self) -> labyrinth::Result<Vec<VirtualDevice>> {
+        if let Some(err) = self.list_override_error.lock().unwrap().clone() {
+            return Err(err);
+        }
+        if self.purged.load(Ordering::SeqCst)
+            && let Some(err) = self.list_error_when_purged.lock().unwrap().clone()
+        {
+            return Err(err);
+        }
+        self.inner.list_virtual_devices().await
+    }
+    async fn list_virtual_device_records(
+        &self,
+    ) -> labyrinth::Result<Vec<labyrinth::Result<VirtualDevice>>> {
+        self.inner.list_virtual_device_records().await
+    }
+    async fn touch_virtual_device(&self, id: &[u8; 16]) -> labyrinth::Result<()> {
+        self.inner.touch_virtual_device(id).await
+    }
+    async fn delete_virtual_device(&self, id: &[u8; 16]) -> labyrinth::Result<()> {
+        self.inner.delete_virtual_device(id).await
+    }
+    async fn append_owner_batch(&self, b: &OwnerBatch) -> labyrinth::Result<String> {
+        self.inner.append_owner_batch(b).await
+    }
+    async fn list_owner_batches(
+        &self,
+        t: &str,
+        r: TimeRange,
+    ) -> labyrinth::Result<Vec<Stored<OwnerBatch>>> {
+        self.inner.list_owner_batches(t, r).await
+    }
+    async fn publish_mailbox_keys(&self, r: &MailboxKeysRecord) -> labyrinth::Result<()> {
+        self.inner.publish_mailbox_keys(r).await
+    }
+    async fn purge_mailbox(&self) -> labyrinth::Result<()> {
+        if let Some(err) = self.purge_mailbox_override_error.lock().unwrap().clone() {
+            return Err(err);
+        }
+        self.inner.purge_mailbox().await?;
+        self.purged.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+    async fn delete_account_data(&self) -> labyrinth::Result<()> {
+        if let Some(err) = self.delete_account_override_error.lock().unwrap().clone() {
+            return Err(err);
+        }
+        self.inner.purge_mailbox().await?;
+        self.purged.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+struct FlakyPublisher {
+    fail_retract: Arc<AtomicBool>,
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl KeyPublisher for FlakyPublisher {
+    async fn publish(&self, _record: &MailboxKeysRecord) -> labyrinth::Result<()> {
+        Ok(())
+    }
+
+    async fn retract(&self) -> labyrinth::Result<()> {
+        if self.fail_retract.load(Ordering::SeqCst) {
+            return Err(Error::Backend("publisher retract unavailable".into()));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn restart_after_purged_space_not_found_replays_persisted_share_ids_and_checks_remote_ops() {
+    let net = MemoryBackend::new();
+    net.register_chat_device(A, signer(1).0.verifying_key().to_bytes());
+    let shares = MemoryShares::new(A);
+    let mailbox = ControlledMailbox::new(net.mailbox(A));
+    // Once the mailbox Space is purged, listing virtual devices returns confirmed Space absence.
+    mailbox.set_list_error_when_purged(Some(Error::NotFound("space")));
+
+    let mut alice = block_on(Labyrinth::initialize(
+        A,
+        Box::new(signer(1)),
+        backends(&net, Box::new(mailbox.clone()), A),
+    ))
+    .unwrap();
+    alice.set_recovery_shares(Some(RecoveryShares::new(shares.boxed())));
+
+    let r1 = block_on(alice.create_recovery_code(Mechanism::Code)).unwrap();
+    let r2 = block_on(alice.create_recovery_code(Mechanism::Code)).unwrap();
+    assert_eq!(shares.ids().len(), 2);
+
+    // Mailbox deletion succeeds, but share deletion fails.
+    shares.fail_delete(true);
+    let report = block_on(alice.purge_account()).unwrap();
+    assert!(report.server_side);
+    assert!(report.remote_pending.is_some());
+    let persisted_ids = report.pending_share_deletions();
+    assert_eq!(persisted_ids.len(), 2);
+    assert!(persisted_ids.contains(&r1.vdevice_id));
+    assert!(persisted_ids.contains(&r2.vdevice_id));
+    assert_eq!(
+        block_on(mailbox.list_virtual_devices()).unwrap_err(),
+        Error::NotFound("space"),
+        "purged mailbox must report confirmed Space absence"
+    );
+
+    // Simulate process restart.
+    drop(report);
+    drop(alice);
+
+    // 1. While ShareStore is still down, replay attempts persisted IDs despite NotFound("space")
+    // and returns the share error (not NotFound("space") and not Ok(())).
+    let err = block_on(delete_account_remote_with_shares(
+        &mailbox,
+        &[],
+        Some(&shares),
+        &persisted_ids,
+    ))
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::Backend(_)),
+        "expected share deletion backend error, got {err:?}"
+    );
+    assert_eq!(shares.ids().len(), 2);
+
+    // 2. A missing Space alone must NOT mask a failing publisher retraction.
+    let publisher = FlakyPublisher {
+        fail_retract: Arc::new(AtomicBool::new(true)),
+    };
+    shares.fail_delete(false);
+    let pub_err = block_on(delete_account_remote_with_shares(
+        &mailbox,
+        &[&publisher],
+        Some(&shares),
+        &persisted_ids,
+    ))
+    .unwrap_err();
+    assert!(matches!(pub_err, Error::Backend(_)));
+    assert_eq!(shares.ids().len(), 2);
+    publisher.fail_retract.store(false, Ordering::SeqCst);
+
+    // 3. When ShareStore recovers while delete_account_data still fails, persisted shares are
+    // deleted independently of Space absence, AND the mailbox error is still returned so
+    // pending work is preserved.
+    mailbox.set_delete_account_override_error(Some(Error::Backend(
+        "deleteAccountData unavailable".into(),
+    )));
+    let del_err = block_on(delete_account_remote_with_shares(
+        &mailbox,
+        &[&publisher],
+        Some(&shares),
+        &persisted_ids,
+    ))
+    .unwrap_err();
+    assert!(matches!(del_err, Error::Backend(_)));
+    assert!(
+        shares.ids().is_empty(),
+        "both persisted shares must be deleted even when list_virtual_devices returns NotFound(\"space\")"
+    );
+
+    // 4. When fallback purge_mailbox itself returns NotFound("space"), it is propagated rather
+    // than silently treated as proof that every remote operation completed.
+    mailbox.set_delete_account_override_error(Some(Error::NotSupported("delete_account_data")));
+    mailbox.set_purge_mailbox_override_error(Some(Error::NotFound("space")));
+    assert_eq!(
+        block_on(delete_account_remote_with_shares(
+            &mailbox,
+            &[&publisher],
+            Some(&shares),
+            &persisted_ids,
+        ))
+        .unwrap_err(),
+        Error::NotFound("space")
+    );
+
+    // 5. Once delete_account_data succeeds, replay returns Ok(()) even though listing the
+    // purged mailbox returns NotFound("space"), and remains idempotent.
+    mailbox.set_delete_account_override_error(None);
+    mailbox.set_purge_mailbox_override_error(None);
+    block_on(delete_account_remote_with_shares(
+        &mailbox,
+        &[&publisher],
+        Some(&shares),
+        &persisted_ids,
+    ))
+    .unwrap();
+    block_on(delete_account_remote_with_shares(
+        &mailbox,
+        &[&publisher],
+        Some(&shares),
+        &persisted_ids,
+    ))
+    .unwrap();
+}
+
+#[test]
+fn transient_mailbox_listing_error_replays_persisted_ids_and_preserves_pending_work() {
+    let net = MemoryBackend::new();
+    net.register_chat_device(A, signer(1).0.verifying_key().to_bytes());
+    let shares = MemoryShares::new(A);
+    let mailbox = ControlledMailbox::new(net.mailbox(A));
+
+    let mut alice = block_on(Labyrinth::initialize(
+        A,
+        Box::new(signer(1)),
+        backends(&net, Box::new(mailbox.clone()), A),
+    ))
+    .unwrap();
+    alice.set_recovery_shares(Some(RecoveryShares::new(shares.boxed())));
+
+    // Create two V3 recovery shares; pretend only r1 was persisted from an earlier failed
+    // attempt while r2 still lives in the mailbox (e.g. created on another device).
+    let r1 = block_on(alice.create_recovery_code(Mechanism::Code)).unwrap();
+    let r2 = block_on(alice.create_recovery_code(Mechanism::Code)).unwrap();
+    assert_eq!(shares.ids().len(), 2);
+
+    // Simulate a transient error when listing virtual devices from the mailbox.
+    mailbox.set_list_override_error(Some(Error::Backend("transient list timeout".into())));
+
+    // 1. Both listing and ShareStore fail: returns share error, preserves shares and mailbox.
+    shares.fail_delete(true);
+    let err = block_on(delete_account_remote_with_shares(
+        &mailbox,
+        &[],
+        Some(&shares),
+        &[r1.vdevice_id],
+    ))
+    .unwrap_err();
+    assert!(matches!(err, Error::Backend(_)));
+    assert!(shares.contains(&r1.vdevice_id));
+    assert!(shares.contains(&r2.vdevice_id));
+    assert!(!block_on(mailbox.list_devices()).unwrap().is_empty());
+
+    // 2. ShareStore recovers while mailbox listing is still failing transiently:
+    // persisted r1 MUST still be deleted independently of mailbox discovery,
+    // AND the transient listing error MUST be returned WITHOUT wiping the mailbox
+    // so undiscovered r2 stays discoverable for the next retry.
+    shares.fail_delete(false);
+    let list_err = block_on(delete_account_remote_with_shares(
+        &mailbox,
+        &[],
+        Some(&shares),
+        &[r1.vdevice_id],
+    ))
+    .unwrap_err();
+    assert_eq!(
+        list_err,
+        Error::Backend("transient list timeout".into()),
+        "transient listing error must be returned to preserve pending work"
+    );
+    assert!(
+        !shares.contains(&r1.vdevice_id),
+        "persisted share r1 must be deleted independently of mailbox discovery"
+    );
+    assert!(
+        shares.contains(&r2.vdevice_id),
+        "undiscovered share r2 cannot be deleted until listing recovers"
+    );
+    assert!(
+        !block_on(mailbox.list_devices()).unwrap().is_empty(),
+        "mailbox must NOT be wiped while virtual device listing failed transiently"
+    );
+
+    // 3. Listing recovers: retry discovers r2 from the mailbox, deletes it, wipes the mailbox,
+    // and returns Ok(()).
+    mailbox.set_list_override_error(None);
+    block_on(delete_account_remote_with_shares(
+        &mailbox,
+        &[],
+        Some(&shares),
+        &[r1.vdevice_id],
+    ))
+    .unwrap();
+    assert!(shares.ids().is_empty());
+    assert!(block_on(mailbox.list_devices()).unwrap().is_empty());
 }
