@@ -1946,6 +1946,7 @@ name = "labyrinth-recovery"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "async-trait",
  "axum",
  "base64 0.23.1",
  "chrono",
@@ -1953,6 +1954,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hex",
  "hmac 0.13.0",
+ "labyrinth",
  "labyrinth-protocol",
  "labyrinth-service-auth",
  "multibase",

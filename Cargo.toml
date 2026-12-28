@@ -4,6 +4,7 @@ resolver = "2"
 
 [workspace.dependencies]
 aes-gcm = "0.11"
+async-trait = "0.1"
 atproto-spaces = { path = "../catbird-atproto/atproto-spaces", default-features = false }
 axum = "0.8"
 base64 = "0.23"
@@ -15,6 +16,7 @@ hex = "0.4"
 hkdf = "0.13"
 hmac = "0.13"
 http = "1"
+labyrinth = { path = "." }
 labyrinth-protocol = { path = "labyrinth-protocol" }
 labyrinth-service-auth = { path = "labyrinth-service-auth" }
 ml-kem = { version = "0.3", features = ["zeroize", "hazmat"] }
@@ -56,7 +58,7 @@ labyrinth-protocol = { workspace = true }
 atproto-spaces = { workspace = true }
 petrel-spaces = { workspace = true }
 petrel-crypto = { workspace = true }
-async-trait = "0.1"
+async-trait = { workspace = true }
 web-time = "1.1"
 aes = "0.9"
 aes-gcm = { workspace = true }

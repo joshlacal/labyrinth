@@ -31,6 +31,8 @@ x25519-dalek = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+async-trait = { workspace = true }
+labyrinth = { workspace = true }
 labyrinth-service-auth = { workspace = true, features = ["test-support"] }
 reqwest = { workspace = true }
 tempfile = { workspace = true }
