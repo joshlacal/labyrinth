@@ -26,15 +26,22 @@ jobs:
         with:
           path: labyrinth
           persist-credentials: false
-      - name: Check out pinned sibling repositories
+      - name: Prepare fresh temporary workspace and check out pinned siblings
         working-directory: labyrinth
-        run: ./.github/scripts/checkout-siblings.sh Petrel catbird-atproto PetrelCatbird catbird-mls
+        run: |
+          set -euo pipefail
+          ws="$(mktemp -d "${RUNNER_TEMP}/labyrinth-kani.XXXXXX")"
+          cp -a . "${ws}/labyrinth"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" Petrel catbird-atproto PetrelCatbird catbird-mls
+          echo "CI_WORKSPACE=${ws}" >> "${GITHUB_ENV}"
+          echo "CI_REPO=${ws}/labyrinth" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/target" >> "${GITHUB_ENV}"
       - name: Install build dependencies
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q cmake pkg-config libssl-dev
       - name: Install Rust toolchain
-        working-directory: labyrinth
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           rustup install
@@ -42,7 +49,7 @@ jobs:
           rustup default "$toolchain"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: catbird-mls
+          workspaces: ${{ env.CI_WORKSPACE }}/catbird-mls -> target
           shared-key: kani
       - name: Install Kani 0.68.0
         run: |
@@ -50,13 +57,13 @@ jobs:
           cargo install --locked kani-verifier --version 0.68.0
           cargo kani setup
       - name: Run the Circle roster proofs
-        working-directory: labyrinth
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           cargo kani --lib -Z unstable-options --harness-timeout 600s \
             --harness kani_circle_owner_state_
       - name: Run Labyrinth Kani CBMC proofs sequentially
-        working-directory: catbird-mls
+        working-directory: ${{ env.CI_WORKSPACE }}/catbird-mls
         run: |
           set -euo pipefail
           harnesses="$(python3 - <<'PY'
@@ -98,9 +105,15 @@ jobs:
         with:
           path: labyrinth
           persist-credentials: false
-      - name: Check out pinned sibling repositories
+      - name: Prepare fresh temporary workspace and check out pinned siblings
         working-directory: labyrinth
-        run: ./.github/scripts/checkout-siblings.sh Petrel catbird-atproto
+        run: |
+          set -euo pipefail
+          ws="$(mktemp -d "${RUNNER_TEMP}/labyrinth-miri.XXXXXX")"
+          cp -a . "${ws}/labyrinth"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" Petrel catbird-atproto
+          echo "CI_REPO=${ws}/labyrinth" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/labyrinth/target" >> "${GITHUB_ENV}"
       - name: Install nightly toolchain with Miri
         run: |
           set -euo pipefail
@@ -110,7 +123,7 @@ jobs:
           workspaces: labyrinth
           shared-key: miri
       - name: Run Miri across labyrinth and labyrinth-protocol
-        working-directory: labyrinth
+        working-directory: ${{ env.CI_REPO }}
         env:
           MIRIFLAGS: "-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-preemption-rate=0.05 -Zmiri-disable-isolation -Zmiri-many-seeds=0..16"
           RUSTFLAGS: '--cfg aes_backend="soft" --cfg aes_force_soft --cfg sha2_backend="soft" --cfg keccak_backend="soft" --cfg polyval_force_soft'
@@ -146,11 +159,17 @@ jobs:
         with:
           path: labyrinth
           persist-credentials: false
-      - name: Check out pinned sibling repositories
+      - name: Prepare fresh temporary workspace and check out pinned siblings
         working-directory: labyrinth
-        run: ./.github/scripts/checkout-siblings.sh Petrel catbird-atproto
+        run: |
+          set -euo pipefail
+          ws="$(mktemp -d "${RUNNER_TEMP}/labyrinth-mutants.XXXXXX")"
+          cp -a . "${ws}/labyrinth"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" Petrel catbird-atproto
+          echo "CI_REPO=${ws}/labyrinth" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/labyrinth/target" >> "${GITHUB_ENV}"
       - name: Install Rust toolchain
-        working-directory: labyrinth
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           rustup install
@@ -163,7 +182,7 @@ jobs:
         with:
           tool: cargo-mutants@27.1.0
       - name: Run cargo-mutants sweep and enforce 0 missed/timeout
-        working-directory: labyrinth
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           OUT_DIR="${RUNNER_TEMP}/mutants-labyrinth"
@@ -202,11 +221,17 @@ jobs:
         with:
           path: labyrinth
           persist-credentials: false
-      - name: Check out pinned sibling repositories
+      - name: Prepare fresh temporary workspace and check out pinned siblings
         working-directory: labyrinth
-        run: ./.github/scripts/checkout-siblings.sh Petrel catbird-atproto
+        run: |
+          set -euo pipefail
+          ws="$(mktemp -d "${RUNNER_TEMP}/labyrinth-proptest.XXXXXX")"
+          cp -a . "${ws}/labyrinth"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" Petrel catbird-atproto
+          echo "CI_REPO=${ws}/labyrinth" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/labyrinth/target" >> "${GITHUB_ENV}"
       - name: Install Rust toolchain
-        working-directory: labyrinth
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           rustup install
@@ -216,7 +241,7 @@ jobs:
           workspaces: labyrinth
           shared-key: proptest
       - name: Run stateful & mixed-version proptests (PROPTEST_CASES=2000)
-        working-directory: labyrinth
+        working-directory: ${{ env.CI_REPO }}
         env:
           PROPTEST_CASES: '2000'
           # Optimize the dev/test profile so the crypto-heavy state machines run
@@ -238,11 +263,17 @@ jobs:
         with:
           path: labyrinth
           persist-credentials: false
-      - name: Check out pinned sibling repositories
+      - name: Prepare fresh temporary workspace and check out pinned siblings
         working-directory: labyrinth
-        run: ./.github/scripts/checkout-siblings.sh Petrel catbird-atproto
+        run: |
+          set -euo pipefail
+          ws="$(mktemp -d "${RUNNER_TEMP}/labyrinth-dudect.XXXXXX")"
+          cp -a . "${ws}/labyrinth"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" Petrel catbird-atproto
+          echo "CI_REPO=${ws}/labyrinth" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/labyrinth/target" >> "${GITHUB_ENV}"
       - name: Install Rust toolchain
-        working-directory: labyrinth
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           rustup install
@@ -252,7 +283,7 @@ jobs:
           workspaces: labyrinth
           shared-key: dudect-macos
       - name: Run release dudect & secret-hygiene canaries
-        working-directory: labyrinth
+        working-directory: ${{ env.CI_REPO }}
         env:
           CATBIRD_RUN_DUDECT_CI: '1'
         run: |

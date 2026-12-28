@@ -24,12 +24,17 @@ jobs:
         with:
           path: labyrinth
           persist-credentials: false
-      - name: Check out pinned sibling repositories
+      - name: Prepare fresh temporary workspace and check out pinned siblings
         working-directory: labyrinth
-        run: ./.github/scripts/checkout-siblings.sh Petrel catbird-atproto
+        run: |
+          set -euo pipefail
+          ws="$(mktemp -d "${RUNNER_TEMP}/labyrinth-rustdoc.XXXXXX")"
+          cp -a . "${ws}/labyrinth"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" Petrel catbird-atproto
+          echo "CI_REPO=${ws}/labyrinth" >> "${GITHUB_ENV}"
       - name: Install Rust toolchain
         shell: bash
-        working-directory: labyrinth
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           rustup install
@@ -40,11 +45,11 @@ jobs:
           shared-key: rustdoc
       - name: Build the rustdoc site
         shell: bash
-        working-directory: labyrinth
+        working-directory: ${{ env.CI_REPO }}
         run: scripts/build-docs-site.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rustdoc-preview
-          path: labyrinth/_site/
+          path: ${{ env.CI_REPO }}/_site/
           retention-days: 1
           if-no-files-found: error

@@ -40,7 +40,11 @@ jobs:
           persist-credentials: false
 
       - name: Check out pinned sibling repositories
-        run: ./.github/scripts/checkout-siblings.sh Petrel catbird-atproto
+        run: |
+          set -euo pipefail
+          dest="$(mktemp -d "${RUNNER_TEMP}/labyrinth-release-siblings.XXXXXX")"
+          ./.github/scripts/checkout-siblings.sh --dest "${dest}" Petrel catbird-atproto
+          echo "SIBLINGS_DIR=${dest}" >> "${GITHUB_ENV}"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -69,8 +73,8 @@ jobs:
           context: .
           file: ./${{ matrix.service }}/Dockerfile
           build-contexts: |
-            petrel=../Petrel/rust
-            catbird-atproto=../catbird-atproto
+            petrel=${{ env.SIBLINGS_DIR }}/Petrel/rust
+            catbird-atproto=${{ env.SIBLINGS_DIR }}/catbird-atproto
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

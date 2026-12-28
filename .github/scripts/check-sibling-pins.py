@@ -90,6 +90,9 @@ def extract_helper_repos(arg_string: str) -> list[str]:
         if tok == "--dest":
             i += 2
             continue
+        if tok.startswith("--dest="):
+            i += 1
+            continue
         if tok == "--all":
             i += 1
             continue
