@@ -12,7 +12,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::members::{check_signed_revocation, valid_revoker_keys, verified_physical_member_keys};
+use super::members::{
+    DeviceIndex, check_signed_revocation, valid_revoker_keys, verified_physical_member_keys,
+};
 use super::{Labyrinth, RotationReport};
 use crate::epoch::{verify_member, verify_public};
 use crate::records::ms_from_datetime;
@@ -89,6 +91,7 @@ impl Labyrinth {
         latest_rec.verify_revocations(&self.did)?;
         let now_ms = self.b.clock.now_ms();
         let all_devices = mb.list_devices().await?;
+        let devices = DeviceIndex::from_devices(&all_devices);
         let current_transport: BTreeSet<[u8; 32]> = self
             .b
             .directory
@@ -151,7 +154,7 @@ impl Labyrinth {
             if verify_member(epoch, &member, true).is_err() {
                 continue;
             }
-            let Some(dev) = mb.get_device(&rec.public.device_key_pub).await? else {
+            let Some(dev) = devices.resolve(mb, &rec.public.device_key_pub).await? else {
                 continue;
             };
             let Ok(dev_pub) = dev.to_public() else {

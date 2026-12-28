@@ -16,13 +16,14 @@
 //! chat device of the DID ([CB-36]), so revoking a chat device drops its
 //! Labyrinth device at the next rotation.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::Labyrinth;
 use crate::device::DevicePublic;
-use crate::epoch::{EpochMemberRecord, EpochSecret, verify_member};
+use crate::epoch::{EpochMemberRecord, EpochRecord, EpochSecret, verify_member};
 use crate::mailbox::EpochPublic;
-use crate::records::{Device, VirtualDevice, ms_from_datetime};
+use crate::records::{Device, EpochMember, VirtualDevice, ms_from_datetime};
 use crate::sign::XVerifyingKey;
 use crate::store::{MailboxDirectory, MailboxStore};
 use crate::virtual_device::{Mechanism, VirtualDeviceRecord};
@@ -259,6 +260,97 @@ fn check_member_for_did(
     Ok((public, revoked, vdevice_meta))
 }
 
+#[derive(Clone, Debug)]
+enum IndexedDevice {
+    Unique(Box<Device>),
+    Collision,
+}
+
+/// Index of `device` records returned by `list_devices`, keyed by
+/// `deviceKeyPubkey`. When two records share a `deviceKeyPubkey` (e.g. a
+/// squatted non-canonical `rkey` alongside the canonical entry), lookups fall
+/// back to `MailboxStore::get_device` so canonical `rkey` resolution still wins.
+#[derive(Clone, Debug, Default)]
+pub(super) struct DeviceIndex {
+    by_key: BTreeMap<[u8; 32], IndexedDevice>,
+}
+
+impl DeviceIndex {
+    pub(super) fn from_devices(devices: &[Device]) -> Self {
+        let mut by_key = BTreeMap::new();
+        for device in devices {
+            let Ok(key) = device.device_key_pubkey.array::<32>("deviceKeyPubkey") else {
+                continue;
+            };
+            match by_key.entry(key) {
+                Entry::Vacant(e) => {
+                    e.insert(IndexedDevice::Unique(Box::new(device.clone())));
+                }
+                Entry::Occupied(mut e) => {
+                    e.insert(IndexedDevice::Collision);
+                }
+            }
+        }
+        Self { by_key }
+    }
+
+    pub(super) async fn resolve(
+        &self,
+        mb: &dyn MailboxStore,
+        key: &XVerifyingKey,
+    ) -> Result<Option<Device>> {
+        match self.by_key.get(&key.0) {
+            Some(IndexedDevice::Unique(device)) => Ok(Some((**device).clone())),
+            Some(IndexedDevice::Collision) => mb.get_device(key).await,
+            None => Ok(None),
+        }
+    }
+}
+
+/// Shared read snapshot of directory transport keys, mailbox devices,
+/// `virtualDevice` bundles, and ranged `epochMember` records reused across
+/// multi-epoch audits.
+pub(super) struct AuditSnapshot {
+    current: BTreeSet<[u8; 32]>,
+    all_devices: Vec<Device>,
+    devices: DeviceIndex,
+    bundles: BTreeMap<[u8; 32], core::result::Result<VirtualDeviceRecord, ExclusionReason>>,
+    saw_unkeyed_malformed_bundle: bool,
+    epoch_members: BTreeMap<u64, Vec<EpochMember>>,
+}
+
+impl AuditSnapshot {
+    pub(super) async fn load(
+        mb: &dyn MailboxStore,
+        dir: &dyn MailboxDirectory,
+        did: &str,
+        from_seq: u64,
+        to_seq_inclusive: u64,
+    ) -> Result<Self> {
+        let all_transport = dir.device_transport_keys(did).await?;
+        let current: BTreeSet<[u8; 32]> = all_transport
+            .iter()
+            .filter(|k| k.is_current())
+            .map(|k| k.key)
+            .collect();
+        let all_devices = mb.list_devices().await?;
+        let devices = DeviceIndex::from_devices(&all_devices);
+        let epoch_members = mb
+            .list_epoch_members_in_range(from_seq, to_seq_inclusive)
+            .await?;
+        let (bundles, saw_unkeyed_malformed_bundle) =
+            index_virtual_bundles(did, mb.list_virtual_device_records().await?);
+        Ok(Self {
+            current,
+            all_devices,
+            devices,
+            bundles,
+            saw_unkeyed_malformed_bundle,
+            epoch_members,
+        })
+    }
+}
+
 /// Verifies `public.members_hash` directly against the mailbox's initial
 /// members of `epoch`.
 pub(super) async fn verify_epoch_members_hash(
@@ -266,16 +358,22 @@ pub(super) async fn verify_epoch_members_hash(
     epoch: &EpochSecret,
     public: &EpochPublic,
 ) -> Result<()> {
+    let raw_members = mb.list_epoch_members(epoch.seq).await?;
+    let devices = if raw_members.is_empty() {
+        DeviceIndex::default()
+    } else {
+        DeviceIndex::from_devices(&mb.list_devices().await?)
+    };
     let mut initial_publics = Vec::new();
     let mut seen = BTreeSet::new();
-    for raw in mb.list_epoch_members(epoch.seq).await? {
+    for raw in raw_members {
         let Ok(record) = raw.to_record() else {
             continue;
         };
         if !seen.insert(record.device_key_pub.0) {
             continue;
         }
-        let Some(dev) = mb.get_device(&record.device_key_pub).await? else {
+        let Some(dev) = devices.resolve(mb, &record.device_key_pub).await? else {
             continue;
         };
         let Ok(dev_pub) = dev.to_public() else {
@@ -301,39 +399,33 @@ pub(super) async fn verify_epoch_members_hash(
         .map_err(|_| Error::MemberTampered { seq: epoch.seq })
 }
 
-/// Audit the members of `epoch` directly against `mb` and `dir`.
-pub(super) async fn audit_epoch_stores(
+/// Audit the members of `epoch` using an already-verified [`EpochRecord`] and a
+/// shared [`AuditSnapshot`].
+pub(super) async fn audit_epoch_with_snapshot(
     mb: &dyn MailboxStore,
-    dir: &dyn MailboxDirectory,
     did: &str,
     epoch: &EpochSecret,
+    ep_rec: &EpochRecord,
     is_genesis: bool,
     extra_revoked: &BTreeSet<[u8; 32]>,
+    snapshot: &AuditSnapshot,
 ) -> Result<Audit> {
-    let (_, ep_rec) = super::epochs::epoch_record(mb, epoch.seq).await?;
-    crate::epoch::verify_public(epoch, &ep_rec.public)?;
-    ep_rec.verify_revocations(did)?;
     let mut combined_revoked = extra_revoked.clone();
     combined_revoked.extend(ep_rec.revocations.iter().map(|k| k.0));
 
-    let all_transport = dir.device_transport_keys(did).await?;
-    let current: BTreeSet<[u8; 32]> = all_transport
-        .iter()
-        .filter(|k| k.is_current())
-        .map(|k| k.key)
-        .collect();
-    let all_devices = mb.list_devices().await?;
-    let raw_members = mb.list_epoch_members(epoch.seq).await?;
-    let epoch_physical = verified_physical_member_keys(epoch, &raw_members);
+    let raw_members = snapshot
+        .epoch_members
+        .get(&epoch.seq)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let epoch_physical = verified_physical_member_keys(epoch, raw_members);
     let valid_revokers = valid_revoker_keys(
         did,
-        &all_devices,
-        &current,
+        &snapshot.all_devices,
+        &snapshot.current,
         &epoch_physical,
         &combined_revoked,
     );
-    let (bundles, saw_unkeyed_malformed_bundle) =
-        index_virtual_bundles(did, mb.list_virtual_device_records().await?);
     let mut out = Audit {
         valid: Vec::new(),
         excluded: Vec::new(),
@@ -353,7 +445,7 @@ pub(super) async fn audit_epoch_stores(
             continue;
         }
         let key = record.device_key_pub;
-        let device = mb.get_device(&key).await?;
+        let device = snapshot.devices.resolve(mb, &key).await?;
         if let Some(ref dev) = device
             && let Ok(dev_pub) = dev.to_public()
             && dev_pub.device_key_pub == key
@@ -374,10 +466,10 @@ pub(super) async fn audit_epoch_stores(
             epoch,
             &record,
             device.as_ref(),
-            &current,
+            &snapshot.current,
             &valid_revokers,
-            &bundles,
-            saw_unkeyed_malformed_bundle,
+            &snapshot.bundles,
+            snapshot.saw_unkeyed_malformed_bundle,
         ) {
             Ok((public, revoked, vdevice_meta)) => out.valid.push(ValidMember {
                 record,
@@ -394,24 +486,56 @@ pub(super) async fn audit_epoch_stores(
     Ok(out)
 }
 
+/// Audit the members of `epoch` directly against `mb` and `dir`.
+pub(super) async fn audit_epoch_stores(
+    mb: &dyn MailboxStore,
+    dir: &dyn MailboxDirectory,
+    did: &str,
+    epoch: &EpochSecret,
+    is_genesis: bool,
+    extra_revoked: &BTreeSet<[u8; 32]>,
+) -> Result<Audit> {
+    let (_, ep_rec) = super::epochs::epoch_record(mb, epoch.seq).await?;
+    crate::epoch::verify_public(epoch, &ep_rec.public)?;
+    ep_rec.verify_revocations(did)?;
+    let snapshot = AuditSnapshot::load(mb, dir, did, epoch.seq, epoch.seq).await?;
+    audit_epoch_with_snapshot(
+        mb,
+        did,
+        epoch,
+        &ep_rec,
+        is_genesis,
+        extra_revoked,
+        &snapshot,
+    )
+    .await
+}
+
 impl Labyrinth {
     /// Audit the members of epoch `epoch` (held by this device).
     pub(super) async fn audit_epoch(&self, epoch: &EpochSecret) -> Result<Audit> {
-        let is_genesis = if epoch.seq == self.latest
-            && let Some(ref public) = self.own_latest
-        {
-            public.is_genesis()
-        } else {
-            self.epoch_record(epoch.seq).await?.1.public.is_genesis()
-        };
+        let mb = self.b.mailbox.as_ref();
+        let (_, ep_rec) = super::epochs::epoch_record(mb, epoch.seq).await?;
+        crate::epoch::verify_public(epoch, &ep_rec.public)?;
+        ep_rec.verify_revocations(&self.did)?;
+        let is_genesis = ep_rec.public.is_genesis();
         let all_revoked = self.all_revoked_keys();
-        audit_epoch_stores(
-            self.b.mailbox.as_ref(),
+        let snapshot = AuditSnapshot::load(
+            mb,
             self.b.directory.as_ref(),
             &self.did,
+            epoch.seq,
+            epoch.seq,
+        )
+        .await?;
+        audit_epoch_with_snapshot(
+            mb,
+            &self.did,
             epoch,
+            &ep_rec,
             is_genesis,
             &all_revoked,
+            &snapshot,
         )
         .await
     }

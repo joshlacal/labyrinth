@@ -102,9 +102,11 @@ See [Recovery](../overview/recovery.md) for what each method guarantees.
 
 ### Deletion
 
-- `delete_for_me(...)` hides a message on this account's devices.
+- `delete_for_me_tombstone(...)` (or the source-compatible `delete_for_me(...)` wrapper) hides a message on this account's devices by writing an encrypted owner tombstone only (it does not delete media or attachment blobs).
 - `unsend(thread_id, message_id)` writes an author redaction that every honest reader applies.
-- `purge_account()` deletes the account's own conversation records, retracts its published heads and purges its mailbox.
+- `purge_account()` deletes the account's own conversation records, deletes configured version-3 recovery shares, retracts its published heads, and purges its mailbox, clearing local state regardless of remote failures.
+  - If any remote step fails (including when mailbox deletion succeeded but one or more V3 recovery shares failed to delete), `PurgeReport::remote_pending` is `Some(...)` and `PurgeReport::shares_not_deleted` preserves every failed `(vdevice_id, Error)` pair across all return paths.
+  - **Consumer rollout requirement for V3 recovery shares:** persist both `report.remote_pending.is_some()` and `report.pending_share_deletions()` (`Vec<[u8; 16]>`) durably, and replay pending purges (including across restarts when mailbox records are already gone) with `delete_account_remote_with_shares(&mailbox, &publishers, shares.as_deref(), &pending_share_ids)`. Clear the persisted pending flag and share IDs only after it returns `Ok(())`. Do not use the legacy `delete_account_remote(&mailbox, &publishers)` wrapper when a `ShareStore` is configured: it does not delete V3 shares and returns `Ok(())` once the mailbox is empty.
 
 See [Deletion](../overview/deletion.md) for the limits.
 

@@ -84,7 +84,7 @@ fn prefer_passkey_error(current: &mut Option<Error>, candidate: Error) {
     // `Decrypt`. Keep that result stable even when an attacker prepends a
     // malformed or unsupported matching record to the listing.
     let rank = |error: &Error| match error {
-        Error::Backend(_) | Error::Forbidden => 6,
+        Error::Backend(_) | Error::Forbidden | Error::RecoveryShareRateLimited { .. } => 6,
         Error::Decrypt => 5,
         Error::BadRecoveryCode => 4,
         Error::Unsupported(_) => 2,

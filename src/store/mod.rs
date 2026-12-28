@@ -251,6 +251,14 @@ impl TimeRange {
     }
 }
 
+/// Extracts the canonical epoch sequence number from an `epochMember` rkey
+/// (`<12-digit epoch>-<hex deviceKeyPubkey>`), rejecting non-canonical prefixes.
+pub(crate) fn parse_epoch_member_rkey_seq(rkey: &str) -> Option<u64> {
+    let (epoch_part, _) = rkey.split_once('-')?;
+    let seq: u64 = epoch_part.parse().ok()?;
+    (crate::epoch::space_epoch_id(seq) == epoch_part).then_some(seq)
+}
+
 /// The caller's personal mailbox Space (owner-only reads and writes).
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -289,6 +297,26 @@ pub trait MailboxStore: MaybeSend + MaybeSync {
     /// Adds a device (such as a virtual recovery device) to an epoch mid-epoch.
     async fn create_epoch_member(&self, member: &EpochMember) -> Result<()>;
     async fn list_epoch_members(&self, seq: u64) -> Result<Vec<EpochMember>>;
+    /// Epoch member records for every epoch in `from_seq..=to_seq_inclusive`,
+    /// grouped by epoch sequence number. Stores with ordered key scans can
+    /// override this to fetch the contiguous range in a single pass.
+    async fn list_epoch_members_in_range(
+        &self,
+        from_seq: u64,
+        to_seq_inclusive: u64,
+    ) -> Result<BTreeMap<u64, Vec<EpochMember>>> {
+        let mut out = BTreeMap::new();
+        if from_seq > to_seq_inclusive {
+            return Ok(out);
+        }
+        for seq in from_seq..=to_seq_inclusive {
+            let members = self.list_epoch_members(seq).await?;
+            if !members.is_empty() {
+                out.insert(seq, members);
+            }
+        }
+        Ok(out)
+    }
     async fn get_epoch_member(
         &self,
         seq: u64,

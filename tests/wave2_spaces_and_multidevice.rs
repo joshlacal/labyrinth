@@ -942,13 +942,18 @@ fn seal_with_root(
 }
 
 fn epoch_root(device: &Labyrinth, epoch: u64) -> [u8; 32] {
+    // Match the whole header (seq, id length, id). The id alone can also match
+    // the end of the previous epoch's id plus the first byte of its secret.
     let id = labyrinth::epoch::space_epoch_id(epoch);
+    let mut header = epoch.to_be_bytes().to_vec();
+    header.extend_from_slice(&u16::try_from(id.len()).unwrap().to_be_bytes());
+    header.extend_from_slice(id.as_bytes());
     let exported = device.export_state().unwrap();
     let at = exported
-        .windows(id.len())
-        .position(|w| w == id.as_bytes())
+        .windows(header.len())
+        .position(|w| w == header)
         .expect("epoch in exported state")
-        + id.len();
+        + header.len();
     exported[at..at + 32].try_into().unwrap()
 }
 
@@ -1772,7 +1777,7 @@ fn circle_roster_updates_survive_a_lost_create_race() {
     assert!(added.state.is_approved("did:plc:dave"));
     assert!(!added.state.is_approved(BOB) && !added.state.is_approved(CAROL));
 
-    // Verify ZERO `#update` or `#delete` ops were emitted on circleOwnerState, and all append-only rkeys v1..=v4 remain!
+    // Verify ZERO `#update` ops were emitted on circleOwnerState, and superseded rkeys v1..=v3 were compacted so only v4 remains!
     let audit = race_log.lock().unwrap();
     assert!(
         !audit
@@ -1816,12 +1821,7 @@ fn circle_roster_updates_survive_a_lost_create_race() {
     remaining_rkeys.sort_unstable();
     assert_eq!(
         remaining_rkeys,
-        vec![
-            format!("{circle_id}-000000000001").as_str(),
-            format!("{circle_id}-000000000002").as_str(),
-            format!("{circle_id}-000000000003").as_str(),
-            format!("{circle_id}-000000000004").as_str(),
-        ]
+        vec![format!("{circle_id}-000000000004").as_str()]
     );
 
     // Replaying v4 ciphertext into v5 fails AEAD (`cas_version` bound in AAD),

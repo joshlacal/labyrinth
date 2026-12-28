@@ -807,8 +807,9 @@ pub fn seal_owner_ggm_committed_item(
 }
 
 /// Open a GGM-keyed `ownerBatch` item directly from `table`, returning
-/// [`Error::NotRecipient`] if its `(thread_id, bucket_id, slot_index)` has been
-/// punctured or shredded.
+/// [`Error::Shredded`] if its `(thread_id, bucket_id)` bucket exists and
+/// `slot_index` has been punctured, or [`Error::NotRecipient`] if the bucket
+/// is absent.
 pub fn open_owner_ggm_item(table: &VaultKeyTable, msg: &OwnerMessage) -> Result<OwnerContent> {
     if msg.version != OWNER_VERSION {
         return Err(Error::Unsupported(msg.version));
@@ -825,11 +826,11 @@ pub fn open_owner_ggm_item(table: &VaultKeyTable, msg: &OwnerMessage) -> Result<
     if slot_index >= GGM_BUCKET_CAPACITY {
         return Err(Error::Malformed("ggm slot_index out of range"));
     }
-    let slot_mek = Zeroizing::new(
-        table
-            .derive_slot_mek(&msg.thread_id, bucket_id, slot_index)
-            .ok_or(Error::NotRecipient)?,
-    );
+    let bucket = table
+        .ggm_buckets
+        .get(&(msg.thread_id.clone(), bucket_id))
+        .ok_or(Error::NotRecipient)?;
+    let slot_mek = Zeroizing::new(bucket.derive_mek(slot_index).ok_or(Error::Shredded)?);
     let key = ggm_owner_item_key(&slot_mek);
     let aad = ggm_owner_item_aad(
         &msg.thread_id,
@@ -955,6 +956,43 @@ mod tests {
         assert_eq!(
             VaultKeyTable::open(&blob, &[0x34u8; 32], did, 1, &head).err(),
             Some(Error::Decrypt)
+        );
+    }
+
+    #[test]
+    fn open_owner_ggm_item_distinguishes_shredded_missing_bucket_and_tampered() {
+        let mut table = VaultKeyTable::new();
+        table.insert_bucket("thread-a", 0, GgmBucket::new([0x77u8; 32]));
+
+        let msg_live = seal_owner_ggm_item(&table, 0, "thread-a", 0, 1, "m-live", 10, b"ok")
+            .expect("seal live");
+        let msg_punctured =
+            seal_owner_ggm_item(&table, 0, "thread-a", 0, 2, "m-shred", 20, b"gone")
+                .expect("seal punctured");
+        let mut msg_tampered =
+            seal_owner_ggm_item(&table, 0, "thread-a", 0, 3, "m-tampered", 30, b"bad")
+                .expect("seal tampered");
+        // Flip a byte in the ciphertext portion (after the 7-byte header).
+        let last = msg_tampered.encrypted.len() - 1;
+        msg_tampered.encrypted[last] ^= 0xFF;
+
+        table.puncture_slot("thread-a", 0, 2).unwrap();
+
+        assert!(open_owner_ggm_item(&table, &msg_live).is_ok());
+        assert_eq!(
+            open_owner_ggm_item(&table, &msg_punctured).err(),
+            Some(Error::Shredded)
+        );
+        assert_eq!(
+            open_owner_ggm_item(&table, &msg_tampered).err(),
+            Some(Error::Decrypt)
+        );
+
+        // Absent bucket reports NotRecipient (not Shredded).
+        let empty_table = VaultKeyTable::new();
+        assert_eq!(
+            open_owner_ggm_item(&empty_table, &msg_live).err(),
+            Some(Error::NotRecipient)
         );
     }
 }

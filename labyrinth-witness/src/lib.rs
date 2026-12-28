@@ -28,7 +28,6 @@ use labyrinth_protocol::{
     transcripts::push_len_prefixed, verify_epoch_public_chain,
 };
 use labyrinth_service_auth::{CallerAuth, CallerAuthError, ServiceAuthKeyResolver};
-use rand::RngCore as _;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
@@ -636,7 +635,7 @@ impl WitnessServer {
         key_resolver: Arc<dyn ServiceAuthKeyResolver>,
     ) -> Result<Self> {
         let mut signing_seed = Zeroizing::new([0u8; 32]);
-        rand::rngs::OsRng.fill_bytes(&mut *signing_seed);
+        getrandom::fill(&mut *signing_seed).expect("OS CSPRNG");
         let state = WitnessState::open(WitnessConfig {
             service_did: service_did.into(),
             service_endpoint: None,
@@ -740,6 +739,7 @@ impl Drop for WitnessServer {
 
 pub fn router(state: Arc<WitnessState>) -> Router {
     Router::new()
+        .route("/health", get(health))
         .route("/.well-known/did.json", get(well_known_did))
         .route(
             &format!("/xrpc/{PUBLISH_EPOCH_HEAD}"),
@@ -772,6 +772,33 @@ fn require_own_account(caller: &str, stated: Option<&str>) -> Result<()> {
             "the stated account is not the authenticated caller",
         )),
         _ => Ok(()),
+    }
+}
+
+/// `GET /health`: 200 while stored data can be read, 503 otherwise.
+///
+/// The probe reads a table, because SQLite answers a bare `SELECT 1` without touching the file.
+async fn health(State(state): State<Arc<WitnessState>>) -> Response {
+    let probe = state
+        .db
+        .read(|conn| {
+            Ok(
+                conn.query_row("SELECT EXISTS (SELECT 1 FROM epoch_heads)", [], |row| {
+                    row.get::<_, bool>(0)
+                })?,
+            )
+        })
+        .await;
+    match probe {
+        Ok(_) => Json(json!({ "status": "ok" })).into_response(),
+        Err(error) => {
+            tracing::error!(%error, "health check failed");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "status": "unavailable" })),
+            )
+                .into_response()
+        }
     }
 }
 

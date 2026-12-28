@@ -795,6 +795,34 @@ impl MailboxStore for MemoryMailbox {
         })
     }
 
+    async fn list_epoch_members_in_range(
+        &self,
+        from_seq: u64,
+        to_seq_inclusive: u64,
+    ) -> Result<BTreeMap<u64, Vec<EpochMember>>> {
+        if from_seq > to_seq_inclusive {
+            return Ok(BTreeMap::new());
+        }
+        let start = format!("{}-", space_epoch_id(from_seq));
+        let end = (to_seq_inclusive <= 999_999_999_999)
+            .then(|| format!("{}.", space_epoch_id(to_seq_inclusive)));
+        self.with(|m| {
+            let mut out: BTreeMap<u64, Vec<EpochMember>> = BTreeMap::new();
+            let iter: Box<dyn Iterator<Item = (&String, &EpochMember)>> = match &end {
+                Some(end) if start < *end => Box::new(m.members.range(start.clone()..end.clone())),
+                _ => Box::new(m.members.range(start.clone()..)),
+            };
+            for (k, v) in iter {
+                if let Some(seq) = super::parse_epoch_member_rkey_seq(k)
+                    && (from_seq..=to_seq_inclusive).contains(&seq)
+                {
+                    out.entry(seq).or_default().push(v.clone());
+                }
+            }
+            Ok(out)
+        })
+    }
+
     async fn create_virtual_device(&self, vdevice: &VirtualDevice) -> Result<()> {
         self.with(|m| create(&mut m.vdevices, vdevice.rkey(), vdevice))
     }

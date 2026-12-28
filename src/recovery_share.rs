@@ -160,6 +160,15 @@ pub trait ShareStore: MaybeSend + MaybeSync {
 
     /// The share for `vdevice_id`, released against `fetch_token`; `None`
     /// when the service holds no share for it (deleted, or never stored).
+    ///
+    /// # Rate-limiting contract
+    ///
+    /// When the recovery-share custodian (`labyrinth-recovery`) responds with
+    /// HTTP `429 Too Many Requests` (`RateLimited`) and a `Retry-After` header,
+    /// implementations MUST map that response into
+    /// [`crate::Error::RecoveryShareRateLimited`] carrying the exact
+    /// `retry_after_secs` from `Retry-After` (see
+    /// [`map_custodian_http_status`]).
     async fn get_share(
         &self,
         vdevice_id: &[u8; 16],
@@ -176,6 +185,47 @@ pub trait ShareStore: MaybeSend + MaybeSync {
     /// Returns `Ok(None)` when the backend does not expose share listing.
     async fn list_shares(&self) -> Result<Option<Vec<[u8; 16]>>> {
         Ok(None)
+    }
+}
+
+/// Default fallback retry delay (seconds) if a recovery custodian returns
+/// HTTP `429 Too Many Requests` without a valid numeric `Retry-After` header.
+pub const DEFAULT_RETRY_AFTER_SECS: u64 = 300;
+
+/// Parse a numeric `Retry-After` header value (in seconds) as emitted by
+/// `labyrinth-recovery` on `429 RateLimited` responses.
+pub fn parse_retry_after_secs(header_value: Option<&str>) -> Option<u64> {
+    header_value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<u64>().ok())
+}
+
+/// Map a non-2xx HTTP response from `labyrinth-recovery`'s
+/// `blue.catbird.partridge.getRecoveryShare` endpoint into a typed
+/// [`crate::Error`].
+///
+/// - HTTP `429` maps to [`crate::Error::RecoveryShareRateLimited`] with
+///   `retry_after_secs` parsed from `retry_after_header` (clamped to `>= 1`,
+///   defaulting to [`DEFAULT_RETRY_AFTER_SECS`] when absent or unparseable).
+/// - HTTP `404` maps to [`crate::Error::RecoveryShareUnavailable`].
+/// - HTTP `403` maps to [`crate::Error::Forbidden`].
+/// - Any other status maps to [`crate::Error::Backend`].
+pub fn map_custodian_http_status(
+    status: u16,
+    retry_after_header: Option<&str>,
+    body: &str,
+) -> crate::Error {
+    match status {
+        429 => {
+            let retry_after_secs = parse_retry_after_secs(retry_after_header)
+                .map(|s| s.max(1))
+                .unwrap_or(DEFAULT_RETRY_AFTER_SECS);
+            crate::Error::RecoveryShareRateLimited { retry_after_secs }
+        }
+        404 => crate::Error::RecoveryShareUnavailable,
+        403 => crate::Error::Forbidden,
+        _ => crate::Error::Backend(format!("recovery custodian returned HTTP {status}: {body}")),
     }
 }
 
@@ -212,5 +262,51 @@ impl RecoveryShares {
 impl core::fmt::Debug for RecoveryShares {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("RecoveryShares").finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Error;
+
+    #[test]
+    fn parses_retry_after_header_and_maps_custodian_status() {
+        assert_eq!(parse_retry_after_secs(Some("42")), Some(42));
+        assert_eq!(parse_retry_after_secs(Some("  300 \r\n")), Some(300));
+        assert_eq!(parse_retry_after_secs(Some("")), None);
+        assert_eq!(parse_retry_after_secs(Some("invalid")), None);
+        assert_eq!(parse_retry_after_secs(None), None);
+
+        assert_eq!(
+            map_custodian_http_status(429, Some("127"), "rate limited"),
+            Error::RecoveryShareRateLimited {
+                retry_after_secs: 127,
+            }
+        );
+        assert_eq!(
+            map_custodian_http_status(429, Some("0"), "rate limited"),
+            Error::RecoveryShareRateLimited {
+                retry_after_secs: 1,
+            }
+        );
+        assert_eq!(
+            map_custodian_http_status(429, None, "rate limited"),
+            Error::RecoveryShareRateLimited {
+                retry_after_secs: DEFAULT_RETRY_AFTER_SECS,
+            }
+        );
+        assert_eq!(
+            map_custodian_http_status(404, None, "not found"),
+            Error::RecoveryShareUnavailable
+        );
+        assert_eq!(
+            map_custodian_http_status(403, None, "forbidden"),
+            Error::Forbidden
+        );
+        assert!(matches!(
+            map_custodian_http_status(500, None, "boom"),
+            Error::Backend(_)
+        ));
     }
 }
