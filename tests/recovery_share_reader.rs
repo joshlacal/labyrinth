@@ -65,7 +65,7 @@ fn v3_minting_requires_share_store_and_verifies_readback() {
         Some(RecoveryShares::read_write(store.boxed())),
     ))
     .unwrap();
-    assert_eq!(restored.latest_epoch(), 1);
+    assert_eq!(restored.latest_epoch(), 2);
 
     // Revoking a physical device (D-8) deletes existing v3 shares and mints a
     // new v3 replacement code + share.
@@ -123,7 +123,7 @@ fn v3_minting_requires_share_store_and_verifies_readback() {
         Some(RecoveryShares::read_write(store.boxed())),
     ))
     .unwrap();
-    assert_eq!(rekeyed_device.latest_epoch(), 3);
+    assert_eq!(rekeyed_device.latest_epoch(), 4);
 }
 
 #[test]
@@ -336,11 +336,11 @@ fn removing_a_method_deletes_its_share_first() {
     );
 }
 
-/// Known limitation, older than the recovery-share journal: a rotation that
-/// listed members before a setup committed still drops that method, even though
-/// the setup already returned its code.
+/// A rotation already in flight that listed members before a V3 code setup
+/// committed must not drop that method: the setup commits in a new epoch so
+/// the stale rotation conflicts, syncs, and carries the new code forward.
 #[test]
-fn a_rotation_already_in_flight_still_drops_a_new_code() {
+fn a_rotation_already_in_flight_preserves_a_new_code() {
     let net = MemoryBackend::new();
     let clock = TestClock::default();
     let store = MemoryShares::new(A);
@@ -362,5 +362,5 @@ fn a_rotation_already_in_flight_still_drops_a_new_code() {
         backends(&net, &clock, A),
         Some(RecoveryShares::read_write(store.boxed())),
     ));
-    assert_eq!(restored.err(), Some(Error::NotEpochMember));
+    assert!(restored.is_ok(), "restore failed: {:?}", restored.err());
 }

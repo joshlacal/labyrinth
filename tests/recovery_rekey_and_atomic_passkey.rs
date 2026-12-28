@@ -920,10 +920,10 @@ enum Interrupt {
     /// Another handle on this device reconciles, optionally after moving to a
     /// new epoch first.
     Reconcile(Box<Labyrinth>, bool),
+    /// Another handle syncs the published method, then this handle's read fails.
+    SyncThenFail(Box<Labyrinth>, Arc<Mutex<Option<Box<Labyrinth>>>>),
     /// The process stops: the read never returns.
     Die,
-    /// The read fails.
-    Fail,
 }
 
 /// A share store that runs an [`Interrupt`] after the `at`-th share read, to
@@ -981,8 +981,12 @@ impl ShareStore for HookShares {
                     }
                     other.reconcile_recovery_shares().await?;
                 }
+                Some(Interrupt::SyncThenFail(mut other, slot)) => {
+                    other.sync_epochs().await?;
+                    *slot.lock().unwrap() = Some(other);
+                    return Err(Error::Backend("share read failed".into()));
+                }
                 Some(Interrupt::Die) => futures::future::pending::<()>().await,
-                Some(Interrupt::Fail) => return Err(Error::Backend("share read failed".into())),
                 None => {}
             }
         }
@@ -1200,17 +1204,174 @@ fn a_passkey_setup_that_dies_after_commit_keeps_its_share() {
 }
 
 #[test]
-fn a_failed_read_after_commit_rolls_back_and_leaves_the_client_usable() {
+fn a_failed_read_after_commit_preserves_the_method_and_keeps_both_handles_usable() {
     let mut t = two_handles();
-    t.hook(2, Interrupt::Fail);
+    let other_slot = Arc::new(Mutex::new(None));
+    let other = t.other.take().unwrap();
+    // Handle A publishes the method, handle B syncs it, then A's second read fails.
+    t.hook(2, Interrupt::SyncThenFail(other, other_slot.clone()));
 
-    assert!(block_on(t.phone.create_recovery_code(Mechanism::Code)).is_err());
+    let err = block_on(t.phone.create_recovery_code(Mechanism::Code)).unwrap_err();
+    assert!(matches!(err, Error::Backend(_)));
 
-    assert_eq!(t.shares.count(), 0);
+    // Published method and share must be preserved (1 share remains, not 0).
+    assert_eq!(t.shares.count(), 1);
+    let published = block_on(t.net.mailbox(A).list_virtual_devices()).unwrap();
+    assert_eq!(published.len(), 1);
+
+    // Handle B's next sync must succeed (no `MemberTampered`).
+    let mut other = other_slot.lock().unwrap().take().unwrap();
+    block_on(other.sync_epochs()).unwrap();
+    assert_eq!(other.latest_epoch(), t.phone.latest_epoch());
+
+    // Reconciliation recognizes the live method, keeps the share, and clears the journal.
+    assert_eq!(block_on(other.reconcile_recovery_shares()).unwrap(), 0);
+    assert_eq!(t.shares.count(), 1);
+    assert!(t.journal.staged_recovery_shares().unwrap().is_empty());
+
+    // Both handles remain usable for subsequent rotations and code creation.
     let epoch = t.phone.latest_epoch();
     block_on(t.phone.sync_epochs()).unwrap();
     block_on(t.phone.rotate_epoch()).unwrap();
     assert_eq!(t.phone.latest_epoch(), epoch + 1);
     let setup = block_on(t.phone.create_recovery_code(Mechanism::Code)).unwrap();
     assert!(t.restores(setup.code.as_str()));
+
+    // Tamper detection remains intact: omitting a synced member still reports `MemberTampered`.
+    let saved = other.export_state().unwrap();
+    let faulty = Faulty::new(t.net.mailbox(A));
+    let mut watcher = block_on(Labyrinth::from_state(
+        &saved,
+        A,
+        Box::new(signer(1)),
+        backends_with(&t.net, &t.clock, A, Box::new(faulty.clone()), vec![]),
+    ))
+    .unwrap();
+    block_on(watcher.sync_epochs()).unwrap();
+    let vdev_key = published[0]
+        .to_bundle_for_did(A)
+        .unwrap()
+        .0
+        .public
+        .device_key_pub;
+    *faulty.omit.lock().unwrap() = Some(vdev_key);
+    assert!(matches!(
+        block_on(watcher.sync_epochs()),
+        Err(Error::MemberTampered { .. })
+    ));
+}
+
+#[test]
+fn an_interrupted_code_write_with_unknown_outcome_preserves_until_reconciled() {
+    // Subcase 1: epoch write committed on the store, reply lost, readback failed (unknown outcome).
+    let net = MemoryBackend::new();
+    let clock = TestClock::default();
+    let shares = CappedShareStore::new(A, false);
+    let journal = Journal::default();
+    let faulty = Faulty::new(net.mailbox(A));
+    net.register_chat_device(A, tpub(1));
+    let mut phone = block_on(Labyrinth::initialize(
+        A,
+        Box::new(signer(1)),
+        backends_with(&net, &clock, A, Box::new(faulty.clone()), vec![]),
+    ))
+    .unwrap();
+    block_on(phone.rotate_epoch()).unwrap();
+    let saved = phone.export_state().unwrap();
+    let mut other = block_on(Labyrinth::from_state(
+        &saved,
+        A,
+        Box::new(signer(1)),
+        backends(&net, &clock, A),
+    ))
+    .unwrap();
+    phone.set_state_sink(Box::new(journal.clone()));
+    phone.set_recovery_shares(Some(RecoveryShares::read_write(Box::new(shares.clone()))));
+    other.set_state_sink(Box::new(journal.clone()));
+    other.set_recovery_shares(Some(RecoveryShares::read_write(Box::new(shares.clone()))));
+
+    faulty.lose_epoch_reply.store(true, Ordering::SeqCst);
+    let err = block_on(phone.create_recovery_code(Mechanism::Code)).unwrap_err();
+    assert!(matches!(err, Error::Backend(_)));
+    assert_eq!(shares.count(), 1);
+    assert_eq!(journal.staged_recovery_shares().unwrap().len(), 1);
+
+    // Handle B syncs cleanly (no `MemberTampered`) and reconciliation keeps the committed share.
+    block_on(other.sync_epochs()).unwrap();
+    assert_eq!(block_on(other.reconcile_recovery_shares()).unwrap(), 0);
+    assert_eq!(shares.count(), 1);
+    assert!(journal.staged_recovery_shares().unwrap().is_empty());
+
+    // Subcase 2: epoch write did NOT commit, readback also failed (unknown outcome).
+    faulty.fail_epoch_unknown.store(true, Ordering::SeqCst);
+    let err = block_on(phone.create_recovery_code(Mechanism::Code)).unwrap_err();
+    assert!(matches!(err, Error::Backend(_)));
+    assert_eq!(shares.count(), 2);
+    assert_eq!(journal.staged_recovery_shares().unwrap().len(), 1);
+
+    // Before a newer epoch opens, reconciliation keeps the ambiguous share.
+    assert_eq!(block_on(other.reconcile_recovery_shares()).unwrap(), 0);
+    assert_eq!(shares.count(), 2);
+
+    // Once handle B opens the next epoch without it, reconciliation confirms cleanup is safe.
+    block_on(other.rotate_epoch()).unwrap();
+    assert_eq!(block_on(other.reconcile_recovery_shares()).unwrap(), 1);
+    assert_eq!(shares.count(), 1);
+    assert!(journal.staged_recovery_shares().unwrap().is_empty());
+
+    // Subcase 3: `create_bundle` (non-V3 keychain) with lost bundle reply and failed readback
+    // preserves the published bundle and does not break handle B's sync.
+    let before_vdevs = block_on(net.mailbox(A).list_virtual_devices())
+        .unwrap()
+        .len();
+    faulty.lose_bundle_reply.store(true, Ordering::SeqCst);
+    let err = block_on(phone.create_recovery_code(Mechanism::Keychain)).unwrap_err();
+    assert!(matches!(err, Error::Backend(_)));
+    let after_vdevs = block_on(net.mailbox(A).list_virtual_devices())
+        .unwrap()
+        .len();
+    assert_eq!(after_vdevs, before_vdevs + 1);
+    block_on(other.sync_epochs()).unwrap();
+}
+
+#[test]
+fn an_in_flight_rotation_never_drops_a_completed_code_setup() {
+    let net = MemoryBackend::new();
+    let clock = TestClock::default();
+    let shares = CappedShareStore::new(A, false);
+    let journal = Journal::default();
+    let mut handle_a = init(&net, &clock, A, 1);
+    block_on(handle_a.rotate_epoch()).unwrap();
+    let saved = handle_a.export_state().unwrap();
+
+    // Handle B shares the device state, journal, and share store, with a faulty
+    // mailbox that runs handle A's code setup while B's rotation write is in flight.
+    let faulty = Faulty::new(net.mailbox(A));
+    let mut handle_b = block_on(Labyrinth::from_state(
+        &saved,
+        A,
+        Box::new(signer(1)),
+        backends_with(&net, &clock, A, Box::new(faulty.clone()), vec![]),
+    ))
+    .unwrap();
+    handle_a.set_state_sink(Box::new(journal.clone()));
+    handle_a.set_recovery_shares(Some(RecoveryShares::read_write(Box::new(shares.clone()))));
+    handle_b.set_state_sink(Box::new(journal.clone()));
+    handle_b.set_recovery_shares(Some(RecoveryShares::read_write(Box::new(shares.clone()))));
+    *faulty.setup_during_epoch_write.lock().unwrap() = Some(Box::new(handle_a));
+
+    block_on(handle_b.rotate_epoch()).unwrap();
+
+    let code = faulty.code_from_setup.lock().unwrap().clone().unwrap();
+    assert_eq!(shares.count(), 1);
+    assert!(journal.staged_recovery_shares().unwrap().is_empty());
+    net.register_chat_device(A, tpub(9));
+    block_on(Labyrinth::restore_with_recovery_code_shared(
+        A,
+        &code,
+        Box::new(signer(9)),
+        backends(&net, &clock, A),
+        Some(RecoveryShares::read_write(Box::new(shares))),
+    ))
+    .expect("completed code setup must not be lost to an in-flight rotation");
 }

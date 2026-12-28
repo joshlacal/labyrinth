@@ -325,6 +325,11 @@ enum EpochWriteFailure {
     Uncommitted(Error),
     Unknown(Error),
 }
+
+enum StagedNewRecovery<'a> {
+    Passkey(&'a PasskeyRekeyMaterial),
+    Code,
+}
 impl From<EpochWriteFailure> for Error {
     fn from(failure: EpochWriteFailure) -> Error {
         match failure {
@@ -1962,7 +1967,7 @@ impl Labyrinth {
                 Err(Error::Conflict) => {
                     self.sync_epochs_to_finish_revocations().await?;
                 }
-                Ok(output) => return Ok(output),
+                Ok((report, unfinished, _)) => return Ok((report, unfinished)),
                 Err(e) => return Err(e),
             }
         }
@@ -2405,7 +2410,7 @@ impl Labyrinth {
         }
         let exclude = self.all_revoked_keys();
         let primary = still_present.first().copied();
-        let (report, unfinished) = self
+        let (report, unfinished, _) = self
             .rotate_inner(
                 &exclude,
                 primary,
@@ -2454,8 +2459,8 @@ impl Labyrinth {
                 Err(Error::Conflict) => {
                     self.sync_epochs_to_finish_revocations().await?;
                 }
-                Ok((report, None)) => return Ok(report),
-                Ok((report, Some(err))) => {
+                Ok((report, None, _)) => return Ok(report),
+                Ok((report, Some(err), _)) => {
                     self.last_unanchored_rotation = Some(report);
                     return Err(err);
                 }
@@ -2483,19 +2488,26 @@ impl Labyrinth {
         for _ in 0..ROTATE_ATTEMPTS {
             let exclude = self.all_revoked_keys();
             match self
-                .rotate_inner(&exclude, None, false, None, &default_plan, Some(material))
+                .rotate_inner(
+                    &exclude,
+                    None,
+                    false,
+                    None,
+                    &default_plan,
+                    Some(StagedNewRecovery::Passkey(material)),
+                )
                 .await
             {
                 Err(Error::Conflict) => {
                     self.sync_epochs_to_finish_revocations().await?;
                 }
-                Ok((report, None)) => {
+                Ok((report, None, _)) => {
                     self.last_unanchored_rotation = None;
                     return report.staged_passkey_recovery.ok_or(Error::Malformed(
                         "staged passkey setup missing from rotation",
                     ));
                 }
-                Ok((report, Some(err))) => {
+                Ok((report, Some(err), _)) => {
                     let seq = report.new_epoch;
                     self.last_unanchored_rotation = Some(report.clone());
                     return Err(Error::EpochUnanchored {
@@ -2508,6 +2520,50 @@ impl Labyrinth {
             }
         }
         Err(Error::Conflict)
+    }
+
+    /// Atomically stage a new V3 `Mechanism::Code` virtual device and its
+    /// custodian share inside a single epoch rotation (`E -> E + 1`) so an
+    /// in-flight rotation cannot drop the returned code.
+    pub(super) async fn stage_code_in_rotation(&mut self) -> Result<RecoverySetup> {
+        if self.outbox.values().any(|items| !items.is_empty())
+            || self.owner_outbox.values().any(|items| !items.is_empty())
+        {
+            return Err(Error::PendingWrites);
+        }
+        self.flush_cache.clear();
+        self.sync_epochs().await?;
+        let default_plan = RecoveryRekeyPlan::default();
+        let exclude = self.all_revoked_keys();
+        match self
+            .rotate_inner(
+                &exclude,
+                None,
+                false,
+                None,
+                &default_plan,
+                Some(StagedNewRecovery::Code),
+            )
+            .await
+        {
+            Ok((_, None, Some(setup))) => {
+                self.last_unanchored_rotation = None;
+                Ok(setup)
+            }
+            Ok((_, None, None)) => Err(Error::Malformed(
+                "staged recovery code setup missing from rotation",
+            )),
+            Ok((report, Some(err), _)) => {
+                let seq = report.new_epoch;
+                self.last_unanchored_rotation = Some(report.clone());
+                Err(Error::EpochUnanchored {
+                    seq,
+                    reason: err.to_string(),
+                    report: Box::new(report),
+                })
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// **Explicit user-triggered Hard Shred Compaction Cut** (`Workstream D §2`).
@@ -2594,7 +2650,7 @@ impl Labyrinth {
                 Err(Error::Conflict) => {
                     self.sync_epochs_to_finish_revocations().await?;
                 }
-                Ok(output) => return Ok(output),
+                Ok((report, unfinished, _)) => return Ok((report, unfinished)),
                 Err(error) => return Err(error),
             }
         }
@@ -2663,8 +2719,8 @@ impl Labyrinth {
         rekey_virtual_methods: bool,
         hard_shred_table: Option<&VaultKeyTable>,
         rekey_plan: &RecoveryRekeyPlan,
-        staged_passkey: Option<&PasskeyRekeyMaterial>,
-    ) -> Result<(RotationReport, Option<Error>)> {
+        staged_new: Option<StagedNewRecovery<'_>>,
+    ) -> Result<(RotationReport, Option<Error>, Option<RecoverySetup>)> {
         struct StagedReplacement {
             replaced_vdevice_id: Option<[u8; 16]>,
             mechanism: Mechanism,
@@ -2828,23 +2884,41 @@ impl Labyrinth {
             }
         }
 
-        if let Some(mat) = staged_passkey {
-            if let Some(ref rp) = mat.rp_id {
-                virtual_device::validate_rp_id(rp)?;
+        match staged_new {
+            Some(StagedNewRecovery::Passkey(mat)) => {
+                if let Some(ref rp) = mat.rp_id {
+                    virtual_device::validate_rp_id(rp)?;
+                }
+                let (new_code, new_share) =
+                    mint_code_and_share(Mechanism::Passkey, self.shares.is_some())?;
+                let new_vsecrets = DeviceSecrets::generate_virtual()?;
+                added_virtual_pubs.push(new_vsecrets.public().clone());
+                staged_replacements.push(StagedReplacement {
+                    replaced_vdevice_id: None,
+                    mechanism: Mechanism::Passkey,
+                    rp_id: mat.rp_id.clone(),
+                    passkey: Some((mat.prf_output.clone(), mat.credential_id.clone())),
+                    code: new_code,
+                    share: new_share,
+                    vsecrets: new_vsecrets,
+                });
             }
-            let (new_code, new_share) =
-                mint_code_and_share(Mechanism::Passkey, self.shares.is_some())?;
-            let new_vsecrets = DeviceSecrets::generate_virtual()?;
-            added_virtual_pubs.push(new_vsecrets.public().clone());
-            staged_replacements.push(StagedReplacement {
-                replaced_vdevice_id: None,
-                mechanism: Mechanism::Passkey,
-                rp_id: mat.rp_id.clone(),
-                passkey: Some((mat.prf_output.clone(), mat.credential_id.clone())),
-                code: new_code,
-                share: new_share,
-                vsecrets: new_vsecrets,
-            });
+            Some(StagedNewRecovery::Code) => {
+                let (new_code, new_share) =
+                    mint_code_and_share(Mechanism::Code, self.shares.is_some())?;
+                let new_vsecrets = DeviceSecrets::generate_virtual()?;
+                added_virtual_pubs.push(new_vsecrets.public().clone());
+                staged_replacements.push(StagedReplacement {
+                    replaced_vdevice_id: None,
+                    mechanism: Mechanism::Code,
+                    rp_id: None,
+                    passkey: None,
+                    code: new_code,
+                    share: new_share,
+                    vsecrets: new_vsecrets,
+                });
+            }
+            None => {}
         }
 
         let mut cumulative_revoked: BTreeSet<[u8; 32]> =
@@ -2942,6 +3016,12 @@ impl Labyrinth {
         let mut staged_shares: Vec<[u8; 16]> = Vec::new();
         let mut committed_rekeyed: Vec<RekeyedRecovery> = Vec::new();
         let mut committed_passkey_setup: Option<RecoverySetup> = None;
+        let mut committed_code_setup: Option<RecoverySetup> = None;
+        let mut post_commit_share_check: Option<(
+            [u8; 16],
+            Zeroizing<[u8; 32]>,
+            crate::recovery_share::RecoveryShare,
+        )> = None;
 
         for staged in staged_replacements {
             let vrec = match virtual_device::seal_virtual_device_with_options(
@@ -3078,6 +3158,21 @@ impl Labyrinth {
                 return Err(err);
             }
 
+            if staged.replaced_vdevice_id.is_none()
+                && staged.mechanism == Mechanism::Code
+                && let Some(share) = staged.share
+            {
+                let d = match staged.code.derive_v3(&self.did) {
+                    Ok(d) => d,
+                    Err(err) => {
+                        self.rollback_staged_recovery(&staged_bundles, &staged_shares)
+                            .await;
+                        return Err(err);
+                    }
+                };
+                post_commit_share_check = Some((d.vdevice_id, d.fetch_token, share));
+            }
+
             let setup = RecoverySetup {
                 vdevice_id: vrec.vdevice_id,
                 code: staged.code,
@@ -3091,8 +3186,11 @@ impl Labyrinth {
                         setup,
                     });
                 }
-                None => {
+                None if staged.mechanism == Mechanism::Passkey => {
                     committed_passkey_setup = Some(setup);
+                }
+                None => {
+                    committed_code_setup = Some(setup);
                 }
             }
         }
@@ -3118,7 +3216,11 @@ impl Labyrinth {
                 return Err(err);
             }
         };
+        let deferred_retire_vid = post_commit_share_check.as_ref().map(|(vid, _, _)| *vid);
         for vid in &staged_shares {
+            if deferred_retire_vid == Some(*vid) {
+                continue;
+            }
             // A journal outage must not discard a committed recovery receipt.
             // A later sync recognizes this ID in the verified member set.
             let _ = self.retire_staged_share(*vid);
@@ -3176,6 +3278,22 @@ impl Labyrinth {
             .or_else(|| committed_rekeyed.first())
             .map(|r| r.setup.clone());
         let unfinished = self.retry_pending_directory_publication().await.err();
+        if let Some((vid, fetch_token, expected_share)) = post_commit_share_check {
+            // Confirm the share is still held before handing out the code. The
+            // epoch and virtual device are already published, so a verification
+            // failure must NEVER roll back the bundle or share: leave the
+            // staged entry tracked for reconciliation and return no code.
+            let shares = self
+                .shares
+                .as_ref()
+                .ok_or(Error::RecoveryShareUnavailable)?;
+            match shares.store.get_share(&vid, &fetch_token).await? {
+                Some(got) if got == expected_share => {
+                    let _ = self.retire_staged_share(vid);
+                }
+                _ => return Err(Error::RecoveryShareUnavailable),
+            }
+        }
         let excluded = audit
             .excluded
             .into_iter()
@@ -3196,6 +3314,7 @@ impl Labyrinth {
                 unreplaced_recovery_methods,
             },
             unfinished,
+            committed_code_setup,
         ))
     }
 }

@@ -124,6 +124,8 @@ pub struct Faulty {
     pub setup_during_epoch_write: Arc<std::sync::Mutex<Option<Box<Labyrinth>>>>,
     pub code_from_setup: Arc<std::sync::Mutex<Option<String>>>,
     pub lose_epoch_reply: Arc<AtomicBool>,
+    pub fail_epoch_unknown: Arc<AtomicBool>,
+    pub lose_bundle_reply: Arc<AtomicBool>,
     pub fail_next_bundle_read: Arc<AtomicBool>,
     fail_next_epoch_read: Arc<AtomicBool>,
 }
@@ -139,6 +141,8 @@ impl Faulty {
             setup_during_epoch_write: Arc::default(),
             code_from_setup: Arc::default(),
             lose_epoch_reply: Arc::default(),
+            fail_epoch_unknown: Arc::default(),
+            lose_bundle_reply: Arc::default(),
             fail_next_bundle_read: Arc::default(),
             fail_next_epoch_read: Arc::default(),
         }
@@ -178,6 +182,10 @@ impl MailboxStore for Faulty {
                 .create_recovery_code(labyrinth::virtual_device::Mechanism::Code)
                 .await?;
             *self.code_from_setup.lock().unwrap() = Some(setup.code.as_str().to_owned());
+        }
+        if self.fail_epoch_unknown.swap(false, Ordering::SeqCst) {
+            self.fail_next_epoch_read.store(true, Ordering::SeqCst);
+            return Err(Error::Backend("interrupted epoch write".into()));
         }
         if self.fail_epochs.load(Ordering::Relaxed) {
             return Err(Error::Backend("injected outage".into()));
@@ -238,6 +246,21 @@ impl MailboxStore for Faulty {
     }
     async fn create_virtual_device(&self, v: &VirtualDevice) -> labyrinth::Result<()> {
         self.inner.create_virtual_device(v).await
+    }
+    async fn create_recovery_bundle(
+        &self,
+        device: &Device,
+        vdevice: &VirtualDevice,
+        member: &EpochMember,
+    ) -> labyrinth::Result<()> {
+        self.inner
+            .create_recovery_bundle(device, vdevice, member)
+            .await?;
+        if self.lose_bundle_reply.swap(false, Ordering::SeqCst) {
+            self.fail_next_bundle_read.store(true, Ordering::SeqCst);
+            return Err(Error::Backend("lost bundle acknowledgement".into()));
+        }
+        Ok(())
     }
     async fn get_virtual_device(&self, id: &[u8; 16]) -> labyrinth::Result<Option<VirtualDevice>> {
         if self.fail_next_bundle_read.swap(false, Ordering::SeqCst) {

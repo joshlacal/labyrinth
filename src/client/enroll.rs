@@ -315,6 +315,41 @@ async fn fetch_share(
         .map(Some)
 }
 
+/// Only an uncommitted bundle write permits rollback of its staged recovery
+/// material. A failed readback or persisted record may hide a published method.
+enum BundleWriteFailure {
+    Uncommitted(Error),
+    Unknown(Error),
+}
+
+async fn create_recovery_bundle_reconciled(
+    mb: &dyn crate::store::MailboxStore,
+    device: &Device,
+    bundle: &VirtualDevice,
+    member: &EpochMember,
+    device_key_pub: &XVerifyingKey,
+    vdevice_id: &[u8; 16],
+) -> std::result::Result<(), BundleWriteFailure> {
+    use BundleWriteFailure::{Uncommitted, Unknown};
+    let failure = match mb.create_recovery_bundle(device, bundle, member).await {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
+    };
+    if !matches!(&failure, Error::Backend(_) | Error::Conflict) {
+        return Err(Uncommitted(failure));
+    }
+    let persisted_device = mb.get_device(device_key_pub).await.map_err(Unknown)?;
+    let persisted_bundle = mb.get_virtual_device(vdevice_id).await.map_err(Unknown)?;
+    let persisted_member = mb
+        .get_epoch_member(member.epoch_number, device_key_pub)
+        .await
+        .map_err(Unknown)?;
+    if persisted_device.is_none() && persisted_bundle.is_none() && persisted_member.is_none() {
+        return Err(Uncommitted(failure));
+    }
+    Err(Unknown(failure))
+}
+
 impl Labyrinth {
     /// Install (or remove) the recovery-share configuration. With a store,
     /// version-3 codes restore and removing or re-keying a method deletes its
@@ -323,10 +358,16 @@ impl Labyrinth {
         self.shares = shares;
     }
 
-    /// Create a recovery bundle in the current epoch (SPEC §6.2). The
-    /// bundle's virtual device is carried over by later rotations.
+    /// Create a recovery bundle (SPEC §6.2). Share-backed `Mechanism::Code`
+    /// setups stage inside an epoch rotation (`E -> E + 1`) so an in-flight
+    /// rotation cannot drop the returned code; other mechanisms join the
+    /// current epoch and are carried over by later rotations.
     pub async fn create_recovery_code(&mut self, mechanism: Mechanism) -> Result<RecoverySetup> {
-        self.create_bundle(mechanism, None).await
+        if self.shares.is_some() && mechanism == Mechanism::Code {
+            self.stage_code_in_rotation().await
+        } else {
+            self.create_bundle(mechanism, None).await
+        }
     }
 
     /// Create a recovery bundle whose code is also stored wrapped under a
@@ -439,17 +480,48 @@ impl Labyrinth {
         }
 
         let mb = self.b.mailbox.as_ref();
+        if let Some(settled) = current.seq().checked_add(1) {
+            match mb.get_epoch(settled).await {
+                Ok(Some(_)) => {
+                    if share.is_some() {
+                        self.rollback_staged_recovery(&[], &[rec.vdevice_id]).await;
+                    }
+                    return Err(Error::Conflict);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    if share.is_some() {
+                        self.rollback_staged_recovery(&[], &[rec.vdevice_id]).await;
+                    }
+                    return Err(err);
+                }
+            }
+        }
         let device = Device::from_public(&rec.public, now.clone());
         let bundle = VirtualDevice::from_bundle(&rec, wrap.as_ref(), now.clone());
         let epoch_member = EpochMember::from_record(&member, now);
-        if let Err(err) = mb
-            .create_recovery_bundle(&device, &bundle, &epoch_member)
-            .await
+        match create_recovery_bundle_reconciled(
+            mb,
+            &device,
+            &bundle,
+            &epoch_member,
+            &rec.public.device_key_pub,
+            &rec.vdevice_id,
+        )
+        .await
         {
-            if share.is_some() {
-                self.rollback_staged_recovery(&[], &[rec.vdevice_id]).await;
+            Ok(()) => {}
+            Err(BundleWriteFailure::Uncommitted(err)) => {
+                if share.is_some() {
+                    self.rollback_staged_recovery(&[], &[rec.vdevice_id]).await;
+                }
+                return Err(err);
             }
-            return Err(err);
+            // Outcome is committed or unknown: preserve any published method
+            // and staged share until reconciliation can confirm cleanup is safe.
+            Err(BundleWriteFailure::Unknown(err)) => {
+                return Err(err);
+            }
         }
 
         // Registration succeeds only after the complete passkey/recovery
@@ -531,12 +603,11 @@ impl Labyrinth {
             }
         }
         .await;
-        if let Err(err) = verify_usable {
-            let ids = [rec.vdevice_id];
-            self.rollback_staged_recovery(&ids, if share.is_some() { &ids } else { &[] })
-                .await;
-            return Err(err);
-        }
+        // The bundle is already published: never delete it or its share
+        // here, because another handle may have already synced the method.
+        // Leave any staged share tracked for reconciliation and return no
+        // recovery code on verification failure.
+        verify_usable?;
         let _ = self.retire_staged_share(rec.vdevice_id);
         Ok(RecoverySetup {
             code,

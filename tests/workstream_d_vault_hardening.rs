@@ -941,7 +941,7 @@ fn hard_shred_vault_bleed_end_to_end() {
     assert!(alice.has_epoch_root(0));
 
     let old_recovery = block_on(alice.create_recovery_code(Mechanism::Code)).unwrap();
-    assert_eq!(alice.latest_epoch(), 0);
+    assert_eq!(alice.latest_epoch(), 1);
     assert!(share_store.has_share(&old_recovery.vdevice_id));
 
     // Step 2: Archive messages across Epoch 0:
@@ -1022,32 +1022,33 @@ fn hard_shred_vault_bleed_end_to_end() {
     assert!(table.shred_conversation_mek(&shred_mek_id));
     table.puncture_slot(THREAD_OWNER, 0, 8).unwrap();
 
-    // Step 3: Explicit user-triggered Hard Shred Compaction Cut (Epoch 0 -> Epoch 1).
+    // Step 3: Explicit user-triggered Hard Shred Compaction Cut (Epoch 1 -> Epoch 2).
     let (report, unfinished) = block_on(alice.hard_shred_compaction_cut_with_report(&table))
         .expect("hard shred compaction cut");
     assert!(unfinished.is_none(), "publication failed: {unfinished:?}");
-    assert_eq!(report.new_epoch, 1);
+    assert_eq!(report.new_epoch, 2);
 
-    // Recovery virtual device MUST have been re-targeted directly to Epoch 1 and
-    // the old Epoch 0 recovery share MUST have been deleted!
+    // Recovery virtual device MUST have been re-targeted directly to Epoch 2 and
+    // the old Epoch 1 recovery share MUST have been deleted!
     assert_eq!(report.invalidated_recovery_methods.len(), 1);
     assert!(!share_store.has_share(&old_recovery.vdevice_id));
     let new_recovery = report
         .rekeyed_recovery
-        .expect("recovery method re-targeted to Epoch 1");
+        .expect("recovery method re-targeted to Epoch 2");
     assert!(share_store.has_share(&new_recovery.vdevice_id));
     assert_eq!(share_store.count(), 1);
 
-    // Assertion 1: Local state holds ZERO Epoch 0 root key (`sk_epoch_0` zeroized/evicted).
-    assert_eq!(alice.latest_epoch(), 1);
+    // Assertion 1: Local state holds ZERO pre-cut root keys (`sk_epoch_0`, `sk_epoch_1` zeroized/evicted).
+    assert_eq!(alice.latest_epoch(), 2);
     assert!(!alice.has_epoch_root(0));
-    assert!(alice.has_epoch_root(1));
-    assert_eq!(alice.cached_epoch_seqs(), vec![1]);
+    assert!(!alice.has_epoch_root(1));
+    assert!(alice.has_epoch_root(2));
+    assert_eq!(alice.cached_epoch_seqs(), vec![2]);
     assert!(matches!(
-        block_on(alice.mailbox_keys_for(0)),
+        block_on(alice.mailbox_keys_for(1)),
         Err(Error::NotRecipient)
     ));
-    // Persisted state export/reload ALSO holds zero Epoch 0 root key!
+    // Persisted state export/reload ALSO holds zero pre-cut root keys!
     let exported = alice.export_state().expect("export state");
     let mut reloaded = block_on(Labyrinth::from_state(
         &exported,
@@ -1057,14 +1058,15 @@ fn hard_shred_vault_bleed_end_to_end() {
     ))
     .expect("reload state");
     assert!(!reloaded.has_epoch_root(0));
-    assert_eq!(reloaded.cached_epoch_seqs(), vec![1]);
+    assert!(!reloaded.has_epoch_root(1));
+    assert_eq!(reloaded.cached_epoch_seqs(), vec![2]);
     assert!(matches!(
-        block_on(reloaded.mailbox_keys_for(0)),
+        block_on(reloaded.mailbox_keys_for(1)),
         Err(Error::NotRecipient)
     ));
 
-    // Assertion 2: `EpochPublic` hash chain (`seq 0 -> 1`, `prev_head`, `prev_sig`)
-    // remains 100% valid and verifiable AND Epoch 1 validates against its Lexicon!
+    // Assertion 2: `EpochPublic` hash chain (`seq 0 -> 1 -> 2`, `prev_head`, `prev_sig`)
+    // remains 100% valid and verifiable AND Epoch 2 validates against its Lexicon!
     block_on(alice.check_epoch_integrity()).expect("epoch integrity valid after Hard Shred");
     let mb_space = SpaceRef::parse(&format!(
         "at:space/{ALICE_DID}/blue.catbird.partridge.mailbox/self"
@@ -1073,67 +1075,18 @@ fn hard_shred_vault_bleed_end_to_end() {
     let mb_inspect = SpaceMailboxStore::new(host.client(ALICE_DID), mb_space, ALICE_DID.to_owned());
     let raw_e0 = block_on(mb_inspect.get_epoch(0)).unwrap().unwrap().value;
     let raw_e1 = block_on(mb_inspect.get_epoch(1)).unwrap().unwrap().value;
+    let raw_e2 = block_on(mb_inspect.get_epoch(2)).unwrap().unwrap().value;
     let lex = lexicon::Lexicons::load_partridge();
-    lex.validate_record(nsid::EPOCH, &serde_json::to_value(&raw_e1).unwrap())
-        .expect("Hard Shred Epoch 1 record validates against blue.catbird.partridge.epoch");
+    lex.validate_record(nsid::EPOCH, &serde_json::to_value(&raw_e2).unwrap())
+        .expect("Hard Shred Epoch 2 record validates against blue.catbird.partridge.epoch");
     let rec0 = raw_e0.to_record().unwrap();
     let rec1 = raw_e1.to_record().unwrap();
-    assert!(rec1.compaction_cut);
-    assert!(rec1.encrypted_prev_root.is_none());
-    assert!(rec1.encrypted_prev_seq.is_none());
-    assert!(rec1.compacted_key_table.is_some());
-    assert!(rec1.is_hard_shred_boundary());
-    verify_epoch_public_chain(
-        ALICE_DID,
-        &[
-            rec0.public.to_protocol_header(),
-            rec1.public.to_protocol_header(),
-        ],
-        0,
-    )
-    .expect("EpochPublic chain 0 -> 1 remains 100% valid");
-
-    // Old Epoch 0 recovery code MUST fail (its virtual device & V3 share were destroyed!).
-    assert!(
-        block_on(Labyrinth::restore_with_recovery_code_shared(
-            ALICE_DID,
-            &old_recovery.code.to_string(),
-            Box::new(transport(22)),
-            space_backends_multi(ALICE_DID, &net, &host, &spaces),
-            Some(RecoveryShares::new(Box::new(share_store.clone()))),
-        ))
-        .is_err(),
-        "old Epoch 0 recovery code must be permanently invalidated after Hard Shred"
-    );
-
-    // Assertion 3: New/recovered Device 2 enrolling via the re-targeted V3 recovery
-    // code restores directly at Epoch 1 -> Epoch 2, decrypts surviving messages via
-    // `VaultKeyTable`, and CANNOT decrypt shredded messages even when fed the hostile
-    // Space host's preserved Epoch 0 Hawk-HPKE snapshot!
-    let (mut dev2, enrollment) = block_on(Labyrinth::restore_with_recovery_code_shared(
-        ALICE_DID,
-        &new_recovery.code.to_string(),
-        Box::new(transport(22)),
-        space_backends_multi(ALICE_DID, &net, &host, &spaces),
-        Some(RecoveryShares::new(Box::new(share_store.clone()))),
-    ))
-    .expect("restore Device 2 via re-targeted V3 recovery code");
-    assert!(enrollment.unfinished.is_none());
-    assert_eq!(dev2.latest_epoch(), 2);
-    assert!(!dev2.has_epoch_root(0));
-    assert!(dev2.has_epoch_root(1));
-    assert!(dev2.has_epoch_root(2));
-    assert_eq!(dev2.cached_epoch_seqs(), vec![1, 2]);
-    assert!(matches!(
-        block_on(dev2.mailbox_keys_for(0)),
-        Err(Error::NotRecipient)
-    ));
-
-    // Verify full 0 -> 1 -> 2 public hash chain is valid!
-    let raw_e2 = block_on(mb_inspect.get_epoch(2)).unwrap().unwrap().value;
     let rec2 = raw_e2.to_record().unwrap();
-    assert!(!rec2.compaction_cut);
-    assert!(rec2.encrypted_prev_root.is_some());
+    assert!(rec2.compaction_cut);
+    assert!(rec2.encrypted_prev_root.is_none());
+    assert!(rec2.encrypted_prev_seq.is_none());
+    assert!(rec2.compacted_key_table.is_some());
+    assert!(rec2.is_hard_shred_boundary());
     verify_epoch_public_chain(
         ALICE_DID,
         &[
@@ -1144,6 +1097,60 @@ fn hard_shred_vault_bleed_end_to_end() {
         0,
     )
     .expect("EpochPublic chain 0 -> 1 -> 2 remains 100% valid");
+
+    // Old pre-cut recovery code MUST fail (its virtual device & V3 share were destroyed!).
+    assert!(
+        block_on(Labyrinth::restore_with_recovery_code_shared(
+            ALICE_DID,
+            &old_recovery.code.to_string(),
+            Box::new(transport(22)),
+            space_backends_multi(ALICE_DID, &net, &host, &spaces),
+            Some(RecoveryShares::new(Box::new(share_store.clone()))),
+        ))
+        .is_err(),
+        "old pre-cut recovery code must be permanently invalidated after Hard Shred"
+    );
+
+    // Assertion 3: New/recovered Device 2 enrolling via the re-targeted V3 recovery
+    // code restores directly at Epoch 2 -> Epoch 3, decrypts surviving messages via
+    // `VaultKeyTable`, and CANNOT decrypt shredded messages even when fed the hostile
+    // Space host's preserved pre-cut Hawk-HPKE snapshot!
+    let (mut dev2, enrollment) = block_on(Labyrinth::restore_with_recovery_code_shared(
+        ALICE_DID,
+        &new_recovery.code.to_string(),
+        Box::new(transport(22)),
+        space_backends_multi(ALICE_DID, &net, &host, &spaces),
+        Some(RecoveryShares::new(Box::new(share_store.clone()))),
+    ))
+    .expect("restore Device 2 via re-targeted V3 recovery code");
+    assert!(enrollment.unfinished.is_none());
+    assert_eq!(dev2.latest_epoch(), 3);
+    assert!(!dev2.has_epoch_root(0));
+    assert!(!dev2.has_epoch_root(1));
+    assert!(dev2.has_epoch_root(2));
+    assert!(dev2.has_epoch_root(3));
+    assert_eq!(dev2.cached_epoch_seqs(), vec![2, 3]);
+    assert!(matches!(
+        block_on(dev2.mailbox_keys_for(1)),
+        Err(Error::NotRecipient)
+    ));
+
+    // Verify full 0 -> 1 -> 2 -> 3 public hash chain is valid!
+    let raw_e3 = block_on(mb_inspect.get_epoch(3)).unwrap().unwrap().value;
+    let rec3 = raw_e3.to_record().unwrap();
+    assert!(!rec3.compaction_cut);
+    assert!(rec3.encrypted_prev_root.is_some());
+    verify_epoch_public_chain(
+        ALICE_DID,
+        &[
+            rec0.public.to_protocol_header(),
+            rec1.public.to_protocol_header(),
+            rec2.public.to_protocol_header(),
+            rec3.public.to_protocol_header(),
+        ],
+        0,
+    )
+    .expect("EpochPublic chain 0 -> 1 -> 2 -> 3 remains 100% valid");
 
     // Device 2 reads surviving ConversationSpace message (Message 1) via `VaultKeyTable`:
     let keep_hist = block_on(dev2.load_thread(THREAD_KEEP, TimeRange::default())).unwrap();
