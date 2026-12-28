@@ -1,11 +1,8 @@
-//! Offline receipt/device key bindings, recovery custodian bindings (`CB-44`, `CB-48`),
-//! and Space read capability derivation (`CB-45`).
+//! Offline receipt/device key bindings and recovery custodian bindings (`CB-44`, `CB-48`).
 
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
-use hkdf::Hkdf;
 use p256::ecdsa::VerifyingKey as P256VerifyingKey;
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
 
 use crate::{
     ProtocolError, Result,
@@ -20,9 +17,6 @@ use crate::{
 
 /// Domain separator for [`RecoveryCustodianBinding`] Ed25519 signatures.
 pub const CUSTODIAN_BINDING_DOMAIN_V1: &[u8] = b"CATBIRD-LABYRINTH-CUSTODIAN-BINDING-V1\0";
-
-/// HKDF-SHA256 salt for deterministic Space read capability derivation (`CB-45`).
-pub const SPACE_READ_CAP_SALT: &[u8] = b"catbird.labyrinth.space-read-cap.v1";
 
 fn validate_bare_did(did: &str) -> Result<()> {
     if (!did.starts_with("did:web:") && !did.starts_with("did:plc:")) || did.contains('#') {
@@ -303,23 +297,6 @@ impl RecoveryCustodianBinding {
     }
 }
 
-/// Deterministically derive the Ed25519 Space read capability keypair `(sk_seed, pk)`
-/// from a thread/generation secret (`CB-45`), strictly domain-separated from MEK keys.
-pub fn derive_space_read_capability(
-    gen_secret: &[u8],
-    conversation_id: &str,
-    generation: u64,
-) -> ([u8; 32], [u8; 32]) {
-    let hk = Hkdf::<Sha256>::new(Some(SPACE_READ_CAP_SALT), gen_secret);
-    let info = format!("space-read-cap|conv={conversation_id}|gen={generation}");
-    let mut sk_seed = [0u8; 32];
-    hk.expand(info.as_bytes(), &mut sk_seed)
-        .expect("32-byte HKDF output is valid");
-    let signing_key = SigningKey::from_bytes(&sk_seed);
-    let pk = signing_key.verifying_key().to_bytes();
-    (sk_seed, pk)
-}
-
 #[cfg(test)]
 mod tests {
     use p256::ecdsa::SigningKey as P256SigningKey;
@@ -469,18 +446,6 @@ mod tests {
         let mut tampered = b2.clone();
         tampered.custodian_did = "did:web:evil.example".to_owned();
         assert!(tampered.verify(&vk).is_err());
-    }
-
-    #[test]
-    fn space_read_capability_matches_hkdf_spec() {
-        let secret = [0x5au8; 32];
-        let (sk1, pk1) = derive_space_read_capability(&secret, "conv-abc", 1);
-        let (sk2, pk2) = derive_space_read_capability(&secret, "conv-abc", 2);
-        let (sk1_again, pk1_again) = derive_space_read_capability(&secret, "conv-abc", 1);
-        assert_eq!((sk1, pk1), (sk1_again, pk1_again));
-        assert_ne!(sk1, sk2);
-        assert_ne!(pk1, pk2);
-        assert_eq!(SigningKey::from_bytes(&sk1).verifying_key().to_bytes(), pk1);
     }
 
     #[test]

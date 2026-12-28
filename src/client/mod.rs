@@ -1248,7 +1248,6 @@ impl Labyrinth {
 
     /// [`latest_public`](Self::latest_public) after finishing a deferred
     /// attester check: the copy that goes into a roster.
-    #[allow(dead_code)]
     async fn own_latest_checked(&mut self) -> Result<EpochPublic> {
         self.sync_epochs().await?;
         self.adopt_latest().await?;

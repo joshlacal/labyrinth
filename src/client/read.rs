@@ -794,25 +794,9 @@ impl Labyrinth {
         Ok(h)
     }
 
-    /// A sender-batch listing; `Forbidden` (removed from a Space) degrades
-    /// to the owner archive and clears `h.space_readable`.
-    #[allow(dead_code)]
-    pub(super) fn readable(
-        &self,
-        h: &mut ThreadHistory,
-        r: Result<Vec<Stored<Batch>>>,
-    ) -> Result<Vec<Stored<Batch>>> {
-        match r {
-            Ok(b) => Ok(b),
-            Err(Error::Forbidden) => {
-                h.space_readable = false;
-                Ok(Vec::new())
-            }
-            Err(e) => Err(e),
-        }
-    }
-
-    /// Per-author quarantine-aware variant of [`readable`](Self::readable).
+    /// A sender-batch listing with per-author quarantine reporting; `Forbidden`
+    /// (removed from a Space) degrades to the owner archive and clears
+    /// `h.space_readable`.
     pub(super) fn readable_quarantined(
         &self,
         h: &mut ThreadHistory,
@@ -1394,39 +1378,6 @@ impl Labyrinth {
             }
         }
         Ok(tombstones)
-    }
-
-    /// SPEC §7.4 + Gate 1 (`I13`): verifies sequencer receipt + blinded
-    /// `archiveCommitment` when present (or required by `sequencer_receipt_key`),
-    /// checks sender chat device validity, opens the MEK, and decrypts.
-    ///
-    /// A receipt naming another sender is a witness copy: `author` received
-    /// that member's message and archived it. Every check is unchanged (the
-    /// sealing key must still be one of `author`'s chat devices at the
-    /// receipt's order); the result names the receipt's sender.
-    #[allow(dead_code)]
-    pub(super) async fn open_sealed_inner(
-        &mut self,
-        thread_id: &str,
-        author: &str,
-        s: &SealedMessage,
-        at: VouchAt,
-        receipts_required: bool,
-    ) -> Result<OpenedSealed> {
-        let mut dir_cache = ReadDirectoryCache::default();
-        let mut mek_lookups = MekLookups::default();
-        let mut quarantined = Vec::new();
-        self.open_sealed_bounded(
-            thread_id,
-            author,
-            s,
-            at,
-            receipts_required,
-            &mut dir_cache,
-            &mut mek_lookups,
-            &mut quarantined,
-        )
-        .await
     }
 
     async fn verify_author_device_at_receipt(
