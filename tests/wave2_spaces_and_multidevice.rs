@@ -172,8 +172,7 @@ struct SpaceHarness {
 impl SpaceHarness {
     fn new() -> Self {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let lex = Lexicons::load(&root.join("lexicons/blue/catbird/partridge"))
-            .with(&root.join("tests/vectors/atproto-space"));
+        let lex = Lexicons::load_partridge().with(&root.join("tests/vectors/atproto-space"));
         let host = MemorySpaceHost::new();
         let conv_space = SpaceRef::conversation(ALICE, THREAD);
         host.grant_space_member(&conv_space, ALICE);

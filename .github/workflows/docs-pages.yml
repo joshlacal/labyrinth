@@ -36,11 +36,12 @@ permissions:
 
 concurrency:
   group: docs-pages-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
   MDBOOK_VERSION: 0.4.52
+  MDBOOK_SHA256: c0b903f01dd8f4edc644372ad2b80b1fdddd12552d37b6a098657cbd8eddd768
   PETREL_REV: bda23aaafbfed16454bc1f70c389302b42d8d1ae
   CATBIRD_ATPROTO_REV: a6ab4f711d22f492602930ec107bb8936f7fd9ab
 
@@ -48,6 +49,7 @@ jobs:
   build-site:
     name: Build book and API reference
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -60,14 +62,21 @@ jobs:
           git init -q ../catbird-atproto
           git -C ../catbird-atproto fetch -q --depth 1 https://github.com/joshlacal/catbird-atproto "${CATBIRD_ATPROTO_REV}"
           git -C ../catbird-atproto checkout -q FETCH_HEAD
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Install Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup install
+          rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install mdBook
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/bin"
-          curl -sSfL "https://github.com/rust-lang/mdBook/releases/download/v${MDBOOK_VERSION}/mdbook-v${MDBOOK_VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
-            | tar -xz -C "$RUNNER_TEMP/bin"
+          archive="$RUNNER_TEMP/mdbook-v${MDBOOK_VERSION}.tar.gz"
+          curl -sSfL "https://github.com/rust-lang/mdBook/releases/download/v${MDBOOK_VERSION}/mdbook-v${MDBOOK_VERSION}-x86_64-unknown-linux-gnu.tar.gz" -o "$archive"
+          printf '%s  %s\n' "$MDBOOK_SHA256" "$archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP/bin"
+          rm -f "$archive"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: Build the book
         run: mdbook build docs/book
@@ -119,6 +128,7 @@ jobs:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     needs: build-site
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       pages: write
       id-token: write
