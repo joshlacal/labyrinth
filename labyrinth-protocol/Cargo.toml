@@ -8,6 +8,7 @@ description = "Zero-secrets Partridge (Labyrinth) protocol verification & hybrid
 
 [dependencies]
 aes-gcm = { workspace = true }
+base64 = { workspace = true }
 curve25519-dalek = { workspace = true }
 ed25519-dalek = { workspace = true }
 getrandom = { workspace = true }
@@ -17,7 +18,6 @@ hmac = { workspace = true }
 ml-kem = { workspace = true }
 p256 = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
 sha2 = { workspace = true }
 subtle = { workspace = true }
 thiserror = { workspace = true }
@@ -28,5 +28,6 @@ zeroize = { workspace = true }
 getrandom = { workspace = true, features = ["wasm_js"] }
 
 [dev-dependencies]
+serde_json = { workspace = true }
 ed25519-dalek = { workspace = true, features = ["rand_core"] }
 rand_core = { workspace = true }

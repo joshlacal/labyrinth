@@ -58,7 +58,13 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q cmake pkg-config libssl-dev
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Install Rust toolchain
+        working-directory: labyrinth
+        run: |
+          set -euo pipefail
+          rustup install
+          toolchain="$(rustup show active-toolchain | awk '{print $1}')"
+          rustup default "$toolchain"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: catbird-mls
@@ -186,12 +192,17 @@ jobs:
           ref: ${{ env.CATBIRD_ATPROTO_REV }}
           path: catbird-atproto
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Install Rust toolchain
+        working-directory: labyrinth
+        run: |
+          set -euo pipefail
+          rustup install
+          rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: labyrinth
           shared-key: mutants
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: cargo-mutants@27.1.0
       - name: Run cargo-mutants sweep and enforce 0 missed/timeout
@@ -246,7 +257,12 @@ jobs:
           ref: ${{ env.CATBIRD_ATPROTO_REV }}
           path: catbird-atproto
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Install Rust toolchain
+        working-directory: labyrinth
+        run: |
+          set -euo pipefail
+          rustup install
+          rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: labyrinth
@@ -286,7 +302,12 @@ jobs:
           ref: ${{ env.CATBIRD_ATPROTO_REV }}
           path: catbird-atproto
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Install Rust toolchain
+        working-directory: labyrinth
+        run: |
+          set -euo pipefail
+          rustup install
+          rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: labyrinth

@@ -1903,7 +1903,6 @@ dependencies = [
  "petrel-spaces",
  "proptest",
  "rand 0.10.3",
- "rand_core 0.10.1",
  "serde",
  "serde_bytes",
  "serde_ipld_dagcbor",
@@ -1923,6 +1922,7 @@ name = "labyrinth-protocol"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "base64 0.23.1",
  "curve25519-dalek 5.1.1",
  "ed25519-dalek 3.0.0",
  "getrandom 0.4.3",

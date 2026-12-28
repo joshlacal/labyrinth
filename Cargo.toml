@@ -70,7 +70,6 @@ curve25519-dalek = { workspace = true, features = ["rand_core", "digest"] }
 ed25519-dalek = { workspace = true, features = ["fast"] }
 ml-kem = { workspace = true }
 p256 = { workspace = true }
-rand_core = { workspace = true }
 getrandom = { workspace = true }
 zeroize = { workspace = true }
 subtle = { workspace = true }
@@ -108,3 +107,8 @@ ureq = { version = "3", default-features = false }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
+[package.metadata.cargo-machete]
+# `serde_bytes` is referenced via `#[serde(with = "serde_bytes")]` attributes
+# in `src/vault_key_table.rs` and `src/message.rs`, which cargo-machete does not detect.
+ignored = ["serde_bytes"]
