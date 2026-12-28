@@ -23,8 +23,11 @@ env:
 jobs:
   rust:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Check out Petrel and the Spaces compatibility crate
         run: |
           git init -q ../Petrel
@@ -36,17 +39,74 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+        with:
+          tool: cargo-machete@0.9.1
+      - name: Check unused dependencies
+        run: cargo machete
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Check wasm32-unknown-unknown portability
+        run: cargo check --locked -p labyrinth -p labyrinth-protocol --target wasm32-unknown-unknown
+      - name: Verify frozen v2/v3 recovery-code test vectors
+        run: python3 tests/check_recovery_code_v3_vectors.py
       - run: cargo test --workspace --release
       - run: cargo test --workspace --release --all-features
+
+  msrv:
+    name: MSRV (Rust 1.89)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # Overrides any rust-toolchain.toml in the repository.
+      RUSTUP_TOOLCHAIN: '1.89'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check out Petrel and the Spaces compatibility crate
+        run: |
+          git init -q ../Petrel
+          git -C ../Petrel fetch -q --depth 1 https://github.com/joshlacal/Petrel "${PETREL_REV}"
+          git -C ../Petrel checkout -q FETCH_HEAD
+          git init -q ../catbird-atproto
+          git -C ../catbird-atproto fetch -q --depth 1 https://github.com/joshlacal/catbird-atproto "${CATBIRD_ATPROTO_REV}"
+          git -C ../catbird-atproto checkout -q FETCH_HEAD
+      - name: Verify declared workspace MSRV matches CI pin
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+          expected = "1.89"
+          manifests = [
+              "Cargo.toml",
+              "labyrinth-protocol/Cargo.toml",
+              "labyrinth-service-auth/Cargo.toml",
+              "labyrinth-witness/Cargo.toml",
+              "labyrinth-recovery/Cargo.toml",
+          ]
+          for path in manifests:
+              text = pathlib.Path(path).read_text(encoding="utf-8")
+              m = re.search(r'(?m)^rust-version\s*=\s*"([^"]+)"', text)
+              assert m and m.group(1) == expected, f"{path}: expected rust-version={expected!r}, found {m.group(1) if m else None!r}"
+          print(f"All {len(manifests)} manifests declare rust-version = {expected!r}")
+          PY
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: '1.89'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: msrv-1.89
+      - run: cargo check --locked --workspace --all-targets
+      - run: cargo check --locked --workspace --all-targets --all-features
 
   mutants-pr-diff:
     name: cargo-mutants PR diff gate
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -54,11 +114,13 @@ jobs:
           persist-credentials: false
       - name: Check changed security-critical files
         id: diff
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
-          changed_files="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" -- src/client/owner_state.rs)"
+          changed_files="$(git diff --name-only "origin/${BASE_REF}...HEAD" -- src/client/owner_state.rs)"
           if [ -n "${changed_files}" ]; then
-            git diff "origin/${{ github.base_ref }}...HEAD" -- src/client/owner_state.rs > "${RUNNER_TEMP}/mutants.diff"
+            git diff "origin/${BASE_REF}...HEAD" -- src/client/owner_state.rs > "${RUNNER_TEMP}/mutants.diff"
             echo "changed=true" >> "${GITHUB_OUTPUT}"
           else
             echo "changed=false" >> "${GITHUB_OUTPUT}"
@@ -78,7 +140,7 @@ jobs:
         if: steps.diff.outputs.changed == 'true'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.diff.outputs.changed == 'true'
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         if: steps.diff.outputs.changed == 'true'
         with:
           tool: cargo-mutants@27.1.0
