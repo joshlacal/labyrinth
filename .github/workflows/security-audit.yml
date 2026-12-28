@@ -42,14 +42,18 @@ jobs:
           git -C ../catbird-atproto fetch -q --depth 1 https://github.com/joshlacal/catbird-atproto "${CATBIRD_ATPROTO_REV}"
           git -C ../catbird-atproto checkout -q FETCH_HEAD
 
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Install Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup install
+          rustup show active-toolchain
 
       - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: cargo-deny
 
-      - name: Run cargo-deny advisories check
-        run: cargo-deny check advisories
+      - name: Run cargo-deny policy check
+        run: cargo-deny check
 
       - name: Install verified osv-scanner
         run: |
