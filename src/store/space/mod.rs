@@ -1307,28 +1307,45 @@ impl SpaceMailboxStore {
         collection: &'static str,
         logical_id: &str,
     ) -> Result<Option<(T, Option<String>, u64)>> {
-        let best = self
-            .list_raw_with_cid(collection, true)
-            .await?
-            .into_iter()
-            .filter_map(|(rkey, cid, value)| {
-                Self::match_versioned_rkey(logical_id, &rkey).map(|ver| (ver, cid, value))
-            })
-            .max_by_key(|(ver, _, _)| *ver);
-        let Some((ver, cid, value)) = best else {
-            if self
-                .version_floors
-                .pinned(collection, logical_id)
-                .is_some_and(|pinned| pinned > 0)
-            {
-                return Err(Error::Malformed("owner state version rollback"));
+        const MAX_ATTEMPTS: usize = 4;
+
+        for _ in 0..MAX_ATTEMPTS {
+            let best = self
+                .list_raw_with_cid(collection, false)
+                .await?
+                .into_iter()
+                .filter_map(|(rkey, cid, _)| {
+                    Self::match_versioned_rkey(logical_id, &rkey).map(|ver| (ver, rkey, cid))
+                })
+                .max_by_key(|(ver, _, _)| *ver);
+            let Some((ver, rkey, list_cid)) = best else {
+                if self
+                    .version_floors
+                    .pinned(collection, logical_id)
+                    .is_some_and(|pinned| pinned > 0)
+                {
+                    return Err(Error::Malformed("owner state version rollback"));
+                }
+                return Ok(None);
+            };
+            // Check only: the record is not authenticated until the client opens
+            // it, so the floor is raised by the client after decryption.
+            self.version_floors.check(collection, logical_id, ver)?;
+            if let Some((rec, get_cid, _)) = self.get_with_cid_raw::<T>(collection, &rkey).await? {
+                return Ok(Some((rec, get_cid.or(list_cid), ver)));
             }
-            return Ok(None);
-        };
-        // Check only: the record is not authenticated until the client opens
-        // it, so the floor is raised by the client after decryption.
-        self.version_floors.check(collection, logical_id, ver)?;
-        Ok(Some((decode(value)?, cid, ver)))
+            // The selected version was concurrently compacted between `listRecords`
+            // and `getRecord`; retry the lookup up to `MAX_ATTEMPTS`.
+        }
+
+        if self
+            .version_floors
+            .pinned(collection, logical_id)
+            .is_some_and(|pinned| pinned > 0)
+        {
+            return Err(Error::Malformed("owner state version rollback"));
+        }
+        Ok(None)
     }
 
     async fn list_versioned_cas<T: DeserializeOwned>(
@@ -1385,7 +1402,7 @@ impl SpaceMailboxStore {
             .pinned(collection, logical_id)
             .unwrap_or(0);
 
-        let next_ver = match expected_cid {
+        let (next_ver, prev_rkey) = match expected_cid {
             None => {
                 if !existing.is_empty() {
                     return Err(Error::Conflict);
@@ -1393,10 +1410,11 @@ impl SpaceMailboxStore {
                 if pinned > 0 {
                     return Err(Error::Malformed("owner state version rollback"));
                 }
-                1
+                (1, None)
             }
             Some(expected) => {
-                let Some((max_ver, _, max_cid)) = existing.iter().max_by_key(|(ver, _, _)| *ver)
+                let Some((max_ver, max_rkey, max_cid)) =
+                    existing.iter().max_by_key(|(ver, _, _)| *ver)
                 else {
                     if pinned > 0 {
                         return Err(Error::Malformed("owner state version rollback"));
@@ -1409,20 +1427,34 @@ impl SpaceMailboxStore {
                 if max_cid.as_deref() != Some(expected) {
                     return Err(Error::Conflict);
                 }
-                max_ver
+                let next_ver = max_ver
                     .checked_add(1)
-                    .ok_or_else(|| Error::Backend("cas version overflow".into()))?
+                    .ok_or_else(|| Error::Backend("cas version overflow".into()))?;
+                (next_ver, Some(max_rkey.clone()))
             }
         };
 
         let target_rkey = Self::versioned_cas_rkey(logical_id, next_ver);
-        let results = self
-            .apply_results(&[WriteOp::Create {
+        // Put `Create` first so concurrent writers racing on `next_ver` still
+        // fail atomically on `RecordAlreadyExists`, and readers never observe a
+        // missing-record gap while the immediate predecessor is compacted.
+        let mut writes = Vec::with_capacity(if prev_rkey.is_some() { 2 } else { 1 });
+        writes.push(WriteOp::Create {
+            collection,
+            rkey: Some(target_rkey),
+            value: encoded,
+        });
+        if let Some(prev) = &prev_rkey {
+            writes.push(WriteOp::Delete {
                 collection,
-                rkey: Some(target_rkey),
-                value: encoded,
-            }])
-            .await?;
+                rkey: prev.clone(),
+            });
+        }
+        let results = match self.apply_results(&writes).await {
+            Ok(results) => results,
+            Err(Error::NotFound("record")) if prev_rkey.is_some() => return Err(Error::Conflict),
+            Err(err) => return Err(err),
+        };
         let written_cid = results
             .into_iter()
             .next()
@@ -1430,6 +1462,35 @@ impl SpaceMailboxStore {
             .ok_or_else(|| Error::Backend("space create result missing cid".into()))?;
         self.version_floors
             .observe(collection, logical_id, next_ver)?;
+
+        // Best-effort cleanup of any remaining older versions (e.g. legacy
+        // unversioned records or pre-compaction history) in `MAX_WRITES` chunks.
+        let stale_rkeys: Vec<String> = existing
+            .into_iter()
+            .filter_map(|(_, rkey, _)| (Some(&rkey) != prev_rkey.as_ref()).then_some(rkey))
+            .collect();
+        for chunk in stale_rkeys.chunks(MAX_WRITES) {
+            if chunk.len() == 1 {
+                let _ = self.delete_record_idempotent(collection, &chunk[0]).await;
+                continue;
+            }
+            let deletes: Vec<WriteOp> = chunk
+                .iter()
+                .map(|rkey| WriteOp::Delete {
+                    collection,
+                    rkey: rkey.clone(),
+                })
+                .collect();
+            match self.apply(&deletes).await {
+                Ok(_) => {}
+                Err(Error::NotFound("record" | "repo")) => {
+                    for rkey in chunk {
+                        let _ = self.delete_record_idempotent(collection, rkey).await;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
         Ok(written_cid)
     }
 
@@ -2428,5 +2489,470 @@ mod writer_floor_migration_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod versioned_cas_tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use futures::executor::block_on;
+    use serde_json::json;
+
+    use super::host::MemorySpaceHost;
+    use super::*;
+
+    const ALICE: &str = "did:plc:aliceversionedcastest";
+
+    #[derive(Default)]
+    struct RecordedRpc {
+        queries: Vec<(String, Vec<(String, String)>)>,
+        apply_batches: Vec<Vec<(String, String, String)>>,
+        delete_records: Vec<(String, String)>,
+    }
+
+    type QueryHook = Arc<dyn Fn(&str, &[(&str, String)]) + Send + Sync>;
+    type ProcedureHook = Arc<dyn Fn(&str, &Value) + Send + Sync>;
+
+    struct SpyRpc {
+        inner: Arc<dyn SpaceRpc>,
+        log: Arc<Mutex<RecordedRpc>>,
+        on_query: Option<QueryHook>,
+        on_procedure: Option<ProcedureHook>,
+    }
+
+    impl SpyRpc {
+        fn new(inner: Arc<dyn SpaceRpc>) -> (Arc<Self>, Arc<Mutex<RecordedRpc>>) {
+            let log = Arc::new(Mutex::new(RecordedRpc::default()));
+            (
+                Arc::new(Self {
+                    inner,
+                    log: log.clone(),
+                    on_query: None,
+                    on_procedure: None,
+                }),
+                log,
+            )
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+    impl SpaceRpc for SpyRpc {
+        async fn query(
+            &self,
+            nsid: &str,
+            params: &[(&str, String)],
+        ) -> core::result::Result<Vec<u8>, SpaceError> {
+            if let Some(hook) = &self.on_query {
+                hook(nsid, params);
+            }
+            self.log.lock().unwrap().queries.push((
+                nsid.to_owned(),
+                params
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), v.clone()))
+                    .collect(),
+            ));
+            self.inner.query(nsid, params).await
+        }
+
+        async fn procedure(
+            &self,
+            nsid: &str,
+            payload: &[u8],
+        ) -> core::result::Result<Vec<u8>, SpaceError> {
+            if let Ok(v) = serde_json::from_slice::<Value>(payload) {
+                if let Some(hook) = &self.on_procedure {
+                    hook(nsid, &v);
+                }
+                if nsid == endpoint::APPLY_WRITES
+                    && let Some(writes) = v["writes"].as_array()
+                {
+                    let batch = writes
+                        .iter()
+                        .map(|w| {
+                            (
+                                w["$type"].as_str().unwrap_or("").to_owned(),
+                                w["collection"].as_str().unwrap_or("").to_owned(),
+                                w["rkey"].as_str().unwrap_or("").to_owned(),
+                            )
+                        })
+                        .collect();
+                    self.log.lock().unwrap().apply_batches.push(batch);
+                } else if nsid == endpoint::DELETE_RECORD {
+                    self.log.lock().unwrap().delete_records.push((
+                        v["collection"].as_str().unwrap_or("").to_owned(),
+                        v["rkey"].as_str().unwrap_or("").to_owned(),
+                    ));
+                }
+            }
+            self.inner.procedure(nsid, payload).await
+        }
+    }
+
+    fn setup_host() -> (MemorySpaceHost, Arc<dyn SpaceRpc>) {
+        let host = MemorySpaceHost::new();
+        let client: Arc<dyn SpaceRpc> = Arc::new(host.client(ALICE));
+        let create = serde_json::to_vec(&json!({
+            "spaceType": MAILBOX_SPACE_TYPE,
+            "skey": MAILBOX_SKEY,
+            "policy": { "$type": "com.atproto.personalspace.policy" },
+        }))
+        .unwrap();
+        block_on(client.procedure(endpoint::CREATE_SPACE, &create)).unwrap();
+        (host, client)
+    }
+
+    fn make_store(rpc: Arc<dyn SpaceRpc>) -> SpaceMailboxStore {
+        SpaceMailboxStore::new(rpc, SpaceRef::mailbox(ALICE), ALICE).with_page_size(100)
+    }
+
+    fn read_state_record(tag: u8) -> ReadStateRecord {
+        ReadStateRecord::new(vec![tag; 32], 0, "2026-12-28T00:00:00.000Z".into()).unwrap()
+    }
+
+    #[test]
+    fn steady_state_compaction_keeps_only_latest_version_per_logical_id() {
+        let (_host, client) = setup_host();
+        let (spy, log) = SpyRpc::new(client);
+        let store = make_store(spy);
+
+        // Unrelated logical ID must stay untouched while `conv-a` advances.
+        let other_cid = block_on(store.put_versioned_cas(
+            nsid::READ_STATE,
+            "conv-other",
+            &read_state_record(99),
+            None,
+        ))
+        .unwrap();
+        assert!(!other_cid.is_empty());
+
+        let mut expected_cid: Option<String> = None;
+        for step in 1u8..=4 {
+            let cid = block_on(store.put_versioned_cas(
+                nsid::READ_STATE,
+                "conv-a",
+                &read_state_record(step),
+                expected_cid.as_deref(),
+            ))
+            .unwrap();
+            expected_cid = Some(cid);
+        }
+
+        // Only `conv-a-000000000004` and `conv-other-000000000001` remain.
+        let rkeys: Vec<String> = block_on(store.list_raw(nsid::READ_STATE, false))
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(
+            rkeys,
+            vec![
+                "conv-a-000000000004".to_owned(),
+                "conv-other-000000000001".to_owned(),
+            ]
+        );
+
+        // Every subsequent write puts `#create` before `#delete` and never emits `#update`.
+        let recorded = log.lock().unwrap();
+        assert!(recorded.delete_records.is_empty());
+        for batch in &recorded.apply_batches {
+            assert!(
+                !batch.iter().any(|(kind, _, _)| kind.ends_with("#update")),
+                "unexpected #update op: {batch:?}"
+            );
+            if batch.len() == 2 {
+                assert!(batch[0].0.ends_with("#create"));
+                assert!(batch[1].0.ends_with("#delete"));
+            }
+        }
+        drop(recorded);
+
+        let (rec, cid, ver) =
+            block_on(store.get_versioned_cas::<ReadStateRecord>(nsid::READ_STATE, "conv-a"))
+                .unwrap()
+                .unwrap();
+        assert_eq!(ver, 4);
+        assert_eq!(cid, expected_cid);
+        assert_eq!(rec.ciphertext.0, vec![4u8; 32]);
+    }
+
+    #[test]
+    fn legacy_multiversion_cleanup_chunks_by_max_writes_and_tolerates_concurrent_cleaners() {
+        let (host, client) = setup_host();
+
+        // Seed 1 legacy unversioned record + 205 versioned records (> MAX_WRITES = 200)
+        // plus 1 unrelated logical ID.
+        let legacy_total = MAX_WRITES + 5;
+        let mut seed_rkeys = Vec::with_capacity(legacy_total + 2);
+        seed_rkeys.push("conv-legacy".to_owned());
+        for v in 1..=legacy_total {
+            seed_rkeys.push(format!("conv-legacy-{v:012}"));
+        }
+        seed_rkeys.push("conv-untouched-000000000001".to_owned());
+
+        let mut last_cid = None;
+        for chunk in seed_rkeys.chunks(MAX_WRITES) {
+            let writes: Vec<Value> = chunk
+                .iter()
+                .map(|rkey| {
+                    json!({
+                        "$type": "com.atproto.space.applyWrites#create",
+                        "collection": nsid::READ_STATE,
+                        "rkey": rkey,
+                        "value": encode(&read_state_record(1)).unwrap(),
+                    })
+                })
+                .collect();
+            let body = serde_json::to_vec(&json!({
+                "space": SpaceRef::mailbox(ALICE).to_string(),
+                "repo": ALICE,
+                "validate": false,
+                "writes": writes,
+            }))
+            .unwrap();
+            let resp = block_on(client.procedure(endpoint::APPLY_WRITES, &body)).unwrap();
+            let out: ApplyWritesOut = decode_body(&resp).unwrap();
+            for (rkey, res) in chunk.iter().zip(out.results) {
+                if rkey == &format!("conv-legacy-{legacy_total:012}") {
+                    last_cid = res.cid;
+                }
+            }
+        }
+        let expected_cid = last_cid.expect("seeded highest version cid");
+
+        // Intercept the first post-create cleanup batch to simulate a concurrent
+        // cleaner deleting one of the stale rkeys before `applyWrites` runs.
+        let raced_cleaner = Arc::new(AtomicBool::new(false));
+        let raced_cleaner_cl = raced_cleaner.clone();
+        let host_cl = host.clone();
+        let log = Arc::new(Mutex::new(RecordedRpc::default()));
+        let spy: Arc<dyn SpaceRpc> = Arc::new(SpyRpc {
+            inner: client,
+            log: log.clone(),
+            on_query: None,
+            on_procedure: Some(Arc::new(move |nsid, body| {
+                if nsid == endpoint::APPLY_WRITES
+                    && let Some(writes) = body["writes"].as_array()
+                    && writes.iter().all(|w| {
+                        w["$type"].as_str() == Some("com.atproto.space.applyWrites#delete")
+                    })
+                    && !raced_cleaner_cl.swap(true, Ordering::SeqCst)
+                {
+                    host_cl.remove(
+                        &SpaceRef::mailbox(ALICE),
+                        ALICE,
+                        nsid::READ_STATE,
+                        "conv-legacy-000000000002",
+                    );
+                }
+            })),
+        });
+        let store = make_store(spy);
+
+        block_on(store.put_versioned_cas(
+            nsid::READ_STATE,
+            "conv-legacy",
+            &read_state_record(7),
+            Some(&expected_cid),
+        ))
+        .unwrap();
+
+        assert!(
+            raced_cleaner.load(Ordering::SeqCst),
+            "concurrent cleaner hook should have fired"
+        );
+
+        let recorded = log.lock().unwrap();
+        for batch in &recorded.apply_batches {
+            assert!(
+                batch.len() <= MAX_WRITES,
+                "applyWrites batch exceeded MAX_WRITES ({}): {}",
+                MAX_WRITES,
+                batch.len()
+            );
+        }
+        assert!(
+            !recorded.delete_records.is_empty(),
+            "expected fallback to delete_record_idempotent after concurrent cleaner NotFound"
+        );
+        drop(recorded);
+
+        let remaining: Vec<String> = block_on(store.list_raw(nsid::READ_STATE, false))
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        let expected_latest = format!("conv-legacy-{:012}", legacy_total + 1);
+        assert_eq!(
+            remaining,
+            vec![expected_latest, "conv-untouched-000000000001".to_owned()]
+        );
+    }
+
+    #[test]
+    fn get_versioned_cas_lists_without_values_and_fetches_only_latest_record() {
+        let (_host, client) = setup_host();
+
+        // Seed multiple versions + another conversation directly so `listRecords` sees >1 record.
+        let writes: Vec<Value> = [
+            ("conv-target-000000000001", 1u8),
+            ("conv-target-000000000002", 2u8),
+            ("conv-target-000000000003", 3u8),
+            ("conv-other-000000000001", 9u8),
+        ]
+        .into_iter()
+        .map(|(rkey, tag)| {
+            json!({
+                "$type": "com.atproto.space.applyWrites#create",
+                "collection": nsid::READ_STATE,
+                "rkey": rkey,
+                "value": encode(&read_state_record(tag)).unwrap(),
+            })
+        })
+        .collect();
+        let body = serde_json::to_vec(&json!({
+            "space": SpaceRef::mailbox(ALICE).to_string(),
+            "repo": ALICE,
+            "validate": false,
+            "writes": writes,
+        }))
+        .unwrap();
+        block_on(client.procedure(endpoint::APPLY_WRITES, &body)).unwrap();
+
+        let (spy, log) = SpyRpc::new(client);
+        let store = make_store(spy);
+
+        let (rec, cid, ver) =
+            block_on(store.get_versioned_cas::<ReadStateRecord>(nsid::READ_STATE, "conv-target"))
+                .unwrap()
+                .unwrap();
+        assert_eq!(ver, 3);
+        assert!(cid.is_some());
+        assert_eq!(rec.ciphertext.0, vec![3u8; 32]);
+
+        let recorded = log.lock().unwrap();
+        let list_queries: Vec<_> = recorded
+            .queries
+            .iter()
+            .filter(|(ep, _)| ep == endpoint::LIST_RECORDS)
+            .collect();
+        assert_eq!(list_queries.len(), 1);
+        assert!(
+            list_queries[0]
+                .1
+                .iter()
+                .any(|(k, v)| k == "excludeValues" && v == "true"),
+            "listRecords must pass excludeValues=true: {:?}",
+            list_queries[0].1
+        );
+
+        let get_queries: Vec<_> = recorded
+            .queries
+            .iter()
+            .filter(|(ep, _)| ep == endpoint::GET_RECORD)
+            .collect();
+        assert_eq!(get_queries.len(), 1);
+        assert!(
+            get_queries[0]
+                .1
+                .iter()
+                .any(|(k, v)| k == "rkey" && v == "conv-target-000000000003"),
+            "getRecord must fetch only the highest version: {:?}",
+            get_queries[0].1
+        );
+    }
+
+    #[test]
+    fn get_versioned_cas_retries_on_concurrent_compaction_without_false_rollback() {
+        let (host, client) = setup_host();
+        let writer_store = make_store(client.clone());
+
+        let v1_cid = block_on(writer_store.put_versioned_cas(
+            nsid::READ_STATE,
+            "conv-race",
+            &read_state_record(1),
+            None,
+        ))
+        .unwrap();
+
+        // Intercept the first `getRecord` for v1 and compact v1 -> v2 before it executes.
+        let compacted_once = Arc::new(AtomicBool::new(false));
+        let compacted_once_cl = compacted_once.clone();
+        let host_cl = host.clone();
+        let v1_cid_cl = v1_cid.clone();
+        let log = Arc::new(Mutex::new(RecordedRpc::default()));
+        let spy: Arc<dyn SpaceRpc> = Arc::new(SpyRpc {
+            inner: client.clone(),
+            log: log.clone(),
+            on_query: Some(Arc::new(move |nsid, params| {
+                if nsid == endpoint::GET_RECORD
+                    && params
+                        .iter()
+                        .any(|(k, v)| *k == "rkey" && v == "conv-race-000000000001")
+                    && !compacted_once_cl.swap(true, Ordering::SeqCst)
+                {
+                    std::thread::scope(|s| {
+                        s.spawn(|| {
+                            let concurrent = make_store(Arc::new(host_cl.client(ALICE)));
+                            block_on(concurrent.put_versioned_cas(
+                                nsid::READ_STATE,
+                                "conv-race",
+                                &read_state_record(2),
+                                Some(&v1_cid_cl),
+                            ))
+                            .unwrap();
+                        })
+                        .join()
+                        .unwrap();
+                    });
+                }
+            })),
+            on_procedure: None,
+        });
+        let reader_store = make_store(spy);
+        // Pin version floor at v1 so a spurious NotFound would have triggered rollback
+        // if retries were not in place.
+        reader_store
+            .version_floors
+            .observe(nsid::READ_STATE, "conv-race", 1)
+            .unwrap();
+
+        let (rec, cid, ver) = block_on(
+            reader_store.get_versioned_cas::<ReadStateRecord>(nsid::READ_STATE, "conv-race"),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(compacted_once.load(Ordering::SeqCst));
+        assert_eq!(ver, 2);
+        assert!(cid.is_some());
+        assert_eq!(rec.ciphertext.0, vec![2u8; 32]);
+
+        let recorded = log.lock().unwrap();
+        let list_count = recorded
+            .queries
+            .iter()
+            .filter(|(ep, _)| ep == endpoint::LIST_RECORDS)
+            .count();
+        let get_count = recorded
+            .queries
+            .iter()
+            .filter(|(ep, _)| ep == endpoint::GET_RECORD)
+            .count();
+        assert_eq!(list_count, 2, "expected initial list + 1 retry list");
+        assert_eq!(get_count, 2, "expected missed v1 get + successful v2 get");
+        drop(recorded);
+
+        // If v2 is genuinely deleted while floor is pinned at v1, rollback still fails closed.
+        block_on(reader_store.delete_record_idempotent(nsid::READ_STATE, "conv-race-000000000002"))
+            .unwrap();
+        assert_eq!(
+            block_on(
+                reader_store.get_versioned_cas::<ReadStateRecord>(nsid::READ_STATE, "conv-race")
+            )
+            .unwrap_err(),
+            Error::Malformed("owner state version rollback")
+        );
     }
 }
