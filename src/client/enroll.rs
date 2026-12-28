@@ -359,8 +359,12 @@ impl Labyrinth {
     }
 
     /// Create a recovery bundle (SPEC §6.2). Share-backed `Mechanism::Code`
-    /// setups stage inside an epoch rotation (`E -> E + 1`) so an in-flight
-    /// rotation cannot drop the returned code; other mechanisms join the
+    /// setups (`set_recovery_shares(Some(_))`) stage atomically inside an epoch
+    /// rotation (`E -> E + 1`) so an in-flight rotation cannot drop the
+    /// returned code; callers and downstream tests with a configured share
+    /// store must derive the next empty epoch slot from [`Self::latest_epoch`]
+    /// after setup rather than assuming the account stays at the pre-call
+    /// epoch. Other mechanisms (and V2 codes without a share store) join the
     /// current epoch and are carried over by later rotations.
     pub async fn create_recovery_code(&mut self, mechanism: Mechanism) -> Result<RecoverySetup> {
         if self.shares.is_some() && mechanism == Mechanism::Code {
