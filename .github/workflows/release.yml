@@ -15,9 +15,6 @@ concurrency:
 
 env:
   REGISTRY: ghcr.io
-  # Explicit sibling repository pins matching .github/workflows/ci.yml.
-  PETREL_REV: bda23aaafbfed16454bc1f70c389302b42d8d1ae
-  CATBIRD_ATPROTO_REV: a6ab4f711d22f492602930ec107bb8936f7fd9ab
 
 jobs:
   build:
@@ -45,12 +42,9 @@ jobs:
       - name: Check out pinned sibling repositories
         run: |
           set -euo pipefail
-          git init -q ../Petrel
-          git -C ../Petrel fetch -q --depth 1 https://github.com/joshlacal/Petrel "${PETREL_REV}"
-          git -C ../Petrel checkout -q FETCH_HEAD
-          git init -q ../catbird-atproto
-          git -C ../catbird-atproto fetch -q --depth 1 https://github.com/joshlacal/catbird-atproto "${CATBIRD_ATPROTO_REV}"
-          git -C ../catbird-atproto checkout -q FETCH_HEAD
+          dest="$(mktemp -d "${RUNNER_TEMP}/labyrinth-release-siblings.XXXXXX")"
+          ./.github/scripts/checkout-siblings.sh --dest "${dest}" Petrel catbird-atproto
+          echo "SIBLINGS_DIR=${dest}" >> "${GITHUB_ENV}"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -79,8 +73,8 @@ jobs:
           context: .
           file: ./${{ matrix.service }}/Dockerfile
           build-contexts: |
-            petrel=../Petrel/rust
-            catbird-atproto=../catbird-atproto
+            petrel=${{ env.SIBLINGS_DIR }}/Petrel/rust
+            catbird-atproto=${{ env.SIBLINGS_DIR }}/catbird-atproto
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
@@ -114,6 +108,8 @@ jobs:
           docker rm "${cid}" > /dev/null
           binary_sha="$(sha256sum "${RUNNER_TEMP}/${SERVICE}" | cut -d' ' -f1)"
           runtime_id="$(docker run --rm --entrypoint id "${IMAGE_REF}")"
+          petrel_rev="$(jq -er '.Petrel' .github/sibling-pins.json)"
+          catbird_atproto_rev="$(jq -er '.["catbird-atproto"]' .github/sibling-pins.json)"
           mkdir -p release
           jq -n \
             --arg service "${SERVICE}" \
@@ -122,8 +118,8 @@ jobs:
             --arg image "${IMAGE_REF}" \
             --arg binary_sha256 "${binary_sha}" \
             --arg runtime_id "${runtime_id}" \
-            --arg petrel "${PETREL_REV}" \
-            --arg catbird_atproto "${CATBIRD_ATPROTO_REV}" \
+            --arg petrel "${petrel_rev}" \
+            --arg catbird_atproto "${catbird_atproto_rev}" \
             --arg run "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
             '{schema: 1, service: $service, repository: $repository, commit: $commit,
               image: $image, binary_sha256: $binary_sha256, runtime_id: $runtime_id,
