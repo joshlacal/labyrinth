@@ -887,12 +887,16 @@ impl TombstoneJournal {
 #[derive(Clone, Debug)]
 struct AttemptWindow {
     failures: u32,
+    in_flight: u32,
     window_started: Instant,
     locked_until: Option<Instant>,
 }
 
 impl AttemptWindow {
     fn is_expired(&self, now: Instant, lockout: Duration) -> bool {
+        if self.in_flight > 0 {
+            return false;
+        }
         match self.locked_until {
             Some(until) => now >= until,
             None => now.duration_since(self.window_started) >= lockout,
@@ -919,22 +923,44 @@ impl RateLimiter {
         }
     }
 
-    fn check_key(
+    fn check_key_for_reserve(
         map: &mut HashMap<String, AttemptWindow>,
         key: &str,
+        max_bad_attempts: u32,
         now: Instant,
         lockout: Duration,
     ) -> Option<u64> {
-        let entry = map.get(key)?;
-        if let Some(until) = entry.locked_until {
-            if now < until {
-                return Some((until - now).as_secs().max(1));
+        let mut remove = false;
+        let mut rejected = None;
+        if let Some(entry) = map.get_mut(key) {
+            if let Some(until) = entry.locked_until {
+                if now < until {
+                    return Some((until - now).as_secs().max(1));
+                }
+                if entry.in_flight == 0 {
+                    remove = true;
+                } else {
+                    entry.failures = 0;
+                    entry.window_started = now;
+                    entry.locked_until = None;
+                }
+            } else if now.duration_since(entry.window_started) >= lockout {
+                if entry.in_flight == 0 {
+                    remove = true;
+                } else {
+                    entry.failures = 0;
+                    entry.window_started = now;
+                }
             }
-            map.remove(key);
-        } else if now.duration_since(entry.window_started) >= lockout {
+            if !remove && entry.failures.saturating_add(entry.in_flight) >= max_bad_attempts {
+                let remaining = lockout.saturating_sub(now.duration_since(entry.window_started));
+                rejected = Some(remaining.as_secs().max(1));
+            }
+        }
+        if remove {
             map.remove(key);
         }
-        None
+        rejected
     }
 
     fn ensure_capacity(
@@ -949,15 +975,16 @@ impl RateLimiter {
         }
         map.retain(|_, entry| !entry.is_expired(now, lockout));
         while map.len() >= max_entries {
-            // Prefer evicting the oldest inactive (unlocked) window first.
+            // Prefer evicting the oldest inactive (unlocked, no in-flight) window first.
             let victim = map
                 .iter()
-                .filter(|(_, entry)| entry.locked_until.is_none())
+                .filter(|(_, entry)| entry.in_flight == 0 && entry.locked_until.is_none())
                 .min_by_key(|(_, entry)| entry.window_started)
                 .map(|(k, _)| k.clone())
-                // If every slot holds an active lockout, evict the soonest to expire.
+                // If every idle slot holds an active lockout, evict the soonest to expire.
                 .or_else(|| {
                     map.iter()
+                        .filter(|(_, entry)| entry.in_flight == 0)
                         .min_by_key(|(_, entry)| entry.locked_until.unwrap_or(entry.window_started))
                         .map(|(k, _)| k.clone())
                 });
@@ -970,33 +997,66 @@ impl RateLimiter {
         }
     }
 
-    fn check_allowed(&mut self, did: &str, ip: Option<&str>) -> core::result::Result<(), u64> {
-        self.check_allowed_at(did, ip, Instant::now())
+    fn reserve(&mut self, did: &str, ip: Option<&str>) -> core::result::Result<(), u64> {
+        self.reserve_at(did, ip, Instant::now())
     }
 
-    fn check_allowed_at(
+    fn reserve_at(
         &mut self,
         did: &str,
         ip: Option<&str>,
         now: Instant,
     ) -> core::result::Result<(), u64> {
-        if let Some(secs) = Self::check_key(&mut self.by_did, did, now, self.lockout) {
+        if let Some(secs) = Self::check_key_for_reserve(
+            &mut self.by_did,
+            did,
+            self.max_bad_attempts,
+            now,
+            self.lockout,
+        ) {
             return Err(secs);
         }
         if let Some(ip) = ip
-            && let Some(secs) = Self::check_key(&mut self.by_ip, ip, now, self.lockout)
+            && let Some(secs) = Self::check_key_for_reserve(
+                &mut self.by_ip,
+                ip,
+                self.max_bad_attempts,
+                now,
+                self.lockout,
+            )
         {
             return Err(secs);
+        }
+        Self::reserve_in_map(&mut self.by_did, did, self.lockout, self.max_entries, now);
+        if let Some(ip) = ip {
+            Self::reserve_in_map(&mut self.by_ip, ip, self.lockout, self.max_entries, now);
         }
         Ok(())
     }
 
-    fn record_bad_attempt(&mut self, did: &str, ip: Option<&str>) {
-        self.record_bad_attempt_at(did, ip, Instant::now());
+    fn reserve_in_map(
+        map: &mut HashMap<String, AttemptWindow>,
+        key: &str,
+        lockout: Duration,
+        max_entries: usize,
+        now: Instant,
+    ) {
+        Self::ensure_capacity(map, key, max_entries, now, lockout);
+        let entry = map.entry(key.to_owned()).or_insert_with(|| AttemptWindow {
+            failures: 0,
+            in_flight: 0,
+            window_started: now,
+            locked_until: None,
+        });
+        entry.in_flight = entry.in_flight.saturating_add(1);
     }
 
-    fn record_bad_attempt_at(&mut self, did: &str, ip: Option<&str>, now: Instant) {
-        Self::record_in_map(
+    fn commit_bad_attempt(&mut self, did: &str, ip: Option<&str>) {
+        self.commit_bad_attempt_at(did, ip, Instant::now());
+    }
+
+    fn commit_bad_attempt_at(&mut self, did: &str, ip: Option<&str>, now: Instant) {
+        Self::commit_in_map(
             &mut self.by_did,
             did,
             self.max_bad_attempts,
@@ -1005,7 +1065,7 @@ impl RateLimiter {
             now,
         );
         if let Some(ip) = ip {
-            Self::record_in_map(
+            Self::commit_in_map(
                 &mut self.by_ip,
                 ip,
                 self.max_bad_attempts,
@@ -1016,7 +1076,7 @@ impl RateLimiter {
         }
     }
 
-    fn record_in_map(
+    fn commit_in_map(
         map: &mut HashMap<String, AttemptWindow>,
         key: &str,
         max_bad_attempts: u32,
@@ -1027,9 +1087,11 @@ impl RateLimiter {
         Self::ensure_capacity(map, key, max_entries, now, lockout);
         let entry = map.entry(key.to_owned()).or_insert_with(|| AttemptWindow {
             failures: 0,
+            in_flight: 0,
             window_started: now,
             locked_until: None,
         });
+        entry.in_flight = entry.in_flight.saturating_sub(1);
         if now.duration_since(entry.window_started) >= lockout {
             entry.failures = 0;
             entry.window_started = now;
@@ -1041,8 +1103,144 @@ impl RateLimiter {
         }
     }
 
-    fn clear_did(&mut self, did: &str) {
-        self.by_did.remove(did);
+    fn release_reservation(&mut self, did: &str, ip: Option<&str>) {
+        Self::release_in_map(&mut self.by_did, did);
+        if let Some(ip) = ip {
+            Self::release_in_map(&mut self.by_ip, ip);
+        }
+    }
+
+    fn release_in_map(map: &mut HashMap<String, AttemptWindow>, key: &str) {
+        let should_remove = if let Some(entry) = map.get_mut(key) {
+            entry.in_flight = entry.in_flight.saturating_sub(1);
+            entry.in_flight == 0 && entry.failures == 0 && entry.locked_until.is_none()
+        } else {
+            false
+        };
+        if should_remove {
+            map.remove(key);
+        }
+    }
+
+    fn release_and_clear_did(&mut self, did: &str, ip: Option<&str>) {
+        if let Some(ip) = ip {
+            Self::release_in_map(&mut self.by_ip, ip);
+        }
+        let should_remove = if let Some(entry) = self.by_did.get_mut(did) {
+            entry.in_flight = entry.in_flight.saturating_sub(1);
+            entry.failures = 0;
+            entry.locked_until = None;
+            entry.window_started = Instant::now();
+            entry.in_flight == 0
+        } else {
+            false
+        };
+        if should_remove {
+            self.by_did.remove(did);
+        }
+    }
+
+    #[cfg(test)]
+    fn check_allowed_at(
+        &mut self,
+        did: &str,
+        ip: Option<&str>,
+        now: Instant,
+    ) -> core::result::Result<(), u64> {
+        if let Some(secs) = Self::check_key_for_reserve(
+            &mut self.by_did,
+            did,
+            self.max_bad_attempts,
+            now,
+            self.lockout,
+        ) {
+            return Err(secs);
+        }
+        if let Some(ip) = ip
+            && let Some(secs) = Self::check_key_for_reserve(
+                &mut self.by_ip,
+                ip,
+                self.max_bad_attempts,
+                now,
+                self.lockout,
+            )
+        {
+            return Err(secs);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn record_bad_attempt_at(&mut self, did: &str, ip: Option<&str>, now: Instant) {
+        self.commit_bad_attempt_at(did, ip, now);
+    }
+}
+
+/// Drop guard holding an in-flight `RateLimiter` reservation for one `get_recovery_share` call.
+///
+/// Guarantees that panicked, cancelled, or erroring futures release their tentative slot so
+/// legitimate callers are not locked out, while never holding `state.limiter` across `.await`.
+struct AttemptReservation {
+    state: Arc<RecoveryState>,
+    did: String,
+    ip: Option<String>,
+    active: bool,
+}
+
+impl AttemptReservation {
+    fn reserve(state: Arc<RecoveryState>, did: String, ip: Option<String>) -> Result<Self> {
+        {
+            let mut limiter = state
+                .limiter
+                .lock()
+                .map_err(|_| RecoveryError::internal())?;
+            if let Err(retry_after) = limiter.reserve(&did, ip.as_deref()) {
+                return Err(RecoveryError::rate_limited(retry_after));
+            }
+        }
+        Ok(Self {
+            state,
+            did,
+            ip,
+            active: true,
+        })
+    }
+
+    fn commit_failure(mut self) -> Result<()> {
+        if self.active {
+            self.active = false;
+            let mut limiter = self
+                .state
+                .limiter
+                .lock()
+                .map_err(|_| RecoveryError::internal())?;
+            limiter.commit_bad_attempt(&self.did, self.ip.as_deref());
+        }
+        Ok(())
+    }
+
+    fn complete_success(mut self) -> Result<()> {
+        if self.active {
+            self.active = false;
+            let mut limiter = self
+                .state
+                .limiter
+                .lock()
+                .map_err(|_| RecoveryError::internal())?;
+            limiter.release_and_clear_did(&self.did, self.ip.as_deref());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for AttemptReservation {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            if let Ok(mut limiter) = self.state.limiter.lock() {
+                limiter.release_reservation(&self.did, self.ip.as_deref());
+            }
+        }
     }
 }
 
@@ -1855,15 +2053,7 @@ async fn get_recovery_share(
     }
 
     let ip = client_ip(peer, &headers, &state.trusted_proxies);
-    {
-        let mut limiter = state
-            .limiter
-            .lock()
-            .map_err(|_| RecoveryError::internal())?;
-        if let Err(retry_after) = limiter.check_allowed(&did, ip.as_deref()) {
-            return Err(RecoveryError::rate_limited(retry_after));
-        }
-    }
+    let reservation = AttemptReservation::reserve(Arc::clone(&state), did.clone(), ip)?;
 
     {
         let tombstones = state
@@ -1907,11 +2097,7 @@ async fn get_recovery_share(
         .as_ref()
         .is_some_and(|r| verifier_matches(&r.verifier, &supplied));
     if !matched {
-        let mut limiter = state
-            .limiter
-            .lock()
-            .map_err(|_| RecoveryError::internal())?;
-        limiter.record_bad_attempt(&did, ip.as_deref());
+        reservation.commit_failure()?;
         return Err(RecoveryError::unavailable());
     }
 
@@ -1978,13 +2164,7 @@ async fn get_recovery_share(
             return Err(RecoveryError::unavailable());
         }
     }
-    {
-        let mut limiter = state
-            .limiter
-            .lock()
-            .map_err(|_| RecoveryError::internal())?;
-        limiter.clear_did(&did);
-    }
+    reservation.complete_success()?;
 
     Ok(Json(json!({
         "vdeviceId": AtBytes(vid.to_vec()),
@@ -4050,6 +4230,446 @@ mod tests {
             2
         );
         restarted.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_invalid_get_requests_never_exceed_max_bad_attempts_per_did() {
+        use axum::body::Body;
+        use axum::http::{Method, Request};
+        use tower::ServiceExt as _;
+
+        let alice = TestCaller::new("did:plc:aliceconcurrentdidtestaa");
+        let dir = tempfile::tempdir().unwrap();
+        let state = RecoveryState::open(RecoveryConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: None,
+            tombstone_path: dir.path().join("tombstones.log"),
+            ed_signing_seed: Zeroizing::new([0x11; 32]),
+            kem_secret: Zeroizing::new([0x22; 32]),
+            scrub_legacy_keys: false,
+            kek_id: "test-kek".to_owned(),
+            kek_bytes: Zeroizing::new(vec![0x5a; 32]),
+            max_bad_attempts: MAX_BAD_ATTEMPTS,
+            lockout_secs: DEFAULT_LOCKOUT_SECS,
+            rate_limiter_max_entries: DEFAULT_RATE_LIMITER_MAX_ENTRIES,
+            trusted_proxies: Vec::new(),
+            max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
+            max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        })
+        .unwrap();
+
+        let vid = [0x42u8; 16];
+        let good_token = [0x77u8; 32];
+        let bad_token = [0x01u8; 32];
+        let verifier = fetch_verifier(alice.did(), &vid, &good_token);
+        store_share(&state, alice.did(), &vid, &[0x99; 32], &verifier, "code").unwrap();
+
+        // Hold the in-memory DB lock so all 20 concurrent requests race through reservation
+        // before any of them can finish state.db.read.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let state_for_db = Arc::clone(&state);
+        let db_holder = std::thread::spawn(move || {
+            let _guard = state_for_db.db.writer_lock();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        let eph_pk = RecoveryTransitKeypair::generate()
+            .unwrap()
+            .public_key_bytes();
+        let barrier = Arc::new(tokio::sync::Barrier::new(20));
+        let mut handles = Vec::with_capacity(20);
+        for _ in 0..20 {
+            let state = Arc::clone(&state);
+            let bearer = alice.bearer(SERVICE_DID, GET_RECOVERY_SHARE);
+            let barrier = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                let body = json!({
+                    "vdeviceId": AtBytes(vid.to_vec()),
+                    "fetchToken": AtBytes(bad_token.to_vec()),
+                    "recipientPublicKey": AtBytes(eph_pk.to_vec()),
+                });
+                let req = Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/xrpc/{GET_RECOVERY_SHARE}"))
+                    .header("authorization", bearer)
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                router(state).oneshot(req).await.unwrap().status()
+            }));
+        }
+
+        // Wait until the 5 allowed slots are reserved in-flight, then release the DB lock.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let in_flight = state
+                .limiter
+                .lock()
+                .unwrap()
+                .by_did
+                .get(alice.did())
+                .map_or(0, |w| w.in_flight);
+            if in_flight == MAX_BAD_ATTEMPTS {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected {MAX_BAD_ATTEMPTS} in-flight reservations, saw {in_flight}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        release_tx.send(()).unwrap();
+        db_holder.join().unwrap();
+
+        let mut not_found = 0u32;
+        let mut rate_limited = 0u32;
+        for h in handles {
+            match h.await.unwrap() {
+                StatusCode::NOT_FOUND => not_found += 1,
+                StatusCode::TOO_MANY_REQUESTS => rate_limited += 1,
+                other => panic!("unexpected status {other}"),
+            }
+        }
+        assert_eq!(not_found, MAX_BAD_ATTEMPTS);
+        assert_eq!(rate_limited, 20 - MAX_BAD_ATTEMPTS);
+
+        let window = state
+            .limiter
+            .lock()
+            .unwrap()
+            .by_did
+            .get(alice.did())
+            .cloned()
+            .expect("DID window should exist");
+        assert_eq!(window.in_flight, 0);
+        assert_eq!(window.failures, MAX_BAD_ATTEMPTS);
+        assert!(window.locked_until.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_invalid_get_requests_never_exceed_max_bad_attempts_per_ip() {
+        use axum::body::Body;
+        use axum::http::{Method, Request};
+        use tower::ServiceExt as _;
+
+        let callers: Vec<TestCaller> = (0..20usize)
+            .map(|i| {
+                let c = (b'a' + (i as u8)) as char;
+                TestCaller::new(&format!(
+                    "did:plc:ipbursttest{c}{c}{c}{c}{c}{c}{c}{c}{c}{c}{c}{c}{c}"
+                ))
+            })
+            .collect();
+        let caller_refs: Vec<&TestCaller> = callers.iter().collect();
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("concurrent-ip.db");
+        let state = RecoveryState::open(RecoveryConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: Some(db_path),
+            tombstone_path: dir.path().join("tombstones.log"),
+            ed_signing_seed: Zeroizing::new([0x11; 32]),
+            kem_secret: Zeroizing::new([0x22; 32]),
+            scrub_legacy_keys: false,
+            kek_id: "test-kek".to_owned(),
+            kek_bytes: Zeroizing::new(vec![0x5a; 32]),
+            max_bad_attempts: MAX_BAD_ATTEMPTS,
+            lockout_secs: DEFAULT_LOCKOUT_SECS,
+            rate_limiter_max_entries: DEFAULT_RATE_LIMITER_MAX_ENTRIES,
+            trusted_proxies: parse_trusted_proxies("127.0.0.1/32").unwrap(),
+            max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
+            max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            key_resolver: TestCaller::key_resolver(&caller_refs),
+        })
+        .unwrap();
+
+        let eph_pk = RecoveryTransitKeypair::generate()
+            .unwrap()
+            .public_key_bytes();
+        let peer_addr: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let barrier = Arc::new(tokio::sync::Barrier::new(20));
+        let mut handles = Vec::with_capacity(20);
+        for caller in &callers {
+            let state = Arc::clone(&state);
+            let bearer = caller.bearer(SERVICE_DID, GET_RECOVERY_SHARE);
+            let barrier = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                let body = json!({
+                    "vdeviceId": AtBytes(vec![0x55; 16]),
+                    "fetchToken": AtBytes(vec![0x01; 32]),
+                    "recipientPublicKey": AtBytes(eph_pk.to_vec()),
+                });
+                let mut req = Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/xrpc/{GET_RECOVERY_SHARE}"))
+                    .header("authorization", bearer)
+                    .header("x-forwarded-for", "203.0.113.77")
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                req.extensions_mut().insert(ConnectInfo(peer_addr));
+                router(state).oneshot(req).await.unwrap().status()
+            }));
+        }
+
+        let mut not_found = 0u32;
+        let mut rate_limited = 0u32;
+        for h in handles {
+            match h.await.unwrap() {
+                StatusCode::NOT_FOUND => not_found += 1,
+                StatusCode::TOO_MANY_REQUESTS => rate_limited += 1,
+                other => panic!("unexpected status {other}"),
+            }
+        }
+        assert_eq!(not_found, MAX_BAD_ATTEMPTS);
+        assert_eq!(rate_limited, 20 - MAX_BAD_ATTEMPTS);
+
+        let ip_window = state
+            .limiter
+            .lock()
+            .unwrap()
+            .by_ip
+            .get("203.0.113.77")
+            .cloned()
+            .expect("IP window should exist");
+        assert_eq!(ip_window.in_flight, 0);
+        assert_eq!(ip_window.failures, MAX_BAD_ATTEMPTS);
+        assert!(ip_window.locked_until.is_some());
+    }
+
+    #[tokio::test]
+    async fn valid_get_releases_reservation_and_clears_did_window_and_drop_refunds() {
+        let alice = TestCaller::new("did:plc:alicereservationtestaaaa");
+        let dir = tempfile::tempdir().unwrap();
+        let state = RecoveryState::open(RecoveryConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: None,
+            tombstone_path: dir.path().join("tombstones.log"),
+            ed_signing_seed: Zeroizing::new([0x11; 32]),
+            kem_secret: Zeroizing::new([0x22; 32]),
+            scrub_legacy_keys: false,
+            kek_id: "test-kek".to_owned(),
+            kek_bytes: Zeroizing::new(vec![0x5a; 32]),
+            max_bad_attempts: MAX_BAD_ATTEMPTS,
+            lockout_secs: DEFAULT_LOCKOUT_SECS,
+            rate_limiter_max_entries: DEFAULT_RATE_LIMITER_MAX_ENTRIES,
+            trusted_proxies: parse_trusted_proxies("127.0.0.1/32").unwrap(),
+            max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
+            max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        })
+        .unwrap();
+
+        // Dropping an active AttemptReservation refunds in_flight for both DID and IP.
+        {
+            let _guard = AttemptReservation::reserve(
+                Arc::clone(&state),
+                alice.did().to_owned(),
+                Some("203.0.113.88".to_owned()),
+            )
+            .unwrap();
+            let limiter = state.limiter.lock().unwrap();
+            assert_eq!(limiter.by_did.get(alice.did()).unwrap().in_flight, 1);
+            assert_eq!(limiter.by_ip.get("203.0.113.88").unwrap().in_flight, 1);
+        }
+        {
+            let limiter = state.limiter.lock().unwrap();
+            assert!(!limiter.by_did.contains_key(alice.did()));
+            assert!(!limiter.by_ip.contains_key("203.0.113.88"));
+        }
+
+        let server = RecoveryServer::serve_on("127.0.0.1:0", Arc::clone(&state))
+            .await
+            .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = server.base_url().to_owned();
+
+        let vid = [0x31u8; 16];
+        let good_token = [0x44u8; 32];
+        let bad_token = [0x01u8; 32];
+        assert_eq!(
+            put_share_http(&client, &base, &alice, vid, good_token)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+
+        let eph_pk = RecoveryTransitKeypair::generate()
+            .unwrap()
+            .public_key_bytes();
+        // Record 4 bad attempts (just under MAX_BAD_ATTEMPTS = 5).
+        for _ in 0..(MAX_BAD_ATTEMPTS - 1) {
+            let res = get_share_http(
+                &client,
+                &base,
+                &alice,
+                vid,
+                bad_token,
+                &eph_pk,
+                Some("203.0.113.89"),
+            )
+            .await;
+            assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        }
+        assert_eq!(
+            state
+                .limiter
+                .lock()
+                .unwrap()
+                .by_did
+                .get(alice.did())
+                .unwrap()
+                .failures,
+            MAX_BAD_ATTEMPTS - 1
+        );
+
+        // A valid request succeeds, releases its reservation, and clears Alice's DID failure window.
+        let ok = get_share_http(
+            &client,
+            &base,
+            &alice,
+            vid,
+            good_token,
+            &eph_pk,
+            Some("203.0.113.90"),
+        )
+        .await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        {
+            let limiter = state.limiter.lock().unwrap();
+            assert!(!limiter.by_did.contains_key(alice.did()));
+            assert!(!limiter.by_ip.contains_key("203.0.113.90"));
+        }
+
+        // Alice can now make another full window of attempts before DID lockout engages.
+        for _ in 0..MAX_BAD_ATTEMPTS {
+            let res = get_share_http(
+                &client,
+                &base,
+                &alice,
+                vid,
+                bad_token,
+                &eph_pk,
+                Some("203.0.113.91"),
+            )
+            .await;
+            assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        }
+        let locked = get_share_http(
+            &client,
+            &base,
+            &alice,
+            vid,
+            good_token,
+            &eph_pk,
+            Some("203.0.113.92"),
+        )
+        .await;
+        assert_eq!(locked.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_get_request_refunds_in_flight_reservation() {
+        use axum::body::Body;
+        use axum::http::{Method, Request};
+        use tower::ServiceExt as _;
+
+        let alice = TestCaller::new("did:plc:alicecanceltestaaaaaaaaa");
+        let dir = tempfile::tempdir().unwrap();
+        let state = RecoveryState::open(RecoveryConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: None,
+            tombstone_path: dir.path().join("tombstones.log"),
+            ed_signing_seed: Zeroizing::new([0x11; 32]),
+            kem_secret: Zeroizing::new([0x22; 32]),
+            scrub_legacy_keys: false,
+            kek_id: "test-kek".to_owned(),
+            kek_bytes: Zeroizing::new(vec![0x5a; 32]),
+            max_bad_attempts: MAX_BAD_ATTEMPTS,
+            lockout_secs: DEFAULT_LOCKOUT_SECS,
+            rate_limiter_max_entries: DEFAULT_RATE_LIMITER_MAX_ENTRIES,
+            trusted_proxies: parse_trusted_proxies("127.0.0.1/32").unwrap(),
+            max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
+            max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        })
+        .unwrap();
+
+        // Hold the in-memory DB lock so the request parks at state.db.read after reserving.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let state_for_db = Arc::clone(&state);
+        let db_holder = std::thread::spawn(move || {
+            let _guard = state_for_db.db.writer_lock();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        let eph_pk = RecoveryTransitKeypair::generate()
+            .unwrap()
+            .public_key_bytes();
+        let peer_addr: SocketAddr = "127.0.0.1:41000".parse().unwrap();
+        let body = json!({
+            "vdeviceId": AtBytes(vec![0x11; 16]),
+            "fetchToken": AtBytes(vec![0x01; 32]),
+            "recipientPublicKey": AtBytes(eph_pk.to_vec()),
+        });
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/xrpc/{GET_RECOVERY_SHARE}"))
+            .header(
+                "authorization",
+                alice.bearer(SERVICE_DID, GET_RECOVERY_SHARE),
+            )
+            .header("x-forwarded-for", "203.0.113.55")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(peer_addr));
+
+        let state_for_req = Arc::clone(&state);
+        let handle = tokio::spawn(async move { router(state_for_req).oneshot(req).await });
+
+        // Wait until the reservation is active in-flight for both DID and IP.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let (did_in_flight, ip_in_flight) = {
+                let limiter = state.limiter.lock().unwrap();
+                (
+                    limiter.by_did.get(alice.did()).map_or(0, |w| w.in_flight),
+                    limiter.by_ip.get("203.0.113.55").map_or(0, |w| w.in_flight),
+                )
+            };
+            if did_in_flight == 1 && ip_in_flight == 1 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected active reservation before cancellation, saw did={did_in_flight} ip={ip_in_flight}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Cancel the in-flight request while it is still awaiting state.db.read.
+        handle.abort();
+        let _ = handle.await;
+
+        // Release the DB lock and verify AttemptReservation's Drop guard refunded both slots.
+        release_tx.send(()).unwrap();
+        db_holder.join().unwrap();
+
+        let limiter = state.limiter.lock().unwrap();
+        assert!(!limiter.by_did.contains_key(alice.did()));
+        assert!(!limiter.by_ip.contains_key("203.0.113.55"));
     }
 
     #[test]
