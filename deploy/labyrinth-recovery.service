@@ -1,0 +1,64 @@
+# Labyrinth recovery (#labyrinth_recovery)
+#
+# Installation, keys, backups and rollback: deploy/README.md
+# IMAGE and RUN_AS belong to one server. Set them in a drop-in, never here.
+
+[Unit]
+Description=Labyrinth recovery (#labyrinth_recovery)
+Documentation=https://github.com/joshlacal/labyrinth/blob/main/deploy/README.md
+Wants=network-online.target
+Requires=docker.service
+After=docker.service network-online.target
+
+[Service]
+Type=exec
+Environment=IMAGE=
+Environment=RUN_AS=
+Environment=LABYRINTH_RECOVERY_BIND=0.0.0.0:8082
+Environment=LABYRINTH_RECOVERY_DID=did:web:recovery.catbird.blue
+Environment=LABYRINTH_RECOVERY_DB=/data/recovery.db
+Environment=LABYRINTH_RECOVERY_TOMBSTONE_FILE=/journal/tombstones.log
+Environment=LABYRINTH_RECOVERY_SIGNING_KEY_FILE=/keys/signing.key
+Environment=LABYRINTH_RECOVERY_KEM_KEY_FILE=/keys/kem.key
+Environment=LABYRINTH_RECOVERY_SHARE_KEK_FILE=/keys/share.kek
+Environment=LABYRINTH_RECOVERY_SHARE_KEK_ID=kek-1
+Environment=LABYRINTH_RECOVERY_TRUSTED_PROXIES=172.30.82.1
+# Run the image that was reviewed, not whatever a tag points at today.
+ExecStartPre=/bin/sh -c 'printf "%%s" "$$IMAGE" | grep -Eq "@sha256:[0-9a-f]{64}$$" || { echo "IMAGE must end in @sha256:<digest>" >&2; exit 1; }'
+ExecStartPre=/bin/sh -c 'printf "%%s" "$$RUN_AS" | grep -Eq "^[1-9][0-9]*:[1-9][0-9]*$$" || { echo "RUN_AS must be a numeric uid:gid other than root" >&2; exit 1; }'
+ExecStartPre=/bin/sh -c 'docker image inspect "$$IMAGE" >/dev/null 2>&1 || exec docker pull --quiet "$$IMAGE"'
+ExecStartPre=/bin/sh -c 'docker network inspect labyrinth-recovery >/dev/null 2>&1 || exec docker network create --subnet 172.30.82.0/29 --gateway 172.30.82.1 labyrinth-recovery'
+ExecStartPre=-/bin/sh -c 'docker rm --force labyrinth-recovery >/dev/null 2>&1'
+ExecStart=/usr/bin/docker run --rm --name labyrinth-recovery \
+  --user ${RUN_AS} \
+  --read-only \
+  --tmpfs /tmp:size=16m \
+  --cap-drop ALL \
+  --security-opt no-new-privileges \
+  --pids-limit 256 \
+  --memory 512m \
+  --log-driver none \
+  --network labyrinth-recovery \
+  --publish 127.0.0.1:8082:8082 \
+  --mount type=bind,source=/var/lib/labyrinth-recovery/db,target=/data \
+  --mount type=bind,source=/var/lib/labyrinth-recovery/journal,target=/journal \
+  --mount type=bind,source=/etc/labyrinth-recovery/keys,target=/keys,readonly \
+  --env LABYRINTH_RECOVERY_BIND \
+  --env LABYRINTH_RECOVERY_DID \
+  --env LABYRINTH_RECOVERY_DB \
+  --env LABYRINTH_RECOVERY_TOMBSTONE_FILE \
+  --env LABYRINTH_RECOVERY_SIGNING_KEY_FILE \
+  --env LABYRINTH_RECOVERY_KEM_KEY_FILE \
+  --env LABYRINTH_RECOVERY_SHARE_KEK_FILE \
+  --env LABYRINTH_RECOVERY_SHARE_KEK_ID \
+  --env LABYRINTH_RECOVERY_TRUSTED_PROXIES \
+  ${IMAGE}
+ExecStartPost=/usr/bin/curl --fail --silent --show-error --output /dev/null --max-time 5 --retry 30 --retry-delay 1 --retry-all-errors http://127.0.0.1:8082/health
+ExecStop=/usr/bin/docker stop --time 20 labyrinth-recovery
+Restart=always
+RestartSec=5
+TimeoutStartSec=300
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

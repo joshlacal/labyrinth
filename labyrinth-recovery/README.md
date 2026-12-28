@@ -27,6 +27,7 @@ See [Caller authentication](../README.md#caller-authentication) for what this do
 | Route | Method | Caller | Purpose |
 |---|---|---|---|
 | `/.well-known/did.json` | `GET` | Public | Publishes `{serviceDid}`, `#labyrinth-recovery-1` verification method, and `#labyrinth_recovery` service endpoint |
+| `/health` | `GET` | Public | `200 {"status":"ok"}` when the database can be read, otherwise `503 {"status":"unavailable"}` |
 | `/xrpc/blue.catbird.partridge.getRecoveryShareCapabilities` | `GET` | Public | Reports active hybrid-PQ transit suite (`RECOVERY_SHARE_PQ_SUITE`), transit protocol version, and key IDs |
 | `/xrpc/blue.catbird.partridge.putRecoveryShare` | `POST` | Account token | Stores a KEK-encrypted 32-byte share and `fetchVerifier`, rejecting tombstoned `(did, vdeviceId)` pairs with `409 RecoveryShareConflict` |
 | `/xrpc/blue.catbird.partridge.getRecoveryShare` | `POST` | Account token | Enforces rate limits, checks `fetchVerifier` in constant time, and returns the share sealed under hybrid-PQ `X25519 + ML-KEM-768` |
@@ -44,7 +45,8 @@ See [Caller authentication](../README.md#caller-authentication) for what this do
 - `LABYRINTH_RECOVERY_PUBLIC_ENDPOINT` (optional): explicit `https://` override for the DID document `serviceEndpoint`. Non-HTTPS values are rejected at startup.
 - `LABYRINTH_RECOVERY_SIGNING_KEY_FILE` and `LABYRINTH_RECOVERY_KEM_KEY_FILE`: paths to regular files with `0600` permissions on Unix containing the 32-byte Ed25519 signing seed and X25519 KEM static secret (raw 32 bytes or 64 hex chars). Private keys are never written to SQLite.
 - `LABYRINTH_RECOVERY_SHARE_KEK_FILE` and `LABYRINTH_RECOVERY_SHARE_KEK_ID`: 32-byte share-encryption KEK file (`0600` enforced on Unix) and key identifier.
-- `LABYRINTH_RECOVERY_DB` (optional): SQLite database path. Newly created files use `0600` permissions on Unix; existing files permitting group or world access fail startup.
+- `LABYRINTH_RECOVERY_DB` (required): SQLite database path. The service refuses to start without it, so a missing setting cannot leave it running on a database that disappears at the next restart. Use `:memory:` for a throwaway run. Newly created files use `0600` permissions on Unix; existing files permitting group or world access fail startup.
+- `LABYRINTH_RECOVERY_TOMBSTONE_FILE` (default `./labyrinth-recovery-tombstones.log`): the deletion journal. Startup fails when the database holds shares and this file is missing or empty, because shares deleted since the database copy was made would return. Restore the newest journal instead of starting without one.
 - `LABYRINTH_RECOVERY_TRUSTED_PROXIES` (optional): comma-separated IP addresses or CIDRs of reverse proxies permitted to supply `X-Forwarded-For` for per-IP rate limiting on `getRecoveryShare`.
 - **Legacy key migration (`LABYRINTH_RECOVERY_SCRUB_LEGACY_KEYS=1`):** Startup fails closed if an existing SQLite database contains plaintext rows in the legacy `recovery_config` table. Export the Ed25519 and X25519 keys to `0600` key files, then restart once with `LABYRINTH_RECOVERY_SCRUB_LEGACY_KEYS=1` to delete and drop `recovery_config`, run `VACUUM`, and truncate the WAL.
 
@@ -69,6 +71,10 @@ Deployments that leave `LABYRINTH_RECOVERY_TRUSTED_PROXIES` unset or empty are u
    - Verify whether any health checks, smoke tests, or internal callers invoke `getRecoveryShare` through a trusted proxy without an untrusted client IP in `X-Forwarded-For`; those calls will receive `400 InvalidRequest` after upgrading unless they pass a valid untrusted forwarded IP or connect over a non-trusted path.
 5. **Run a staging smoke check (optional):**
    - Against a staging instance configured with the same `LABYRINTH_RECOVERY_TRUSTED_PROXIES` value, send a proxied `POST /xrpc/blue.catbird.partridge.getRecoveryShare` request and confirm it passes header validation (returning `200`/`404` based on token validity rather than `400 InvalidRequest`), while a request from a trusted proxy with no `X-Forwarded-For` or only trusted proxy IPs returns `400 InvalidRequest`.
+
+## Running It
+
+The service finishes open requests and exits cleanly on `SIGTERM` and Ctrl-C. [`deploy/`](../deploy/README.md) has the systemd unit and the steps to install, back up, restore and update it.
 
 ## Embedding & Testing
 

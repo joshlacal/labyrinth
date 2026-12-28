@@ -473,6 +473,37 @@ fn prepare_sqlite_file(path: &Path) -> Result<()> {
     }
 }
 
+/// Refuse to start on a database that holds shares when the tombstone journal is missing or empty.
+///
+/// The service writes the journal before its first share, so this state means that a restore left
+/// the journal behind. A new, empty journal would bring back shares that people deleted.
+fn refuse_shares_without_journal(db_path: &Path, tombstone_path: &Path) -> Result<()> {
+    match std::fs::metadata(tombstone_path) {
+        Ok(metadata) if metadata.len() > 0 => return Ok(()),
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(RecoveryError::Io(err)),
+    }
+    let conn = Connection::open(db_path)?;
+    let has_table: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'recovery_shares')",
+        [],
+        |row| row.get(0),
+    )?;
+    let has_shares = has_table
+        && conn.query_row("SELECT EXISTS (SELECT 1 FROM recovery_shares)", [], |row| {
+            row.get(0)
+        })?;
+    if has_shares {
+        return Err(RecoveryError::Config(format!(
+            "the database holds recovery shares but the tombstone journal {} is missing or empty; \
+             restore the newest journal first, because without it deleted shares would return",
+            tombstone_path.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Load a 32-byte private key from an operator-managed `0600` file (raw 32 bytes or 64-char hex).
 pub fn load_key_file(path: &Path, label: &str) -> Result<Zeroizing<[u8; 32]>> {
     validate_private_file_permissions(path, label)?;
@@ -832,8 +863,9 @@ impl TombstoneJournal {
             deleted_at
         );
         let mac = Self::compute_mac(&self.mac_key, &body);
-        writeln!(self.file, "{body}|{mac}")?;
-        self.file.flush()?;
+        // One write per line, so a copy taken while the service runs does not
+        // catch half of an entry.
+        self.file.write_all(format!("{body}|{mac}\n").as_bytes())?;
         self.file.sync_all()?;
         self.entries.insert(key, deleted_at.to_owned());
         *self.counts_by_did.entry(did.to_owned()).or_insert(0) += 1;
@@ -1073,13 +1105,14 @@ impl RecoveryState {
             resolve_service_endpoint(&service_did, service_endpoint.as_deref())?;
         let crypto = RecoveryCrypto::new(kek_id, kek_bytes.to_vec())?;
         drop(kek_bytes);
-        let journal = TombstoneJournal::open(&tombstone_path, crypto.journal_key())?;
 
         if let Some(path) = db_path.as_deref()
             && path != Path::new(":memory:")
         {
             prepare_sqlite_file(path)?;
+            refuse_shares_without_journal(path, &tombstone_path)?;
         }
+        let journal = TombstoneJournal::open(&tombstone_path, crypto.journal_key())?;
 
         let db = db::DbPool::open(db_path.as_deref(), |conn| {
             let legacy_table_exists: bool = conn.query_row(
@@ -1387,6 +1420,7 @@ impl Drop for RecoveryServer {
 
 pub fn router(state: Arc<RecoveryState>) -> Router {
     Router::new()
+        .route("/health", get(health))
         .route("/.well-known/did.json", get(well_known_did))
         .route(
             "/xrpc/blue.catbird.partridge.getRecoveryShareCapabilities",
@@ -1479,6 +1513,33 @@ fn client_ip(
         return Ok(None);
     }
     Ok(Some(peer_ip.to_string()))
+}
+
+/// `GET /health`: 200 while stored data can be read, 503 otherwise.
+///
+/// The probe reads a table, because SQLite answers a bare `SELECT 1` without touching the file.
+async fn health(State(state): State<Arc<RecoveryState>>) -> Response {
+    let probe = state
+        .db
+        .read(|conn| {
+            Ok(
+                conn.query_row("SELECT EXISTS (SELECT 1 FROM recovery_shares)", [], |row| {
+                    row.get::<_, bool>(0)
+                })?,
+            )
+        })
+        .await;
+    match probe {
+        Ok(_) => Json(json!({ "status": "ok" })).into_response(),
+        Err(error) => {
+            tracing::error!(%error, "health check failed");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "status": "unavailable" })),
+            )
+                .into_response()
+        }
+    }
 }
 
 async fn well_known_did(State(state): State<Arc<RecoveryState>>) -> Json<Value> {
@@ -3947,5 +4008,59 @@ mod tests {
         req.extensions_mut().insert(ConnectInfo(peer_addr));
         let res = router(Arc::clone(&state)).oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[test]
+    fn shares_without_a_tombstone_journal_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("recovery.db");
+        let journal = dir.path().join("tombstones.log");
+        let open = |tombstone_path: &Path| {
+            RecoveryState::open(RecoveryConfig {
+                service_did: SERVICE_DID.to_owned(),
+                service_endpoint: None,
+                db_path: Some(db_path.clone()),
+                tombstone_path: tombstone_path.to_path_buf(),
+                ed_signing_seed: Zeroizing::new([0x55; 32]),
+                kem_secret: Zeroizing::new([0x66; 32]),
+                scrub_legacy_keys: false,
+                kek_id: "test-kek".to_owned(),
+                kek_bytes: Zeroizing::new(vec![0x5a; 32]),
+                max_bad_attempts: MAX_BAD_ATTEMPTS,
+                lockout_secs: DEFAULT_LOCKOUT_SECS,
+                rate_limiter_max_entries: DEFAULT_RATE_LIMITER_MAX_ENTRIES,
+                trusted_proxies: Vec::new(),
+                max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
+                max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+                key_resolver: TestCaller::key_resolver(&[]),
+            })
+        };
+
+        drop(open(&journal).unwrap());
+        let missing = dir.path().join("missing.log");
+        drop(open(&missing).expect("a database with no shares needs no earlier journal"));
+        std::fs::remove_file(&missing).unwrap();
+
+        Connection::open(&db_path)
+            .unwrap()
+            .execute(
+                "INSERT INTO recovery_shares
+                    (did, vdevice_id, mechanism, fetch_verifier, kek_key_id, nonce,
+                     encrypted_share, created_at)
+                 VALUES (?1, ?2, 'code', x'00', 'test-kek', x'00', x'00', '2026-01-01T00:00:00Z')",
+                params![ALICE_DID, [7u8; 16].as_slice()],
+            )
+            .unwrap();
+
+        // Twice: a refused start must not leave a journal behind that lets the next one through.
+        for _ in 0..2 {
+            let error = open(&missing).err().expect("missing journal must refuse");
+            assert!(error.to_string().contains("tombstone journal"), "{error}");
+            assert!(!missing.exists());
+        }
+        let empty = dir.path().join("empty.log");
+        File::create(&empty).unwrap();
+        assert!(open(&empty).is_err());
+        assert!(open(&journal).is_ok());
     }
 }
