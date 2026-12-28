@@ -1675,10 +1675,13 @@ fn is_trusted_proxy(ip: IpAddr, trusted_proxies: &[IpCidr]) -> bool {
 /// Resolves the rate-limiting client IP for a request.
 ///
 /// - Inspects `X-Forwarded-For` ONLY when the peer `SocketAddr` belongs to `trusted_proxies`,
-///   picking the right-most untrusted hop.
-/// - Returns `None` (skipping per-IP lockout while retaining per-DID lockout) when:
-///   - `peer` is absent (in-process router tests),
-///   - `peer` is a trusted proxy and no valid untrusted forwarded IP exists, or
+///   walking headers and comma-separated hops from right to left and returning the rightmost
+///   valid untrusted IP.
+/// - Returns `400 InvalidRequest` when `peer` is a trusted proxy and either a rightmost hop is
+///   malformed/non-UTF-8 or no valid untrusted IP is present (never falling back to the trusted
+///   proxy peer IP or silently disabling per-IP limiting).
+/// - Returns `Ok(None)` (skipping per-IP lockout while retaining per-DID lockout) when:
+///   - `peer` is absent (in-process router tests), or
 ///   - `peer` is a loopback address outside `trusted_proxies`.
 /// - For non-loopback peers outside `trusted_proxies`, ignores `X-Forwarded-For` and
 ///   returns the peer's canonical IP.
@@ -1686,37 +1689,39 @@ fn client_ip(
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: &HeaderMap,
     trusted_proxies: &[IpCidr],
-) -> Option<String> {
-    let Extension(ConnectInfo(addr)) = peer?;
+) -> Result<Option<String>> {
+    let Some(Extension(ConnectInfo(addr))) = peer else {
+        return Ok(None);
+    };
     let peer_ip = addr.ip().to_canonical();
     if is_trusted_proxy(peer_ip, trusted_proxies) {
-        let mut hops = Vec::new();
-        for header_val in headers.get_all("x-forwarded-for") {
-            let Ok(raw) = header_val.to_str() else {
-                return None;
-            };
-            for part in raw.split(',') {
-                let trimmed = part.trim();
-                if !trimmed.is_empty() {
-                    hops.push(trimmed);
+        let header_values: Vec<&HeaderValue> = headers.get_all("x-forwarded-for").iter().collect();
+        for header_val in header_values.into_iter().rev() {
+            for raw_hop in header_val.as_bytes().rsplit(|&b| b == b',') {
+                let trimmed = raw_hop.trim_ascii();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(hop_str) = std::str::from_utf8(trimmed) else {
+                    return Err(RecoveryError::invalid("malformed X-Forwarded-For header"));
+                };
+                let Ok(hop_ip) = hop_str.parse::<IpAddr>() else {
+                    return Err(RecoveryError::invalid("malformed X-Forwarded-For header"));
+                };
+                let canonical = hop_ip.to_canonical();
+                if !is_trusted_proxy(canonical, trusted_proxies) {
+                    return Ok(Some(canonical.to_string()));
                 }
             }
         }
-        for hop in hops.into_iter().rev() {
-            let Ok(hop_ip) = hop.parse::<IpAddr>() else {
-                return None;
-            };
-            let canonical = hop_ip.to_canonical();
-            if !is_trusted_proxy(canonical, trusted_proxies) {
-                return Some(canonical.to_string());
-            }
-        }
-        return None;
+        return Err(RecoveryError::invalid(
+            "missing untrusted client IP in X-Forwarded-For header",
+        ));
     }
     if peer_ip.is_loopback() {
-        return None;
+        return Ok(None);
     }
-    Some(peer_ip.to_string())
+    Ok(Some(peer_ip.to_string()))
 }
 
 /// `GET /health`: 200 while stored data can be read, 503 otherwise.
@@ -2052,7 +2057,7 @@ async fn get_recovery_share(
         return Err(RecoveryError::invalid("purpose must be restore or verify"));
     }
 
-    let ip = client_ip(peer, &headers, &state.trusted_proxies);
+    let ip = client_ip(peer, &headers, &state.trusted_proxies)?;
     let reservation = AttemptReservation::reserve(Arc::clone(&state), did.clone(), ip)?;
 
     {
@@ -3413,20 +3418,26 @@ mod tests {
         let peer_of =
             |addr: &str| Some(Extension(ConnectInfo(addr.parse::<SocketAddr>().unwrap())));
 
-        // No peer -> None.
-        assert_eq!(client_ip(None, &HeaderMap::new(), &trusted), None);
+        // No peer -> Ok(None).
+        assert_eq!(client_ip(None, &HeaderMap::new(), &trusted).unwrap(), None);
 
         // Untrusted non-loopback peer ignores spoofed X-Forwarded-For.
         let mut spoofed = HeaderMap::new();
         spoofed.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.99"));
         assert_eq!(
-            client_ip(peer_of("198.51.100.7:12345"), &spoofed, &trusted),
+            client_ip(peer_of("198.51.100.7:12345"), &spoofed, &trusted).unwrap(),
             Some("198.51.100.7".to_owned())
         );
 
-        // Loopback peer when trusted_proxies is empty -> None (skips per-IP lockout).
-        assert_eq!(client_ip(peer_of("127.0.0.1:12345"), &spoofed, &[]), None);
-        assert_eq!(client_ip(peer_of("[::1]:12345"), &spoofed, &[]), None);
+        // Loopback peer when trusted_proxies is empty -> Ok(None) (skips per-IP lockout).
+        assert_eq!(
+            client_ip(peer_of("127.0.0.1:12345"), &spoofed, &[]).unwrap(),
+            None
+        );
+        assert_eq!(
+            client_ip(peer_of("[::1]:12345"), &spoofed, &[]).unwrap(),
+            None
+        );
 
         // Trusted proxy with multi-hop XFF picks right-most untrusted hop.
         let mut multi = HeaderMap::new();
@@ -3435,7 +3446,7 @@ mod tests {
             HeaderValue::from_static("198.51.100.1, 203.0.113.5, 10.0.0.2"),
         );
         assert_eq!(
-            client_ip(peer_of("127.0.0.1:5000"), &multi, &trusted),
+            client_ip(peer_of("127.0.0.1:5000"), &multi, &trusted).unwrap(),
             Some("203.0.113.5".to_owned())
         );
 
@@ -3447,44 +3458,90 @@ mod tests {
             HeaderValue::from_static("203.0.113.8, 10.1.2.3"),
         );
         assert_eq!(
-            client_ip(peer_of("127.0.0.1:5000"), &multi_hdr, &trusted),
+            client_ip(peer_of("127.0.0.1:5000"), &multi_hdr, &trusted).unwrap(),
             Some("203.0.113.8".to_owned())
         );
 
-        // Trusted proxy with garbage on the left still picks valid right-most hop.
+        // Trusted proxy with garbage or non-UTF-8 on the left still picks valid right-most hop.
         let mut left_garbage = HeaderMap::new();
         left_garbage.insert(
             "x-forwarded-for",
             HeaderValue::from_static("garbage, 203.0.113.42"),
         );
         assert_eq!(
-            client_ip(peer_of("127.0.0.1:5000"), &left_garbage, &trusted),
+            client_ip(peer_of("127.0.0.1:5000"), &left_garbage, &trusted).unwrap(),
             Some("203.0.113.42".to_owned())
         );
 
-        // Trusted proxy with malformed right-most hop, missing XFF, or all-trusted hops -> None.
+        let mut left_non_utf8_separate = HeaderMap::new();
+        left_non_utf8_separate.append(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(&[0xff, 0xfe]).unwrap(),
+        );
+        left_non_utf8_separate.append(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.43, 10.0.0.9"),
+        );
+        assert_eq!(
+            client_ip(peer_of("127.0.0.1:5000"), &left_non_utf8_separate, &trusted).unwrap(),
+            Some("203.0.113.43".to_owned())
+        );
+
+        let mut left_non_utf8_combined = HeaderMap::new();
+        left_non_utf8_combined.insert(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(b"\xff\xfe, 203.0.113.44, 10.0.0.9").unwrap(),
+        );
+        assert_eq!(
+            client_ip(peer_of("127.0.0.1:5000"), &left_non_utf8_combined, &trusted).unwrap(),
+            Some("203.0.113.44".to_owned())
+        );
+
+        // Trusted proxy with malformed right-most hop, missing XFF, or all-trusted hops -> 400 InvalidRequest.
+        let assert_invalid = |res: Result<Option<String>>| {
+            assert!(
+                matches!(
+                    res,
+                    Err(RecoveryError::Api {
+                        status: StatusCode::BAD_REQUEST,
+                        code: "InvalidRequest",
+                        ..
+                    })
+                ),
+                "expected 400 InvalidRequest, got {res:?}"
+            );
+        };
         let mut right_garbage = HeaderMap::new();
         right_garbage.insert(
             "x-forwarded-for",
             HeaderValue::from_static("203.0.113.42, not-an-ip"),
         );
-        assert_eq!(
-            client_ip(peer_of("127.0.0.1:5000"), &right_garbage, &trusted),
-            None
+        assert_invalid(client_ip(
+            peer_of("127.0.0.1:5000"),
+            &right_garbage,
+            &trusted,
+        ));
+        let mut right_non_utf8 = HeaderMap::new();
+        right_non_utf8.insert(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(b"203.0.113.42, \xff\xfe").unwrap(),
         );
-        assert_eq!(
-            client_ip(peer_of("127.0.0.1:5000"), &HeaderMap::new(), &trusted),
-            None
-        );
+        assert_invalid(client_ip(
+            peer_of("127.0.0.1:5000"),
+            &right_non_utf8,
+            &trusted,
+        ));
+        assert_invalid(client_ip(
+            peer_of("127.0.0.1:5000"),
+            &HeaderMap::new(),
+            &trusted,
+        ));
         let mut all_trusted = HeaderMap::new();
         all_trusted.insert(
             "x-forwarded-for",
             HeaderValue::from_static("10.0.0.1, 127.0.0.1"),
         );
-        assert_eq!(
-            client_ip(peer_of("127.0.0.1:5000"), &all_trusted, &trusted),
-            None
-        );
+        assert_invalid(client_ip(peer_of("127.0.0.1:5000"), &all_trusted, &trusted));
     }
 
     #[test]
@@ -3723,7 +3780,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn trusted_proxy_without_forwarded_ip_locks_out_only_attacking_did() {
+    async fn trusted_proxy_without_valid_forwarded_ip_returns_400_and_never_limits_proxy_ip() {
         let alice = TestCaller::new("did:plc:alicenoxfftestaaaaaaaaaa");
         let bob = TestCaller::new("did:plc:bobnoxfftestbbbbbbbbbbbb");
         let dir = tempfile::tempdir().unwrap();
@@ -3746,7 +3803,7 @@ mod tests {
             key_resolver: TestCaller::key_resolver(&[&alice, &bob]),
         })
         .unwrap();
-        let server = RecoveryServer::serve_on("127.0.0.1:0", state)
+        let server = RecoveryServer::serve_on("127.0.0.1:0", Arc::clone(&state))
             .await
             .unwrap();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -3772,22 +3829,36 @@ mod tests {
         let eph_pk = RecoveryTransitKeypair::generate()
             .unwrap()
             .public_key_bytes();
-        for _ in 0..MAX_BAD_ATTEMPTS {
-            let res = get_share_http(&client, &base, &alice, vid_a, bad_token, &eph_pk, None).await;
-            assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        // Missing XFF and malformed rightmost hop both return 400 InvalidRequest.
+        for xff in [None, Some("203.0.113.10, not-an-ip"), Some("127.0.0.1")] {
+            let res = get_share_http(&client, &base, &alice, vid_a, bad_token, &eph_pk, xff).await;
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+            let body: Value = res.json().await.unwrap();
+            assert_eq!(body["error"], "InvalidRequest");
         }
 
-        // Alice is locked out by DID, while Bob is unaffected despite coming via the same trusted proxy without XFF.
-        assert_eq!(
-            get_share_http(&client, &base, &alice, vid_a, good_token, &eph_pk, None)
-                .await
-                .status(),
-            StatusCode::TOO_MANY_REQUESTS
+        // Neither the trusted proxy IP nor Alice's DID was penalized by the rejected requests,
+        // and Bob with a valid forwarded IP still succeeds.
+        assert!(
+            !state
+                .limiter
+                .lock()
+                .unwrap()
+                .by_ip
+                .contains_key("127.0.0.1")
         );
         assert_eq!(
-            get_share_http(&client, &base, &bob, vid_b, good_token, &eph_pk, None)
-                .await
-                .status(),
+            get_share_http(
+                &client,
+                &base,
+                &bob,
+                vid_b,
+                good_token,
+                &eph_pk,
+                Some("203.0.113.20"),
+            )
+            .await
+            .status(),
             StatusCode::OK
         );
 
@@ -4670,6 +4741,86 @@ mod tests {
         let limiter = state.limiter.lock().unwrap();
         assert!(!limiter.by_did.contains_key(alice.did()));
         assert!(!limiter.by_ip.contains_key("203.0.113.55"));
+    }
+
+    #[tokio::test]
+    async fn non_utf8_left_xff_header_still_rate_limits_true_client_ip() {
+        use axum::body::Body;
+        use axum::http::{Method, Request};
+        use tower::ServiceExt as _;
+
+        let alice = TestCaller::new("did:plc:alicenonutfaaaaaaaaaaaaa");
+        let bob = TestCaller::new("did:plc:bobnonutfbbbbbbbbbbbbbbb");
+        let dir = tempfile::tempdir().unwrap();
+        let state = RecoveryState::open(RecoveryConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: None,
+            tombstone_path: dir.path().join("tombstones.log"),
+            ed_signing_seed: Zeroizing::new([0x11; 32]),
+            kem_secret: Zeroizing::new([0x22; 32]),
+            scrub_legacy_keys: false,
+            kek_id: "test-kek".to_owned(),
+            kek_bytes: Zeroizing::new(vec![0x5a; 32]),
+            max_bad_attempts: MAX_BAD_ATTEMPTS,
+            lockout_secs: DEFAULT_LOCKOUT_SECS,
+            rate_limiter_max_entries: DEFAULT_RATE_LIMITER_MAX_ENTRIES,
+            trusted_proxies: parse_trusted_proxies("127.0.0.1/32, 10.0.0.0/8").unwrap(),
+            max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
+            max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            key_resolver: TestCaller::key_resolver(&[&alice, &bob]),
+        })
+        .unwrap();
+
+        let peer_addr: SocketAddr = "127.0.0.1:41000".parse().unwrap();
+        let eph_pk = RecoveryTransitKeypair::generate()
+            .unwrap()
+            .public_key_bytes();
+
+        for _ in 0..MAX_BAD_ATTEMPTS {
+            let body = json!({
+                "vdeviceId": AtBytes(vec![0x11; 16]),
+                "fetchToken": AtBytes(vec![0x01; 32]),
+                "recipientPublicKey": AtBytes(eph_pk.to_vec()),
+            });
+            let mut req = Request::builder()
+                .method(Method::POST)
+                .uri(format!("/xrpc/{GET_RECOVERY_SHARE}"))
+                .header(
+                    "authorization",
+                    alice.bearer(SERVICE_DID, GET_RECOVERY_SHARE),
+                )
+                .header(
+                    "x-forwarded-for",
+                    HeaderValue::from_bytes(&[0xff, 0xfe]).unwrap(),
+                )
+                .header("x-forwarded-for", "203.0.113.55, 10.0.0.5")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(peer_addr));
+            let res = router(Arc::clone(&state)).oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        }
+
+        // Bob arriving from the same true client IP (with garbage on the left) is locked out by IP.
+        let body = json!({
+            "vdeviceId": AtBytes(vec![0x22; 16]),
+            "fetchToken": AtBytes(vec![0x44; 32]),
+            "recipientPublicKey": AtBytes(eph_pk.to_vec()),
+        });
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/xrpc/{GET_RECOVERY_SHARE}"))
+            .header("authorization", bob.bearer(SERVICE_DID, GET_RECOVERY_SHARE))
+            .header(
+                "x-forwarded-for",
+                HeaderValue::from_bytes(b"\xff\xfe, 203.0.113.55, 10.0.0.5").unwrap(),
+            )
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(peer_addr));
+        let res = router(Arc::clone(&state)).oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 
     #[test]
