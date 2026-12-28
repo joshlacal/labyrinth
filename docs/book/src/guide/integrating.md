@@ -91,7 +91,7 @@ For each outgoing MLS application message:
 
 | Call | When |
 |---|---|
-| `create_recovery_code(mechanism)` | Show the user a recovery code |
+| `create_recovery_code(mechanism)` | Show the user a recovery code (share-backed `Mechanism::Code` advances the epoch `E -> E + 1`; derive the next empty epoch slot from `latest_epoch()`) |
 | `create_passkey_recovery(...)` | Store the code under a passkey's PRF output |
 | `restore_with_recovery_code(...)`, `restore_with_recovery_code_shared(...)` | Restore on a device with no state; the `_shared` form takes the server-held share for version-3 codes |
 | `restore_with_passkey(...)` | Restore with a passkey |

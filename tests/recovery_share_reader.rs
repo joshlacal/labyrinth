@@ -41,7 +41,12 @@ fn v3_minting_requires_share_store_and_verifies_readback() {
     assert!(store.contains(&v3_setup.vdevice_id));
     assert_eq!(
         store.log(),
-        vec![Op::Put(v3_setup.vdevice_id), Op::Get(v3_setup.vdevice_id)]
+        // Read back after the upload, and again once the bundle is committed.
+        vec![
+            Op::Put(v3_setup.vdevice_id),
+            Op::Get(v3_setup.vdevice_id),
+            Op::Get(v3_setup.vdevice_id)
+        ]
     );
 
     // A lying server that acknowledges put_share without storing it fails closed.
@@ -60,7 +65,7 @@ fn v3_minting_requires_share_store_and_verifies_readback() {
         Some(RecoveryShares::read_write(store.boxed())),
     ))
     .unwrap();
-    assert_eq!(restored.latest_epoch(), 1);
+    assert_eq!(restored.latest_epoch(), 2);
 
     // Revoking a physical device (D-8) deletes existing v3 shares and mints a
     // new v3 replacement code + share.
@@ -118,7 +123,7 @@ fn v3_minting_requires_share_store_and_verifies_readback() {
         Some(RecoveryShares::read_write(store.boxed())),
     ))
     .unwrap();
-    assert_eq!(rekeyed_device.latest_epoch(), 3);
+    assert_eq!(rekeyed_device.latest_epoch(), 4);
 }
 
 #[test]
@@ -329,4 +334,33 @@ fn removing_a_method_deletes_its_share_first() {
             .unwrap()
             .is_none()
     );
+}
+
+/// A rotation already in flight that listed members before a V3 code setup
+/// committed must not drop that method: the setup commits in a new epoch so
+/// the stale rotation conflicts, syncs, and carries the new code forward.
+#[test]
+fn a_rotation_already_in_flight_preserves_a_new_code() {
+    let net = MemoryBackend::new();
+    let clock = TestClock::default();
+    let store = MemoryShares::new(A);
+    let mut phone = init(&net, &clock, A, 1);
+    let faulty = net::Faulty::new(net.mailbox(A));
+    let mut laptop = net::sibling_with(&net, &clock, &mut phone, 3, Box::new(faulty.clone()));
+    block_on(phone.sync_epochs()).unwrap();
+    phone.set_recovery_shares(Some(RecoveryShares::read_write(store.boxed())));
+    *faulty.setup_during_epoch_write.lock().unwrap() = Some(Box::new(phone));
+
+    block_on(laptop.rotate_epoch()).unwrap();
+
+    let code = faulty.code_from_setup.lock().unwrap().clone().unwrap();
+    net.register_chat_device(A, tpub(9));
+    let restored = block_on(Labyrinth::restore_with_recovery_code_shared(
+        A,
+        &code,
+        Box::new(signer(9)),
+        backends(&net, &clock, A),
+        Some(RecoveryShares::read_write(store.boxed())),
+    ));
+    assert!(restored.is_ok(), "restore failed: {:?}", restored.err());
 }
