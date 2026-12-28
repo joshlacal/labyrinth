@@ -26,6 +26,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Check out Petrel and the Spaces compatibility crate
         run: |
           git init -q ../Petrel
@@ -56,11 +58,13 @@ jobs:
           persist-credentials: false
       - name: Check changed security-critical files
         id: diff
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
-          changed_files="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" -- src/client/owner_state.rs)"
+          changed_files="$(git diff --name-only "origin/${BASE_REF}...HEAD" -- src/client/owner_state.rs)"
           if [ -n "${changed_files}" ]; then
-            git diff "origin/${{ github.base_ref }}...HEAD" -- src/client/owner_state.rs > "${RUNNER_TEMP}/mutants.diff"
+            git diff "origin/${BASE_REF}...HEAD" -- src/client/owner_state.rs > "${RUNNER_TEMP}/mutants.diff"
             echo "changed=true" >> "${GITHUB_OUTPUT}"
           else
             echo "changed=false" >> "${GITHUB_OUTPUT}"
