@@ -43,7 +43,7 @@ jobs:
         run: |
           set -euo pipefail
           dest="$(mktemp -d "${RUNNER_TEMP}/labyrinth-release-siblings.XXXXXX")"
-          ./.github/scripts/checkout-siblings.sh --dest "${dest}" Petrel catbird-atproto
+          ./.github/scripts/checkout-siblings.sh --dest "${dest}" Petrel
           echo "SIBLINGS_DIR=${dest}" >> "${GITHUB_ENV}"
 
       - name: Set up Docker Buildx
@@ -74,7 +74,6 @@ jobs:
           file: ./${{ matrix.service }}/Dockerfile
           build-contexts: |
             petrel=${{ env.SIBLINGS_DIR }}/Petrel/rust
-            catbird-atproto=${{ env.SIBLINGS_DIR }}/catbird-atproto
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
@@ -109,7 +108,6 @@ jobs:
           binary_sha="$(sha256sum "${RUNNER_TEMP}/${SERVICE}" | cut -d' ' -f1)"
           runtime_id="$(docker run --rm --entrypoint id "${IMAGE_REF}")"
           petrel_rev="$(jq -er '.Petrel' .github/sibling-pins.json)"
-          catbird_atproto_rev="$(jq -er '.["catbird-atproto"]' .github/sibling-pins.json)"
           mkdir -p release
           jq -n \
             --arg service "${SERVICE}" \
@@ -119,11 +117,10 @@ jobs:
             --arg binary_sha256 "${binary_sha}" \
             --arg runtime_id "${runtime_id}" \
             --arg petrel "${petrel_rev}" \
-            --arg catbird_atproto "${catbird_atproto_rev}" \
             --arg run "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
             '{schema: 1, service: $service, repository: $repository, commit: $commit,
               image: $image, binary_sha256: $binary_sha256, runtime_id: $runtime_id,
-              siblings: {petrel: $petrel, catbird_atproto: $catbird_atproto},
+              siblings: {petrel: $petrel},
               run: $run}' > "release/${SERVICE}-release-manifest.json"
           cat "release/${SERVICE}-release-manifest.json"
 
