@@ -20,6 +20,8 @@ name: Docs
       - 'docs/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - '.github/sibling-pins.json'
+      - '.github/scripts/**'
       - '.github/workflows/docs-pages.yml'
   pull_request:
     paths:
@@ -28,6 +30,8 @@ name: Docs
       - 'docs/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - '.github/sibling-pins.json'
+      - '.github/scripts/**'
       - '.github/workflows/docs-pages.yml'
   workflow_dispatch:
 
@@ -42,8 +46,6 @@ env:
   CARGO_TERM_COLOR: always
   MDBOOK_VERSION: 0.4.52
   MDBOOK_SHA256: c0b903f01dd8f4edc644372ad2b80b1fdddd12552d37b6a098657cbd8eddd768
-  PETREL_REV: bda23aaafbfed16454bc1f70c389302b42d8d1ae
-  CATBIRD_ATPROTO_REV: a6ab4f711d22f492602930ec107bb8936f7fd9ab
 
 jobs:
   build-site:
@@ -54,20 +56,23 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check out Petrel and the Spaces compatibility crate
+      - name: Prepare fresh temporary workspace and check out pinned siblings
         run: |
-          git init -q ../Petrel
-          git -C ../Petrel fetch -q --depth 1 https://github.com/joshlacal/Petrel "${PETREL_REV}"
-          git -C ../Petrel checkout -q FETCH_HEAD
-          git init -q ../catbird-atproto
-          git -C ../catbird-atproto fetch -q --depth 1 https://github.com/joshlacal/catbird-atproto "${CATBIRD_ATPROTO_REV}"
-          git -C ../catbird-atproto checkout -q FETCH_HEAD
+          set -euo pipefail
+          ws="$(mktemp -d "${RUNNER_TEMP}/labyrinth-docs.XXXXXX")"
+          cp -a . "${ws}/labyrinth"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" Petrel catbird-atproto
+          echo "CI_REPO=${ws}/labyrinth" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/target" >> "${GITHUB_ENV}"
       - name: Install Rust toolchain
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           rustup install
           rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install mdBook
         run: |
           set -euo pipefail
@@ -81,6 +86,7 @@ jobs:
       - name: Build the book
         run: mdbook build docs/book
       - name: Build the API reference
+        working-directory: ${{ env.CI_REPO }}
         run: cargo doc --no-deps -p labyrinth -p labyrinth-protocol
       - name: Assemble the site
         run: |
