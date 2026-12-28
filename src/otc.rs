@@ -398,9 +398,8 @@ impl Responder {
         MAX_ATTEMPTS - self.attempts
     }
 
-    /// Answer one initiator session. Malformed `ek_otc` or `ad` inputs are
-    /// rejected before consuming an attempt; valid-structure messages consume
-    /// an attempt before any code-dependent CPace operation.
+    /// Answer one initiator session. Consumes an attempt even if the initiator's
+    /// share or `ek_otc` is invalid.
     pub fn respond(&mut self, msg: &InitiatorMessage) -> Result<(ResponderMessage, OtcSessionKey)> {
         let y = cpace::sample_scalar()?;
         self.respond_deterministic(msg, y)
@@ -415,6 +414,7 @@ impl Responder {
             scalar.zeroize();
             return Err(Error::OtcAttemptsExhausted);
         }
+        self.attempts += 1;
 
         if msg.ek_otc.len() != MLKEM768_EK_LEN {
             scalar.zeroize();
@@ -433,8 +433,6 @@ impl Responder {
             scalar.zeroize();
             return Err(Error::Malformed("otc initiator ad mismatch"));
         }
-
-        self.attempts += 1;
 
         let mut m = Zeroizing::new([0u8; 32]);
         if let Err(e) = random(&mut *m) {
@@ -672,42 +670,38 @@ mod tests {
     }
 
     #[test]
-    fn malformed_initiator_inputs_do_not_consume_attempts() {
+    fn malformed_initiator_inputs_consume_attempts() {
         let code = OneTimeCode::parse("424242").unwrap();
         let mut resp = Responder::new(code.clone(), DID);
         assert_eq!(resp.remaining_attempts(), MAX_ATTEMPTS);
 
-        // 1. Invalid ek_otc length.
+        // 1. Invalid ek_otc length consumes an attempt.
         let (_, mut bad_len) = Initiator::start(&code, DID).unwrap();
         bad_len.ek_otc.truncate(100);
         assert_eq!(resp.respond(&bad_len).unwrap_err(), Error::BadPublicKey);
-        assert_eq!(resp.remaining_attempts(), MAX_ATTEMPTS);
+        assert_eq!(resp.remaining_attempts(), MAX_ATTEMPTS - 1);
 
-        // 2. Invalid ML-KEM-768 encapsulation key bytes (out-of-range coefficients >= q=3329).
+        // 2. Invalid ML-KEM-768 encapsulation key bytes (out-of-range coefficients >= q=3329)
+        // consumes an attempt.
         let (_, mut bad_ek) = Initiator::start(&code, DID).unwrap();
         bad_ek.ek_otc.fill(0xff);
         bad_ek.ad = sha256(&bad_ek.ek_otc).to_vec();
         assert_eq!(resp.respond(&bad_ek).unwrap_err(), Error::BadPublicKey);
-        assert_eq!(resp.remaining_attempts(), MAX_ATTEMPTS);
+        assert_eq!(resp.remaining_attempts(), MAX_ATTEMPTS - 2);
 
-        // 3. Invalid msg.ad digest.
+        // 3. Invalid msg.ad digest consumes the final attempt.
         let (_, mut bad_ad) = Initiator::start(&code, DID).unwrap();
         bad_ad.ad[0] ^= 0xff;
         assert_eq!(
             resp.respond(&bad_ad).unwrap_err(),
             Error::Malformed("otc initiator ad mismatch")
         );
-        assert_eq!(resp.remaining_attempts(), MAX_ATTEMPTS);
+        assert_eq!(resp.remaining_attempts(), 0);
 
-        // 3 valid-structure attempts still succeed and exhaust the responder.
-        let wrong = OneTimeCode::parse("000000").unwrap();
-        for expected_left in (0..MAX_ATTEMPTS).rev() {
-            let (_, m1) = Initiator::start(&wrong, DID).unwrap();
-            resp.respond(&m1).unwrap();
-            assert_eq!(resp.remaining_attempts(), expected_left);
-        }
+        // Once MAX_ATTEMPTS have been consumed, even a valid message is rejected.
         let (_, m1) = Initiator::start(&code, DID).unwrap();
         assert_eq!(resp.respond(&m1).unwrap_err(), Error::OtcAttemptsExhausted);
+        assert_eq!(resp.remaining_attempts(), 0);
     }
 
     #[test]
