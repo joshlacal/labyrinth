@@ -1338,14 +1338,10 @@ impl SpaceMailboxStore {
             // and `getRecord`; retry the lookup up to `MAX_ATTEMPTS`.
         }
 
-        if self
-            .version_floors
-            .pinned(collection, logical_id)
-            .is_some_and(|pinned| pinned > 0)
-        {
-            return Err(Error::Malformed("owner state version rollback"));
-        }
-        Ok(None)
+        // Every listing observed a current record, but each subsequent fetch lost
+        // a concurrent compaction race; surface a retryable conflict rather than
+        // misreporting absence or version rollback.
+        Err(Error::Conflict)
     }
 
     async fn list_versioned_cas<T: DeserializeOwned>(
@@ -2494,7 +2490,7 @@ mod writer_floor_migration_tests {
 
 #[cfg(test)]
 mod versioned_cas_tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use futures::executor::block_on;
     use serde_json::json;
@@ -2954,5 +2950,116 @@ mod versioned_cas_tests {
             .unwrap_err(),
             Error::Malformed("owner state version rollback")
         );
+
+        // Without a pinned floor, a genuinely absent logical ID still returns Ok(None).
+        assert!(
+            block_on(
+                reader_store.get_versioned_cas::<ReadStateRecord>(nsid::READ_STATE, "conv-absent")
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // Exhausting all 4 attempts against a continuously advancing writer must return
+        // a retryable Conflict both without and with a pinned floor.
+        for (logical_id, pin_floor) in [
+            ("conv-exhaust-unpinned", false),
+            ("conv-exhaust-pinned", true),
+        ] {
+            let initial_cid = block_on(writer_store.put_versioned_cas(
+                nsid::READ_STATE,
+                logical_id,
+                &read_state_record(1),
+                None,
+            ))
+            .unwrap();
+
+            let writer_state = Arc::new(Mutex::new((1u8, initial_cid)));
+            let writer_state_cl = writer_state.clone();
+            let compactions = Arc::new(AtomicUsize::new(0));
+            let compactions_cl = compactions.clone();
+            let host_cl = host.clone();
+            let logical_id_owned = logical_id.to_owned();
+            let exhaust_log = Arc::new(Mutex::new(RecordedRpc::default()));
+            let exhaust_spy: Arc<dyn SpaceRpc> = Arc::new(SpyRpc {
+                inner: client.clone(),
+                log: exhaust_log.clone(),
+                on_query: Some(Arc::new(move |nsid, params| {
+                    if nsid != endpoint::GET_RECORD {
+                        return;
+                    }
+                    let mut state = writer_state_cl.lock().unwrap();
+                    let expected_rkey = format!("{logical_id_owned}-{:012}", state.0);
+                    if !params
+                        .iter()
+                        .any(|(k, v)| *k == "rkey" && v == &expected_rkey)
+                    {
+                        return;
+                    }
+                    let next_ver = state.0 + 1;
+                    let prev_cid = state.1.clone();
+                    let next_cid = std::thread::scope(|s| {
+                        s.spawn(|| {
+                            let concurrent = make_store(Arc::new(host_cl.client(ALICE)));
+                            block_on(concurrent.put_versioned_cas(
+                                nsid::READ_STATE,
+                                &logical_id_owned,
+                                &read_state_record(next_ver),
+                                Some(&prev_cid),
+                            ))
+                            .unwrap()
+                        })
+                        .join()
+                        .unwrap()
+                    });
+                    *state = (next_ver, next_cid);
+                    compactions_cl.fetch_add(1, Ordering::SeqCst);
+                })),
+                on_procedure: None,
+            });
+            let exhaust_reader = make_store(exhaust_spy);
+            if pin_floor {
+                exhaust_reader
+                    .version_floors
+                    .observe(nsid::READ_STATE, logical_id, 1)
+                    .unwrap();
+            }
+
+            assert_eq!(
+                block_on(
+                    exhaust_reader
+                        .get_versioned_cas::<ReadStateRecord>(nsid::READ_STATE, logical_id)
+                )
+                .unwrap_err(),
+                Error::Conflict,
+                "exhausted compaction retries should return Conflict (pin_floor={pin_floor})"
+            );
+            assert_eq!(compactions.load(Ordering::SeqCst), 4);
+
+            let recorded = exhaust_log.lock().unwrap();
+            let list_count = recorded
+                .queries
+                .iter()
+                .filter(|(ep, _)| ep == endpoint::LIST_RECORDS)
+                .count();
+            let get_count = recorded
+                .queries
+                .iter()
+                .filter(|(ep, _)| ep == endpoint::GET_RECORD)
+                .count();
+            assert_eq!(list_count, 4, "expected 4 list attempts");
+            assert_eq!(get_count, 4, "expected 4 raced get attempts");
+            drop(recorded);
+
+            // Confirm the writer actually advanced to v5 and is readable once uncontested.
+            let (rec, cid, ver) = block_on(
+                writer_store.get_versioned_cas::<ReadStateRecord>(nsid::READ_STATE, logical_id),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(ver, 5);
+            assert!(cid.is_some());
+            assert_eq!(rec.ciphertext.0, vec![5u8; 32]);
+        }
     }
 }
