@@ -1119,10 +1119,35 @@ impl SpaceMailboxStore {
         collection: &str,
         values: bool,
     ) -> Result<Vec<(String, Option<String>, Value)>> {
-        let mut out = Vec::new();
+        self.list_raw_with_cid_bounded(collection, values, None, None)
+            .await
+    }
+
+    /// Every `(rkey, cid, value)` of `collection` whose `rkey` falls within
+    /// `[min_rkey, max_rkey_exclusive)`, ascending by `rkey`.
+    ///
+    /// Compliant Space servers return `listRecords` pages in strictly
+    /// descending `rkey` order; when `min_rkey` is set and every returned
+    /// `rkey` so far has been strictly descending, pagination stops after the
+    /// first page that drops below `min_rkey`. If any two consecutive keys
+    /// (within a page or across page boundaries) are not strictly descending,
+    /// early termination is disabled and all remaining pages are scanned so a
+    /// reordered server response cannot hide matching records.
+    async fn list_raw_with_cid_bounded(
+        &self,
+        collection: &str,
+        values: bool,
+        min_rkey: Option<&str>,
+        max_rkey_exclusive: Option<&str>,
+    ) -> Result<Vec<(String, Option<String>, Value)>> {
+        let mut out: Vec<(String, Option<String>, Value)> = Vec::new();
         let mut cursor: Option<String> = None;
         let mut seen_cursors = std::collections::BTreeSet::new();
         let mut response_bytes = 0usize;
+        let mut total_records = 0usize;
+        let mut strictly_descending = true;
+        let mut prev_rkey: Option<String> = None;
+        let mut saw_below_min = false;
         for _ in 0..MAX_SPACE_PAGES {
             let mut p = vec![
                 ("space", self.space.to_string()),
@@ -1143,7 +1168,10 @@ impl SpaceMailboxStore {
                 .map_err(map_space_error)
             {
                 Ok(body) => body,
-                Err(Error::NotFound("repo")) => return Ok(out),
+                Err(Error::NotFound("repo")) => {
+                    out.sort_by(|a, b| a.0.cmp(&b.0));
+                    return Ok(out);
+                }
                 Err(e) => return Err(e),
             };
             if body.len() > MAX_SPACE_RESPONSE_BYTES {
@@ -1166,20 +1194,34 @@ impl SpaceMailboxStore {
                     self.page
                 )));
             }
-            let total = out
-                .len()
+            total_records = total_records
                 .checked_add(page.records.len())
                 .ok_or_else(|| Error::Backend("space listing item count overflow".into()))?;
-            if total > MAX_SPACE_LIST_ITEMS {
+            if total_records > MAX_SPACE_LIST_ITEMS {
                 return Err(Error::Backend(format!(
                     "space listing exceeds {MAX_SPACE_LIST_ITEMS} records"
                 )));
             }
-            out.extend(
-                page.records
-                    .into_iter()
-                    .map(|r| (r.rkey, r.cid, r.value.unwrap_or(Value::Null))),
-            );
+            for r in page.records {
+                if let Some(prev) = &prev_rkey
+                    && r.rkey.as_str() >= prev.as_str()
+                {
+                    strictly_descending = false;
+                }
+                let below_min = min_rkey.is_some_and(|min| r.rkey.as_str() < min);
+                if below_min {
+                    saw_below_min = true;
+                }
+                let above_max = max_rkey_exclusive.is_some_and(|max| r.rkey.as_str() >= max);
+                prev_rkey = Some(r.rkey.clone());
+                if !below_min && !above_max {
+                    out.push((r.rkey, r.cid, r.value.unwrap_or(Value::Null)));
+                }
+            }
+            if min_rkey.is_some() && strictly_descending && saw_below_min {
+                out.sort_by(|a, b| a.0.cmp(&b.0));
+                return Ok(out);
+            }
             match page.cursor {
                 Some(c) if c.len() > MAX_SPACE_CURSOR_BYTES => {
                     return Err(Error::Backend(format!(
@@ -1684,13 +1726,40 @@ impl MailboxStore for SpaceMailboxStore {
     }
 
     async fn list_epoch_members(&self, seq: u64) -> Result<Vec<EpochMember>> {
-        let prefix = format!("{}-", space_epoch_id(seq));
+        Ok(self
+            .list_epoch_members_in_range(seq, seq)
+            .await?
+            .remove(&seq)
+            .unwrap_or_default())
+    }
+
+    async fn list_epoch_members_in_range(
+        &self,
+        from_seq: u64,
+        to_seq_inclusive: u64,
+    ) -> Result<BTreeMap<u64, Vec<EpochMember>>> {
+        if from_seq > to_seq_inclusive {
+            return Ok(BTreeMap::new());
+        }
+        let min_rkey = format!("{}-", space_epoch_id(from_seq));
+        let max_rkey_exclusive = (to_seq_inclusive <= 999_999_999_999)
+            .then(|| format!("{}.", space_epoch_id(to_seq_inclusive)));
         // Filter by epoch prefix before decoding so a malformed or squatted member record in
-        // another epoch cannot DoS auditing or restoring the requested epoch.
-        let mut out = Vec::new();
-        for (k, _, v) in self.list_raw_with_cid(nsid::EPOCH_MEMBER, true).await? {
-            if k.starts_with(&prefix) {
-                out.push(decode(v)?);
+        // another epoch cannot DoS auditing or restoring the requested epoch range.
+        let mut out: BTreeMap<u64, Vec<EpochMember>> = BTreeMap::new();
+        for (k, _, v) in self
+            .list_raw_with_cid_bounded(
+                nsid::EPOCH_MEMBER,
+                true,
+                Some(&min_rkey),
+                max_rkey_exclusive.as_deref(),
+            )
+            .await?
+        {
+            if let Some(seq) = super::parse_epoch_member_rkey_seq(&k)
+                && (from_seq..=to_seq_inclusive).contains(&seq)
+            {
+                out.entry(seq).or_default().push(decode(v)?);
             }
         }
         Ok(out)
@@ -1955,12 +2024,18 @@ impl MailboxStore for SpaceMailboxStore {
     async fn delete_squatted_epoch(&self, seq: u64) -> Result<()> {
         let epoch_rkey = space_epoch_id(seq);
         let member_prefix = format!("{seq:012}-");
+        let max_rkey_exclusive = (seq <= 999_999_999_999).then(|| format!("{epoch_rkey}."));
         let mut writes: Vec<WriteOp> = self
-            .list_raw(nsid::EPOCH_MEMBER, false)
+            .list_raw_with_cid_bounded(
+                nsid::EPOCH_MEMBER,
+                false,
+                Some(&member_prefix),
+                max_rkey_exclusive.as_deref(),
+            )
             .await?
             .into_iter()
-            .filter(|(rkey, _)| rkey.starts_with(&member_prefix))
-            .map(|(rkey, _)| WriteOp::Delete {
+            .filter(|(rkey, _, _)| rkey.starts_with(&member_prefix))
+            .map(|(rkey, _, _)| WriteOp::Delete {
                 collection: nsid::EPOCH_MEMBER,
                 rkey,
             })
@@ -2337,6 +2412,148 @@ mod bounded_tests {
             .err(),
             Some(Error::Malformed("mailbox Space owner"))
         );
+    }
+
+    fn epoch_member_json(seq: u64, dev_byte: u8) -> Value {
+        let member = EpochMember {
+            type_: nsid::EPOCH_MEMBER.to_owned(),
+            epoch_number: seq,
+            device_key_pubkey: Bytes::from_slice(&[dev_byte; 32]),
+            device_mac: Bytes::from_slice(&[dev_byte; 32]),
+            encrypted_entropy: None,
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+        };
+        json!({
+            "rkey": member.rkey(),
+            "value": serde_json::to_value(&member).unwrap(),
+        })
+    }
+
+    #[test]
+    fn epoch_member_listing_stops_paginating_once_descending_keys_drop_below_target() {
+        let transport = Scripted::new([
+            json!({
+                "records": [
+                    epoch_member_json(5, 0xbb),
+                    epoch_member_json(5, 0xaa),
+                    epoch_member_json(4, 0xff),
+                ],
+                "cursor": "c1",
+            }),
+            json!({
+                "records": [epoch_member_json(3, 0x11)],
+                "cursor": "c2",
+            }),
+            json!({
+                "records": [epoch_member_json(0, 0x01)],
+            }),
+        ]);
+        let members = block_on(store(transport.clone()).list_epoch_members(5)).unwrap();
+        let keys: Vec<[u8; 32]> = members
+            .into_iter()
+            .map(|m| m.device_key_pubkey.array::<32>("k").unwrap())
+            .collect();
+        assert_eq!(keys, vec![[0xaa; 32], [0xbb; 32]]);
+        assert_eq!(
+            transport.replies.lock().unwrap().len(),
+            2,
+            "older pages must not be fetched once descending rkeys drop below epoch 5"
+        );
+    }
+
+    #[test]
+    fn epoch_member_range_listing_stops_after_covering_contiguous_range() {
+        let transport = Scripted::new([
+            json!({
+                "records": [
+                    epoch_member_json(5, 0x55),
+                    epoch_member_json(4, 0x44),
+                ],
+                "cursor": "c1",
+            }),
+            json!({
+                "records": [
+                    epoch_member_json(3, 0x33),
+                    epoch_member_json(2, 0x22),
+                ],
+                "cursor": "c2",
+            }),
+            json!({
+                "records": [epoch_member_json(1, 0x11)],
+            }),
+        ]);
+        let ranged = block_on(store(transport.clone()).list_epoch_members_in_range(3, 4)).unwrap();
+        assert_eq!(ranged.keys().copied().collect::<Vec<_>>(), vec![3, 4]);
+        assert_eq!(ranged[&3][0].device_key_pubkey.0, [0x33; 32]);
+        assert_eq!(ranged[&4][0].device_key_pubkey.0, [0x44; 32]);
+        assert_eq!(
+            transport.replies.lock().unwrap().len(),
+            1,
+            "page 3 must not be fetched once page 2 drops below epoch 3"
+        );
+    }
+
+    #[test]
+    fn epoch_member_listing_scans_all_pages_when_page_order_is_not_strictly_descending() {
+        // Case A: disorder within page 1 disables early termination.
+        let within_page = Scripted::new([
+            json!({
+                "records": [
+                    epoch_member_json(4, 0x44),
+                    epoch_member_json(5, 0xaa),
+                ],
+                "cursor": "c1",
+            }),
+            json!({
+                "records": [epoch_member_json(5, 0xbb)],
+            }),
+        ]);
+        let members = block_on(store(within_page.clone()).list_epoch_members(5)).unwrap();
+        let keys: Vec<[u8; 32]> = members
+            .into_iter()
+            .map(|m| m.device_key_pubkey.array::<32>("k").unwrap())
+            .collect();
+        assert_eq!(keys, vec![[0xaa; 32], [0xbb; 32]]);
+        assert_eq!(within_page.replies.lock().unwrap().len(), 0);
+
+        // Case B: disorder across the page 1 -> page 2 boundary disables early termination.
+        let cross_page = Scripted::new([
+            json!({
+                "records": [
+                    epoch_member_json(6, 0xbb),
+                    epoch_member_json(6, 0xaa),
+                ],
+                "cursor": "c1",
+            }),
+            json!({
+                "records": [
+                    epoch_member_json(6, 0xcc),
+                    epoch_member_json(4, 0x44),
+                ],
+                "cursor": "c2",
+            }),
+            json!({
+                "records": [epoch_member_json(5, 0xdd)],
+            }),
+        ]);
+        let members = block_on(store(cross_page.clone()).list_epoch_members(5)).unwrap();
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].device_key_pubkey.0, [0xdd; 32]);
+        assert_eq!(cross_page.replies.lock().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn epoch_member_listing_skips_malformed_records_outside_target_range() {
+        let transport = Scripted::new([json!({
+            "records": [
+                {"rkey": format!("{}.squatted", space_epoch_id(5)), "value": {"bogus": true}},
+                epoch_member_json(5, 0xaa),
+                {"rkey": format!("{}-ff", space_epoch_id(4)), "value": {"bogus": true}},
+            ],
+        })]);
+        let members = block_on(store(transport).list_epoch_members(5)).unwrap();
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].device_key_pubkey.0, [0xaa; 32]);
     }
 }
 

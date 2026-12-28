@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 
 use super::Labyrinth;
 use super::circle_roster::{ApprovalPlan, CircleOwnerState, RosterConfirmation};
-use super::members::Audit;
+use super::members::{Audit, AuditSnapshot, audit_epoch_with_snapshot};
 use super::owner_state::{CAS_MAX_ATTEMPTS, conflict_backoff_jitter};
 use crate::epoch::verify_public;
 use crate::{Error, Result};
@@ -111,7 +111,21 @@ impl Labyrinth {
         if epoch >= self.latest {
             return false;
         }
-        let Ok(current) = self.verified_epoch(self.latest).await else {
+        let Ok(snapshot) = AuditSnapshot::load(
+            self.b.mailbox.as_ref(),
+            self.b.directory.as_ref(),
+            &self.did,
+            epoch,
+            self.latest,
+        )
+        .await
+        else {
+            return true;
+        };
+        let Ok(current) = self
+            .verified_epoch_with_snapshot(self.latest, &snapshot)
+            .await
+        else {
             return true;
         };
         let remaining: BTreeSet<[u8; 32]> = current
@@ -121,7 +135,7 @@ impl Labyrinth {
             .map(|m| m.record.device_key_pub.0)
             .collect();
         for seq in epoch..self.latest {
-            let Ok(audit) = self.verified_epoch(seq).await else {
+            let Ok(audit) = self.verified_epoch_with_snapshot(seq, &snapshot).await else {
                 return true;
             };
             // The epoch's own signed member set, including devices that no
@@ -135,11 +149,26 @@ impl Labyrinth {
         false
     }
 
-    async fn verified_epoch(&mut self, seq: u64) -> Result<Audit> {
+    async fn verified_epoch_with_snapshot(
+        &mut self,
+        seq: u64,
+        snapshot: &AuditSnapshot,
+    ) -> Result<Audit> {
         let secret = self.epoch_secret(seq).await?;
         let (_, record) = self.epoch_record(seq).await?;
         verify_public(&secret, &record.public)?;
-        let audit = self.audit_epoch(&secret).await?;
+        record.verify_revocations(&self.did)?;
+        let all_revoked = self.all_revoked_keys();
+        let audit = audit_epoch_with_snapshot(
+            self.b.mailbox.as_ref(),
+            &self.did,
+            &secret,
+            &record,
+            record.public.is_genesis(),
+            &all_revoked,
+            snapshot,
+        )
+        .await?;
         audit.verify_members_hash(seq, &record.public)?;
         Ok(audit)
     }
