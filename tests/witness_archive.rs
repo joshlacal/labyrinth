@@ -457,7 +457,7 @@ fn redactions_and_tombstones_suppress_witness_copies() {
 
     // Alice unsends a1; Carol deletes a2 (by Alice) for herself.
     assert_eq!(block_on(alice.unsend(THREAD, "a1")).unwrap(), 1);
-    block_on(carol.delete_for_me(THREAD, "a2", 201, Some(A))).unwrap();
+    block_on(carol.delete_for_me(THREAD, "a2", 201, Some(A), &[])).unwrap();
     let h = load(&mut carol);
     assert!(h.undecryptable.is_empty(), "{:?}", h.undecryptable);
     assert_eq!(
@@ -803,7 +803,7 @@ fn evidence_outside_a_display_window_still_hides_selected_copies() {
     block_on(alice.flush()).unwrap();
     block_on(bob.flush()).unwrap();
     assert_eq!(block_on(alice.unsend(THREAD, "unsent")).unwrap(), 1);
-    block_on(carol.delete_for_me(THREAD, "private", 90, Some(B))).unwrap();
+    block_on(carol.delete_for_me(THREAD, "private", 90, Some(B), &[])).unwrap();
 
     let h = block_on(carol.load_thread(
         THREAD,
@@ -845,7 +845,7 @@ fn active_space_deconfliction_ignores_owner_alias_but_keeps_tombstones() {
     );
     assert!(h.rejected.is_empty(), "{:?}", h.rejected);
 
-    block_on(bob.delete_for_me(THREAD, "m1", 50, Some(A))).unwrap();
+    block_on(bob.delete_for_me(THREAD, "m1", 50, Some(A), &[])).unwrap();
     let hidden = load(&mut bob);
     assert!(hidden.messages.is_empty());
     assert_eq!(hidden.deleted_for_me, ["m1"]);

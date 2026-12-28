@@ -1077,6 +1077,7 @@ fn fault_line_5_and_2_owner_v5_attribution_receipts_rearchive_dedupe_and_tombsto
         "bob-committed",
         1_791_200_000_002,
         Some(ALICE_DID),
+        &[],
     ))
     .unwrap();
     let after_wrong_author_del =
@@ -1088,6 +1089,7 @@ fn fault_line_5_and_2_owner_v5_attribution_receipts_rearchive_dedupe_and_tombsto
         "bob-committed",
         1_791_200_000_002,
         Some(BOB_DID),
+        &[],
     ))
     .unwrap();
     let after_right_author_del =

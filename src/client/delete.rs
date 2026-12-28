@@ -25,6 +25,11 @@ pub struct PurgeReport {
     pub publishers_not_retracted: usize,
     /// Version-3 recovery shares whose deletion from [`ShareStore`] failed,
     /// recorded as `(vdevice_id, error)`.
+    ///
+    /// Because the mailbox may already have been purged (removing the virtual
+    /// device records), callers should retry these deletions via
+    /// [`Self::retry_failed_share_deletions`] or [`retry_delete_v3_shares`]
+    /// using the IDs recorded here.
     pub shares_not_deleted: Vec<([u8; 16], Error)>,
     /// The server did the redaction and purge (mls-ds
     /// `deleteAccountData`); `threads` and `redacted` are then unknown and
@@ -32,9 +37,37 @@ pub struct PurgeReport {
     pub server_side: bool,
     /// The remote half failed with this error. Local state was still
     /// cleared: the caller deletes its saved state anyway and retries the
-    /// remote half later with [`delete_account_remote`], so a user can
-    /// always delete their account on this device.
+    /// remote half later with [`delete_account_remote_with_shares`] (or
+    /// [`delete_account_remote`]), so a user can always delete their account
+    /// on this device.
     pub remote_pending: Option<Error>,
+}
+
+impl PurgeReport {
+    /// Virtual device IDs of version-3 recovery shares whose deletion failed
+    /// during [`Labyrinth::purge_account`].
+    pub fn pending_share_deletions(&self) -> Vec<[u8; 16]> {
+        self.shares_not_deleted
+            .iter()
+            .map(|(vid, _)| *vid)
+            .collect()
+    }
+
+    /// Retries deleting every version-3 recovery share currently listed in
+    /// [`Self::shares_not_deleted`] directly against `shares`, without
+    /// querying the mailbox (which may already have been purged).
+    ///
+    /// Updates [`Self::shares_not_deleted`] in place with any shares that
+    /// still failed, returning `Ok(())` when all pending share deletions
+    /// succeeded or the first remaining error otherwise. Idempotent.
+    pub async fn retry_failed_share_deletions(&mut self, shares: &dyn ShareStore) -> Result<()> {
+        let vids = self.pending_share_deletions();
+        self.shares_not_deleted = delete_v3_shares(shares, &vids).await;
+        if let Some((_, err)) = self.shares_not_deleted.first() {
+            return Err(err.clone());
+        }
+        Ok(())
+    }
 }
 
 /// Collects every 16-byte virtual device ID currently stored in `mailbox`.
@@ -61,13 +94,45 @@ async fn delete_v3_shares(shares: &dyn ShareStore, vids: &[[u8; 16]]) -> Vec<([u
     failed
 }
 
+/// Retries deleting version-3 recovery shares for `vdevice_ids` directly
+/// against `shares`, returning any `(vdevice_id, error)` pairs that still
+/// failed.
+///
+/// Unlike [`delete_account_remote_with_shares`], this does not read virtual
+/// device IDs from the mailbox, so it can complete share cleanup after a
+/// [`Labyrinth::purge_account`] call whose mailbox purge already succeeded
+/// while share deletion failed (using IDs from
+/// [`PurgeReport::pending_share_deletions`]). Idempotent.
+pub async fn retry_delete_v3_shares(
+    shares: &dyn ShareStore,
+    vdevice_ids: &[[u8; 16]],
+) -> Vec<([u8; 16], Error)> {
+    delete_v3_shares(shares, vdevice_ids).await
+}
+
 /// The remote half of an account deletion, without any client state (a
+/// retry after [`Labyrinth::purge_account`] reported
+/// [`PurgeReport::remote_pending`]): retract every publisher, then call
+/// server-side `deleteAccountData` (falling back to `purgeMailbox`).
+/// Idempotent.
+///
+/// Preserved for source compatibility with callers that do not pass a
+/// [`ShareStore`]; callers that configure version-3 recovery shares should
+/// use [`delete_account_remote_with_shares`].
+pub async fn delete_account_remote(
+    mailbox: &dyn MailboxStore,
+    publishers: &[&dyn KeyPublisher],
+) -> Result<()> {
+    delete_account_remote_with_shares(mailbox, publishers, None).await
+}
+
+/// Share-aware remote half of an account deletion, without any client state (a
 /// retry after [`Labyrinth::purge_account`] reported
 /// [`PurgeReport::remote_pending`]): retract every publisher, delete any
 /// version-3 recovery shares when `shares` is supplied (listing virtual device
 /// IDs before wiping the mailbox), then call server-side `deleteAccountData`
 /// (falling back to `purgeMailbox`). Idempotent.
-pub async fn delete_account_remote(
+pub async fn delete_account_remote_with_shares(
     mailbox: &dyn MailboxStore,
     publishers: &[&dyn KeyPublisher],
     shares: Option<&dyn ShareStore>,
@@ -98,8 +163,28 @@ impl Labyrinth {
     /// owner-mode tombstone.
     ///
     /// Writes an owner tombstone only and does not delete any media or
-    /// attachment blobs.
+    /// attachment blobs. `blob_ids` is ignored and retained only for source
+    /// compatibility; prefer [`Self::delete_for_me_tombstone`].
     pub async fn delete_for_me(
+        &mut self,
+        thread_id: &str,
+        message_id: &str,
+        timestamp: u64,
+        author: Option<&str>,
+        blob_ids: &[&str],
+    ) -> Result<()> {
+        let _ = blob_ids;
+        self.delete_for_me_tombstone(thread_id, message_id, timestamp, author)
+            .await
+    }
+
+    /// Delete for me: hide `message_id` (sent at `timestamp`) of
+    /// `thread_id` on every device of this account, through an encrypted
+    /// owner-mode tombstone.
+    ///
+    /// Writes an owner tombstone only and does not delete any media or
+    /// attachment blobs.
+    pub async fn delete_for_me_tombstone(
         &mut self,
         thread_id: &str,
         message_id: &str,

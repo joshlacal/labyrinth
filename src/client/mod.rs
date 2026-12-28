@@ -50,7 +50,9 @@ pub use circle_roster::{
     RosterDecision, RosterEntry, RosterState, WrapDecision,
 };
 pub use composite::CompositeDirectory;
-pub use delete::{PurgeReport, delete_account_remote};
+pub use delete::{
+    PurgeReport, delete_account_remote, delete_account_remote_with_shares, retry_delete_v3_shares,
+};
 pub use enroll::{
     Enrollment, OtcResponse, PasskeyBundleInfo, RecoverySetup, inspect_passkey_bundle,
     list_passkey_bundles_for_rp_id, passkey_bundles_for_rp_id,

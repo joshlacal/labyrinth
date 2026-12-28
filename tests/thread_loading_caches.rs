@@ -239,7 +239,7 @@ fn healthy_load_thread_skips_committed_owner_decryption_and_applies_tombstones()
         OwnerBatch::from_messages(&[corrupt_owner_msg], "2026-01-01T00:00:00Z".into()).unwrap();
     block_on(net.mailbox(A).append_owner_batch(&owner_batch)).unwrap();
 
-    block_on(alice.delete_for_me(thread_id, "m2", ts2, None)).unwrap();
+    block_on(alice.delete_for_me(thread_id, "m2", ts2, None, &[])).unwrap();
 
     // Reset counters right before load_thread.
     leaf_calls.lock().unwrap().clear();
@@ -409,7 +409,7 @@ fn degraded_load_thread_caches_directory_lookups_for_50_committed_owner_messages
 
     // Also delete-for-me `space-first` (which IS in space_message_ids) to ensure
     // degraded mode still decrypts tombstones even when message_id is in the Space.
-    block_on(alice.delete_for_me(thread_id, "space-first", ts_first, None)).unwrap();
+    block_on(alice.delete_for_me(thread_id, "space-first", ts_first, None, &[])).unwrap();
 
     leaf_calls.lock().unwrap().clear();
     key_calls.lock().unwrap().clear();

@@ -10,7 +10,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::executor::block_on;
 use labyrinth::Error;
-use labyrinth::client::{Backends, Labyrinth, SystemClock, delete_account_remote};
+use labyrinth::client::{
+    Backends, Labyrinth, SystemClock, delete_account_remote, delete_account_remote_with_shares,
+    retry_delete_v3_shares,
+};
 use labyrinth::records::{
     Device, Epoch, EpochMember, MailboxKeysRecord, OwnerBatch, VirtualDevice,
 };
@@ -176,14 +179,14 @@ fn remote_failure_still_purges_locally_and_the_retry_finishes_the_job() {
     assert!(block_on(dir.latest(A)).unwrap().is_some());
 
     // Still down: the retry fails, and says so.
-    assert!(block_on(delete_account_remote(&flaky, &[], None)).is_err());
+    assert!(block_on(delete_account_remote(&flaky, &[])).is_err());
     // Back up: the retry (no client state needed) deletes the account.
     down.store(false, Ordering::SeqCst);
-    block_on(delete_account_remote(&flaky, &[], None)).unwrap();
+    block_on(delete_account_remote(&flaky, &[])).unwrap();
     assert!(block_on(dir.latest(A)).unwrap().is_none());
     assert!(block_on(flaky.list_devices()).unwrap().is_empty());
     // Idempotent.
-    block_on(delete_account_remote(&flaky, &[], None)).unwrap();
+    block_on(delete_account_remote(&flaky, &[])).unwrap();
 }
 
 /// Mailbox wrapper whose `delete_account_data` returns `Error::NotSupported`,
@@ -416,7 +419,7 @@ fn purge_account_server_side_reports_share_deletion_errors_and_clears_local_stat
     let mut alice = block_on(Labyrinth::initialize(
         A,
         Box::new(signer(1)),
-        backends(&net, Box::new(server_mailbox), A),
+        backends(&net, Box::new(server_mailbox.clone()), A),
     ))
     .unwrap();
     alice.set_recovery_shares(Some(RecoveryShares::new(shares.boxed())));
@@ -430,17 +433,62 @@ fn purge_account_server_side_reports_share_deletion_errors_and_clears_local_stat
     assert!(alice.peer_pin(B).is_some());
 
     let r1 = block_on(alice.create_recovery_code(Mechanism::Code)).unwrap();
+    let r2 = block_on(alice.create_recovery_code(Mechanism::Code)).unwrap();
     assert!(shares.contains(&r1.vdevice_id));
+    assert!(shares.contains(&r2.vdevice_id));
 
     shares.fail_delete(true);
-    let report = block_on(alice.purge_account()).unwrap();
+    let mut report = block_on(alice.purge_account()).unwrap();
     assert!(report.server_side);
     assert!(report.remote_pending.is_none());
-    assert_eq!(report.shares_not_deleted.len(), 1);
-    assert_eq!(report.shares_not_deleted[0].0, r1.vdevice_id);
-    assert!(matches!(report.shares_not_deleted[0].1, Error::Backend(_)));
+    assert_eq!(report.shares_not_deleted.len(), 2);
+    assert_eq!(report.pending_share_deletions().len(), 2);
+    assert!(report.pending_share_deletions().contains(&r1.vdevice_id));
+    assert!(report.pending_share_deletions().contains(&r2.vdevice_id));
+    assert!(
+        report
+            .shares_not_deleted
+            .iter()
+            .all(|(_, err)| matches!(err, Error::Backend(_)))
+    );
     // Local state was still cleared even though remote share deletion failed.
     assert!(alice.peer_pin(B).is_none());
+    // The mailbox purge completed, so virtual device IDs are no longer in the mailbox.
+    assert!(
+        block_on(server_mailbox.list_virtual_devices())
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(shares.ids().len(), 2);
+
+    // Retrying via the mailbox alone cannot find the already-purged virtual devices.
+    shares.fail_delete(false);
+    block_on(delete_account_remote_with_shares(
+        &server_mailbox,
+        &[],
+        Some(&shares),
+    ))
+    .unwrap();
+    assert_eq!(
+        shares.ids().len(),
+        2,
+        "mailbox-based retry cannot discover virtual device IDs after mailbox purge"
+    );
+
+    // Retrying from the returned report while ShareStore is still down fails and preserves pending IDs.
+    shares.fail_delete(true);
+    assert!(block_on(report.retry_failed_share_deletions(&shares)).is_err());
+    assert_eq!(report.shares_not_deleted.len(), 2);
+    assert_eq!(shares.ids().len(), 2);
+
+    // Once ShareStore recovers, retrying from the returned report deletes all remaining shares.
+    shares.fail_delete(false);
+    block_on(report.retry_failed_share_deletions(&shares)).unwrap();
+    assert!(report.shares_not_deleted.is_empty());
+    assert!(shares.ids().is_empty());
+
+    // Retrying from the report again is idempotent.
+    block_on(report.retry_failed_share_deletions(&shares)).unwrap();
 }
 
 #[test]
@@ -471,6 +519,23 @@ fn purge_account_fallback_deletes_v3_shares_and_reports_share_deletion_errors() 
     assert_eq!(report.shares_not_deleted[0].0, r1.vdevice_id);
     assert!(matches!(report.shares_not_deleted[0].1, Error::Backend(_)));
     assert!(block_on(fallback.list_devices()).unwrap().is_empty());
+    assert!(
+        block_on(fallback.list_virtual_devices())
+            .unwrap()
+            .is_empty()
+    );
+
+    // Retry from the persisted pending IDs reported by PurgeReport after ShareStore recovers.
+    let pending_ids = report.pending_share_deletions();
+    assert_eq!(pending_ids, vec![r1.vdevice_id]);
+    assert_eq!(
+        block_on(retry_delete_v3_shares(&shares, &pending_ids)).len(),
+        1
+    );
+    shares.fail_delete(false);
+    assert!(block_on(retry_delete_v3_shares(&shares, &pending_ids)).is_empty());
+    assert!(shares.ids().is_empty());
+    assert!(block_on(retry_delete_v3_shares(&shares, &pending_ids)).is_empty());
 
     // Now test happy-path fallback share deletion.
     let net2 = MemoryBackend::new();
@@ -497,7 +562,7 @@ fn purge_account_fallback_deletes_v3_shares_and_reports_share_deletion_errors() 
 }
 
 #[test]
-fn delete_account_remote_deletes_v3_shares_retries_on_failure_and_is_idempotent() {
+fn delete_account_remote_with_shares_deletes_v3_shares_retries_on_failure_and_is_idempotent() {
     let net = MemoryBackend::new();
     let down = Arc::new(AtomicBool::new(true));
     net.register_chat_device(A, signer(1).0.verifying_key().to_bytes());
@@ -522,10 +587,17 @@ fn delete_account_remote_deletes_v3_shares_retries_on_failure_and_is_idempotent(
     assert!(report.remote_pending.is_some());
     assert!(shares.contains(&r1.vdevice_id));
 
-    // Mailbox recovers, but ShareStore still fails: delete_account_remote must fail
+    // Mailbox recovers, but ShareStore still fails: delete_account_remote_with_shares must fail
     // BEFORE wiping the mailbox so the virtual device record stays available for retry.
     down.store(false, Ordering::SeqCst);
-    assert!(block_on(delete_account_remote(&flaky, &[], Some(&shares))).is_err());
+    assert!(
+        block_on(delete_account_remote_with_shares(
+            &flaky,
+            &[],
+            Some(&shares)
+        ))
+        .is_err()
+    );
     assert!(shares.contains(&r1.vdevice_id));
     assert!(
         !block_on(flaky.list_virtual_devices()).unwrap().is_empty(),
@@ -534,10 +606,20 @@ fn delete_account_remote_deletes_v3_shares_retries_on_failure_and_is_idempotent(
 
     // ShareStore recovers: retry deletes both the V3 share and the mailbox.
     shares.fail_delete(false);
-    block_on(delete_account_remote(&flaky, &[], Some(&shares))).unwrap();
+    block_on(delete_account_remote_with_shares(
+        &flaky,
+        &[],
+        Some(&shares),
+    ))
+    .unwrap();
     assert!(shares.ids().is_empty());
     assert!(block_on(flaky.list_devices()).unwrap().is_empty());
 
     // Repeated calls remain idempotent.
-    block_on(delete_account_remote(&flaky, &[], Some(&shares))).unwrap();
+    block_on(delete_account_remote_with_shares(
+        &flaky,
+        &[],
+        Some(&shares),
+    ))
+    .unwrap();
 }

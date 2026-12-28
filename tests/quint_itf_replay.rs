@@ -726,7 +726,7 @@ fn replay_labyrinth_backup_itf() {
                     .get(msg_id)
                     .map(|m| m.ts)
                     .unwrap_or_else(|| clock.now_ms());
-                block_on(dev.delete_for_me(THREAD, msg_id, ts, None)).expect("delete_for_me");
+                block_on(dev.delete_for_me(THREAD, msg_id, ts, None, &[])).expect("delete_for_me");
             }
             "SetSpaceDenial" => {
                 let access = op["arg_str"].as_str().unwrap();
