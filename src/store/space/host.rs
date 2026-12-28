@@ -1224,4 +1224,8 @@ impl SpaceRpc for SpaceClient {
     ) -> core::result::Result<Option<String>, SpaceError> {
         Ok(Some(self.host.kem_did_key()))
     }
+
+    fn guarantees_descending_rkey_order(&self) -> bool {
+        true
+    }
 }

@@ -71,6 +71,13 @@ impl Counters {
             .copied()
             .unwrap_or(0)
     }
+
+    fn list_pages(&self, collection: &str) -> usize {
+        self.list_records_by_collection
+            .get(collection)
+            .copied()
+            .unwrap_or(0)
+    }
 }
 
 struct CountingRpc {
@@ -131,6 +138,10 @@ impl SpaceRpc for CountingRpc {
         body: &[u8],
     ) -> core::result::Result<Vec<u8>, SpaceError> {
         self.inner.procedure(nsid, body).await
+    }
+
+    fn guarantees_descending_rkey_order(&self) -> bool {
+        self.inner.guarantees_descending_rkey_order()
     }
 }
 
@@ -472,4 +483,16 @@ fn sync_epochs_and_access_lost_since_reuse_one_audit_snapshot_across_multiple_ep
             c.get_count(nsid::EPOCH)
         );
     }
+
+    // Part C: `SpaceClient` explicitly guarantees descending `rkey` order, so
+    // auditing only the latest epoch (epoch 4) with `page_size = 2` must stop
+    // paginating `epochMember` early instead of scanning all 5 epochs.
+    h.reset_counters();
+    let excluded = block_on(phone.audit_members()).unwrap();
+    assert!(excluded.is_empty());
+    let latest_only_pages = h.counters.lock().unwrap().list_pages(nsid::EPOCH_MEMBER);
+    assert!(
+        latest_only_pages < 8,
+        "expected bounded epochMember pagination on SpaceClient to stop before scanning all epochs; fetched {latest_only_pages} pages"
+    );
 }

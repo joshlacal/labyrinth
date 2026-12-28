@@ -559,6 +559,21 @@ pub trait SpaceRpc: MaybeSend + MaybeSync {
     fn authenticates_responses(&self) -> bool {
         false
     }
+
+    /// `true` only when the underlying `com.atproto.space.listRecords` backend
+    /// explicitly guarantees strictly descending `rkey` order across all pages
+    /// of a collection listing.
+    ///
+    /// The pinned `com.atproto.space.listRecords` lexicon makes no sort-order
+    /// guarantee, so this defaults to `false` and [`SpaceMailboxStore`] scans
+    /// all pages before filtering. Backends that explicitly guarantee strictly
+    /// descending `rkey` pagination (such as [`host::SpaceClient`]) may return
+    /// `true` to enable bounded early termination; even then,
+    /// [`SpaceMailboxStore`] falls back to a full scan if any out-of-order key
+    /// is observed.
+    fn guarantees_descending_rkey_order(&self) -> bool {
+        false
+    }
 }
 
 /// A Space reference, `at:space/{spaceDid}/{spaceType}/{skey}`.
@@ -1126,13 +1141,14 @@ impl SpaceMailboxStore {
     /// Every `(rkey, cid, value)` of `collection` whose `rkey` falls within
     /// `[min_rkey, max_rkey_exclusive)`, ascending by `rkey`.
     ///
-    /// Compliant Space servers return `listRecords` pages in strictly
-    /// descending `rkey` order; when `min_rkey` is set and every returned
-    /// `rkey` so far has been strictly descending, pagination stops after the
-    /// first page that drops below `min_rkey`. If any two consecutive keys
-    /// (within a page or across page boundaries) are not strictly descending,
-    /// early termination is disabled and all remaining pages are scanned so a
-    /// reordered server response cannot hide matching records.
+    /// Because the pinned `com.atproto.space.listRecords` lexicon makes no
+    /// sort-order guarantee, early pagination termination is enabled only when
+    /// the transport explicitly reports
+    /// [`SpaceRpc::guarantees_descending_rkey_order`]. When that guarantee is
+    /// present and `min_rkey` is set, pagination stops after the first page
+    /// that drops below `min_rkey`, while still disabling early termination if
+    /// any two consecutive keys (within a page or across page boundaries) are
+    /// not strictly descending.
     async fn list_raw_with_cid_bounded(
         &self,
         collection: &str,
@@ -1145,7 +1161,7 @@ impl SpaceMailboxStore {
         let mut seen_cursors = std::collections::BTreeSet::new();
         let mut response_bytes = 0usize;
         let mut total_records = 0usize;
-        let mut strictly_descending = true;
+        let mut strictly_descending = self.t.guarantees_descending_rkey_order();
         let mut prev_rkey: Option<String> = None;
         let mut saw_below_min = false;
         for _ in 0..MAX_SPACE_PAGES {
@@ -2429,9 +2445,58 @@ mod bounded_tests {
         })
     }
 
+    struct DescendingScripted(Arc<Scripted>);
+
+    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+    impl SpaceRpc for DescendingScripted {
+        async fn query(
+            &self,
+            nsid: &str,
+            params: &[(&str, String)],
+        ) -> core::result::Result<Vec<u8>, SpaceError> {
+            self.0.query(nsid, params).await
+        }
+
+        async fn procedure(
+            &self,
+            nsid: &str,
+            payload: &[u8],
+        ) -> core::result::Result<Vec<u8>, SpaceError> {
+            self.0.procedure(nsid, payload).await
+        }
+
+        fn guarantees_descending_rkey_order(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn epoch_member_listing_without_order_guarantee_reads_page_two_after_below_range_page_one() {
+        // The pinned `com.atproto.space.listRecords` lexicon has no sort
+        // guarantee: page 1 can contain only epoch 4 while page 2 holds epoch 5.
+        let transport = Scripted::new([
+            json!({
+                "records": [epoch_member_json(4, 0x44)],
+                "cursor": "c1",
+            }),
+            json!({
+                "records": [epoch_member_json(5, 0x55)],
+            }),
+        ]);
+        let members = block_on(store(transport.clone()).list_epoch_members(5)).unwrap();
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].device_key_pubkey.0, [0x55; 32]);
+        assert_eq!(
+            transport.replies.lock().unwrap().len(),
+            0,
+            "without a backend sort guarantee, page 2 must still be fetched"
+        );
+    }
+
     #[test]
     fn epoch_member_listing_stops_paginating_once_descending_keys_drop_below_target() {
-        let transport = Scripted::new([
+        let scripted = Scripted::new([
             json!({
                 "records": [
                     epoch_member_json(5, 0xbb),
@@ -2448,14 +2513,15 @@ mod bounded_tests {
                 "records": [epoch_member_json(0, 0x01)],
             }),
         ]);
-        let members = block_on(store(transport.clone()).list_epoch_members(5)).unwrap();
+        let transport: Arc<dyn SpaceRpc> = Arc::new(DescendingScripted(scripted.clone()));
+        let members = block_on(store(transport).list_epoch_members(5)).unwrap();
         let keys: Vec<[u8; 32]> = members
             .into_iter()
             .map(|m| m.device_key_pubkey.array::<32>("k").unwrap())
             .collect();
         assert_eq!(keys, vec![[0xaa; 32], [0xbb; 32]]);
         assert_eq!(
-            transport.replies.lock().unwrap().len(),
+            scripted.replies.lock().unwrap().len(),
             2,
             "older pages must not be fetched once descending rkeys drop below epoch 5"
         );
@@ -2463,7 +2529,7 @@ mod bounded_tests {
 
     #[test]
     fn epoch_member_range_listing_stops_after_covering_contiguous_range() {
-        let transport = Scripted::new([
+        let scripted = Scripted::new([
             json!({
                 "records": [
                     epoch_member_json(5, 0x55),
@@ -2482,12 +2548,13 @@ mod bounded_tests {
                 "records": [epoch_member_json(1, 0x11)],
             }),
         ]);
-        let ranged = block_on(store(transport.clone()).list_epoch_members_in_range(3, 4)).unwrap();
+        let transport: Arc<dyn SpaceRpc> = Arc::new(DescendingScripted(scripted.clone()));
+        let ranged = block_on(store(transport).list_epoch_members_in_range(3, 4)).unwrap();
         assert_eq!(ranged.keys().copied().collect::<Vec<_>>(), vec![3, 4]);
         assert_eq!(ranged[&3][0].device_key_pubkey.0, [0x33; 32]);
         assert_eq!(ranged[&4][0].device_key_pubkey.0, [0x44; 32]);
         assert_eq!(
-            transport.replies.lock().unwrap().len(),
+            scripted.replies.lock().unwrap().len(),
             1,
             "page 3 must not be fetched once page 2 drops below epoch 3"
         );
@@ -2495,7 +2562,8 @@ mod bounded_tests {
 
     #[test]
     fn epoch_member_listing_scans_all_pages_when_page_order_is_not_strictly_descending() {
-        // Case A: disorder within page 1 disables early termination.
+        // Case A: disorder within page 1 disables early termination even when
+        // the backend advertised descending order.
         let within_page = Scripted::new([
             json!({
                 "records": [
@@ -2508,7 +2576,8 @@ mod bounded_tests {
                 "records": [epoch_member_json(5, 0xbb)],
             }),
         ]);
-        let members = block_on(store(within_page.clone()).list_epoch_members(5)).unwrap();
+        let transport: Arc<dyn SpaceRpc> = Arc::new(DescendingScripted(within_page.clone()));
+        let members = block_on(store(transport).list_epoch_members(5)).unwrap();
         let keys: Vec<[u8; 32]> = members
             .into_iter()
             .map(|m| m.device_key_pubkey.array::<32>("k").unwrap())
@@ -2536,7 +2605,8 @@ mod bounded_tests {
                 "records": [epoch_member_json(5, 0xdd)],
             }),
         ]);
-        let members = block_on(store(cross_page.clone()).list_epoch_members(5)).unwrap();
+        let transport: Arc<dyn SpaceRpc> = Arc::new(DescendingScripted(cross_page.clone()));
+        let members = block_on(store(transport).list_epoch_members(5)).unwrap();
         assert_eq!(members.len(), 1);
         assert_eq!(members[0].device_key_pubkey.0, [0xdd; 32]);
         assert_eq!(cross_page.replies.lock().unwrap().len(), 0);
