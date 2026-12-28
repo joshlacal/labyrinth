@@ -26,20 +26,31 @@ pub struct PurgeReport {
     /// Version-3 recovery shares whose deletion from [`ShareStore`] failed,
     /// recorded as `(vdevice_id, error)`.
     ///
+    /// Preserved on every return path of [`Labyrinth::purge_account`],
+    /// including when mailbox or thread cleanup also fails. Whenever this
+    /// list is non-empty, [`Self::remote_pending`] is also set so callers
+    /// that key retries on `remote_pending.is_some()` always schedule a retry.
+    ///
     /// Because the mailbox may already have been purged (removing the virtual
-    /// device records), callers should retry these deletions via
-    /// [`Self::retry_failed_share_deletions`] or [`retry_delete_v3_shares`]
-    /// using the IDs recorded here.
+    /// device records), consumers that configure V3 recovery shares MUST
+    /// durably persist [`Self::pending_share_deletions`] alongside
+    /// `remote_pending` and replay them via
+    /// [`delete_account_remote_with_shares`] (or
+    /// [`Self::retry_failed_share_deletions`] / [`retry_delete_v3_shares`]
+    /// when only shares remain).
     pub shares_not_deleted: Vec<([u8; 16], Error)>,
     /// The server did the redaction and purge (mls-ds
     /// `deleteAccountData`); `threads` and `redacted` are then unknown and
     /// left at zero.
     pub server_side: bool,
-    /// The remote half failed with this error. Local state was still
+    /// The remote half failed with this error (including when mailbox
+    /// deletion succeeded but one or more version-3 recovery shares in
+    /// [`Self::shares_not_deleted`] failed to delete). Local state was still
     /// cleared: the caller deletes its saved state anyway and retries the
-    /// remote half later with [`delete_account_remote_with_shares`] (or
-    /// [`delete_account_remote`]), so a user can always delete their account
-    /// on this device.
+    /// remote half later with [`delete_account_remote_with_shares`] (passing
+    /// any persisted [`Self::pending_share_deletions`]), or
+    /// [`delete_account_remote`] only when no [`ShareStore`] is configured,
+    /// so a user can always delete their account on this device.
     pub remote_pending: Option<Error>,
 }
 
@@ -116,26 +127,54 @@ pub async fn retry_delete_v3_shares(
 /// server-side `deleteAccountData` (falling back to `purgeMailbox`).
 /// Idempotent.
 ///
-/// Preserved for source compatibility with callers that do not pass a
-/// [`ShareStore`]; callers that configure version-3 recovery shares should
-/// use [`delete_account_remote_with_shares`].
+/// **Legacy compatibility wrapper only:** this function does **not** delete
+/// version-3 recovery shares (neither from the mailbox nor from persisted
+/// [`PurgeReport::pending_share_deletions`]). Calling it on an account with
+/// V3 recovery shares after a failed share deletion will return `Ok(())` once
+/// the mailbox is empty without deleting the orphaned shares. Consumers that
+/// configure a [`ShareStore`] MUST persist
+/// [`PurgeReport::pending_share_deletions`] alongside `remote_pending` and
+/// call [`delete_account_remote_with_shares`] instead.
 pub async fn delete_account_remote(
     mailbox: &dyn MailboxStore,
     publishers: &[&dyn KeyPublisher],
 ) -> Result<()> {
-    delete_account_remote_with_shares(mailbox, publishers, None).await
+    delete_account_remote_with_shares(mailbox, publishers, None, &[]).await
 }
 
 /// Share-aware remote half of an account deletion, without any client state (a
 /// retry after [`Labyrinth::purge_account`] reported
-/// [`PurgeReport::remote_pending`]): retract every publisher, delete any
-/// version-3 recovery shares when `shares` is supplied (listing virtual device
-/// IDs before wiping the mailbox), then call server-side `deleteAccountData`
-/// (falling back to `purgeMailbox`). Idempotent.
+/// [`PurgeReport::remote_pending`] or [`PurgeReport::shares_not_deleted`]):
+/// retract every publisher, delete every version-3 recovery share discovered
+/// from `mailbox` unioned with `pending_share_ids` (before wiping the
+/// mailbox), then call server-side `deleteAccountData` (falling back to
+/// `purgeMailbox`). Idempotent.
+///
+/// Passing persisted `pending_share_ids` from
+/// [`PurgeReport::pending_share_deletions`] allows a single retry path to
+/// finish cleanup after both simultaneous mailbox+share failures and process
+/// restarts where the mailbox records were already purged. Returns
+/// [`Error::RecoveryShareUnavailable`] if `shares` is `None` while
+/// `pending_share_ids` is non-empty, preventing silent loss of pending share
+/// deletions.
+///
+/// # Consumer rollout checklist
+///
+/// Before enabling version-3 recovery shares, consumers (such as `catbird-mls`)
+/// should update their account-deletion retry flow to:
+/// 1. Persist both `report.remote_pending.is_some()` and
+///    `report.pending_share_deletions()` (`Vec<[u8; 16]>`) durably when
+///    [`Labyrinth::purge_account`] returns.
+/// 2. Replay pending purges (including across restarts) with
+///    `delete_account_remote_with_shares(&mailbox, &publishers, shares.as_deref(), &pending_share_ids)`
+///    instead of [`delete_account_remote`].
+/// 3. Clear the persisted pending-purge flag and `pending_share_ids` only
+///    after `delete_account_remote_with_shares` returns `Ok(())`.
 pub async fn delete_account_remote_with_shares(
     mailbox: &dyn MailboxStore,
     publishers: &[&dyn KeyPublisher],
     shares: Option<&dyn ShareStore>,
+    pending_share_ids: &[[u8; 16]],
 ) -> Result<()> {
     for p in publishers {
         match p.retract().await {
@@ -144,11 +183,18 @@ pub async fn delete_account_remote_with_shares(
         }
     }
     if let Some(shares) = shares {
-        let vids = collect_virtual_device_ids(mailbox).await?;
+        let mut vids: BTreeSet<[u8; 16]> = collect_virtual_device_ids(mailbox)
+            .await?
+            .into_iter()
+            .collect();
+        vids.extend(pending_share_ids.iter().copied());
+        let vids: Vec<[u8; 16]> = vids.into_iter().collect();
         let failed = delete_v3_shares(shares, &vids).await;
         if let Some((_, err)) = failed.into_iter().next() {
             return Err(err);
         }
+    } else if !pending_share_ids.is_empty() {
+        return Err(Error::RecoveryShareUnavailable);
     }
     match mailbox.delete_account_data().await {
         Ok(()) => Ok(()),
@@ -232,17 +278,20 @@ impl Labyrinth {
     }
 
     /// Account deletion, client-orchestrated.
+    ///
+    /// Clears local state unconditionally and returns a [`PurgeReport`] that
+    /// preserves [`PurgeReport::shares_not_deleted`] on every return path and
+    /// sets [`PurgeReport::remote_pending`] whenever any remote step
+    /// (publisher retraction, V3 share deletion, thread redaction, or mailbox
+    /// deletion) failed.
     pub async fn purge_account(&mut self) -> Result<PurgeReport> {
         self.outbox.clear();
         self.outbox_rosters.clear();
         self.owner_outbox.clear();
-        let out = self.purge_remote().await;
+        let report = self.purge_remote().await;
         self.meks.clear();
         self.pins.clear();
-        Ok(out.unwrap_or_else(|e| PurgeReport {
-            remote_pending: Some(e),
-            ..PurgeReport::default()
-        }))
+        Ok(report)
     }
 
     /// Lists virtual device IDs before mailbox deletion and deletes each
@@ -255,26 +304,49 @@ impl Labyrinth {
         Ok(delete_v3_shares(shares.store.as_ref(), &vids).await)
     }
 
-    async fn purge_remote(&mut self) -> Result<PurgeReport> {
-        let not_retracted = self.retract_publishers().await?;
-        let shares_not_deleted = self.purge_v3_shares().await?;
+    async fn purge_remote(&mut self) -> PurgeReport {
+        let mut report = PurgeReport::default();
+
+        match self.retract_publishers().await {
+            Ok(not_retracted) => report.publishers_not_retracted = not_retracted,
+            Err(e) => {
+                report.remote_pending = Some(e);
+                return report;
+            }
+        }
+
+        match self.purge_v3_shares().await {
+            Ok(shares_not_deleted) => report.shares_not_deleted = shares_not_deleted,
+            Err(e) => {
+                report.remote_pending = Some(e);
+                return report;
+            }
+        }
+
         match self.b.mailbox.delete_account_data().await {
             Ok(()) => {
-                return Ok(PurgeReport {
-                    publishers_not_retracted: not_retracted,
-                    shares_not_deleted,
-                    server_side: true,
-                    ..PurgeReport::default()
-                });
+                report.server_side = true;
+                if let Some((_, err)) = report.shares_not_deleted.first() {
+                    report.remote_pending = Some(err.clone());
+                }
+                return report;
             }
             Err(Error::NotSupported(_)) => {}
-            Err(e) => return Err(e),
+            Err(e) => {
+                report.remote_pending = Some(e);
+                return report;
+            }
         }
-        let threads = self.b.threads.list_threads().await?;
-        let mut report = PurgeReport {
-            threads: threads.len(),
-            ..PurgeReport::default()
+
+        let threads = match self.b.threads.list_threads().await {
+            Ok(threads) => threads,
+            Err(e) => {
+                report.remote_pending = Some(e);
+                return report;
+            }
         };
+        report.threads = threads.len();
+
         for t in &threads {
             let mine = match self
                 .b
@@ -287,7 +359,10 @@ impl Labyrinth {
                     report.unreachable_threads.push(t.clone());
                     continue;
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    report.remote_pending = Some(e);
+                    return report;
+                }
             };
             let ids: BTreeSet<String> = mine
                 .iter()
@@ -297,13 +372,24 @@ impl Labyrinth {
                 .collect();
             for id in ids {
                 let r = Redaction::sign(&self.did, t, &id, self.transport.as_ref());
-                report.redacted += self.b.threads.redact_item(t, &id, &r).await?;
+                match self.b.threads.redact_item(t, &id, &r).await {
+                    Ok(n) => report.redacted += n,
+                    Err(e) => {
+                        report.remote_pending = Some(e);
+                        return report;
+                    }
+                }
             }
         }
-        report.publishers_not_retracted = not_retracted;
-        report.shares_not_deleted = shares_not_deleted;
-        self.b.mailbox.purge_mailbox().await?;
-        Ok(report)
+
+        if let Err(e) = self.b.mailbox.purge_mailbox().await {
+            report.remote_pending = Some(e);
+            return report;
+        }
+        if let Some((_, err)) = report.shares_not_deleted.first() {
+            report.remote_pending = Some(err.clone());
+        }
+        report
     }
 
     /// Retracts every extra publisher; returns how many cannot.

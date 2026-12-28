@@ -190,10 +190,28 @@ fn remote_failure_still_purges_locally_and_the_retry_finishes_the_job() {
 }
 
 /// Mailbox wrapper whose `delete_account_data` returns `Error::NotSupported`,
-/// exercising the client-side fallback purge path.
+/// exercising the client-side fallback purge path. Optionally fails
+/// `purge_mailbox` while `down` is set.
 #[derive(Clone)]
 struct FallbackMailbox {
     inner: Arc<MemoryMailbox>,
+    down: Arc<AtomicBool>,
+}
+
+impl FallbackMailbox {
+    fn new(inner: MemoryMailbox) -> Self {
+        Self {
+            inner: Arc::new(inner),
+            down: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn with_down(inner: MemoryMailbox, down: Arc<AtomicBool>) -> Self {
+        Self {
+            inner: Arc::new(inner),
+            down,
+        }
+    }
 }
 
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
@@ -274,6 +292,9 @@ impl MailboxStore for FallbackMailbox {
         self.inner.publish_mailbox_keys(r).await
     }
     async fn purge_mailbox(&self) -> labyrinth::Result<()> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(Error::Backend("fallback purge connection reset".into()));
+        }
         self.inner.purge_mailbox().await
     }
     async fn delete_account_data(&self) -> labyrinth::Result<()> {
@@ -440,7 +461,10 @@ fn purge_account_server_side_reports_share_deletion_errors_and_clears_local_stat
     shares.fail_delete(true);
     let mut report = block_on(alice.purge_account()).unwrap();
     assert!(report.server_side);
-    assert!(report.remote_pending.is_none());
+    assert!(
+        matches!(report.remote_pending, Some(Error::Backend(_))),
+        "failed share deletion must set remote_pending so retry is queued"
+    );
     assert_eq!(report.shares_not_deleted.len(), 2);
     assert_eq!(report.pending_share_deletions().len(), 2);
     assert!(report.pending_share_deletions().contains(&r1.vdevice_id));
@@ -461,18 +485,20 @@ fn purge_account_server_side_reports_share_deletion_errors_and_clears_local_stat
     );
     assert_eq!(shares.ids().len(), 2);
 
-    // Retrying via the mailbox alone cannot find the already-purged virtual devices.
+    // Retrying via the mailbox alone (without persisted pending IDs) cannot find
+    // the already-purged virtual devices.
     shares.fail_delete(false);
     block_on(delete_account_remote_with_shares(
         &server_mailbox,
         &[],
         Some(&shares),
+        &[],
     ))
     .unwrap();
     assert_eq!(
         shares.ids().len(),
         2,
-        "mailbox-based retry cannot discover virtual device IDs after mailbox purge"
+        "mailbox-based retry without persisted IDs cannot discover virtual device IDs after mailbox purge"
     );
 
     // Retrying from the returned report while ShareStore is still down fails and preserves pending IDs.
@@ -492,13 +518,96 @@ fn purge_account_server_side_reports_share_deletion_errors_and_clears_local_stat
 }
 
 #[test]
+fn restart_after_completed_mailbox_purge_replays_persisted_pending_share_ids() {
+    let net = MemoryBackend::new();
+    net.register_chat_device(A, signer(1).0.verifying_key().to_bytes());
+    let shares = MemoryShares::new(A);
+    let server_mailbox = ServerSideMailbox {
+        inner: Arc::new(net.mailbox(A)),
+    };
+    let mut alice = block_on(Labyrinth::initialize(
+        A,
+        Box::new(signer(1)),
+        backends(&net, Box::new(server_mailbox.clone()), A),
+    ))
+    .unwrap();
+    alice.set_recovery_shares(Some(RecoveryShares::new(shares.boxed())));
+
+    let r1 = block_on(alice.create_recovery_code(Mechanism::Code)).unwrap();
+    let r2 = block_on(alice.create_recovery_code(Mechanism::Code)).unwrap();
+
+    // Mailbox deletion succeeds, but share deletion fails.
+    shares.fail_delete(true);
+    let report = block_on(alice.purge_account()).unwrap();
+    assert!(report.server_side);
+    assert!(report.remote_pending.is_some());
+    let persisted_ids = report.pending_share_deletions();
+    assert_eq!(persisted_ids.len(), 2);
+    assert!(persisted_ids.contains(&r1.vdevice_id));
+    assert!(persisted_ids.contains(&r2.vdevice_id));
+    assert!(
+        block_on(server_mailbox.list_virtual_devices())
+            .unwrap()
+            .is_empty(),
+        "mailbox records are already gone before restart"
+    );
+
+    // Simulate process restart: drop both client and PurgeReport, keeping only
+    // persisted_ids and the remote_pending flag.
+    drop(report);
+    drop(alice);
+
+    // Omitting ShareStore when persisted pending share IDs exist must fail loudly.
+    assert!(matches!(
+        block_on(delete_account_remote_with_shares(
+            &server_mailbox,
+            &[],
+            None,
+            &persisted_ids,
+        )),
+        Err(Error::RecoveryShareUnavailable)
+    ));
+    assert_eq!(shares.ids().len(), 2);
+
+    // While ShareStore is still down, replay returns Err and keeps shares untouched.
+    assert!(
+        block_on(delete_account_remote_with_shares(
+            &server_mailbox,
+            &[],
+            Some(&shares),
+            &persisted_ids,
+        ))
+        .is_err()
+    );
+    assert_eq!(shares.ids().len(), 2);
+
+    // Once ShareStore recovers, replay deletes both shares even though the mailbox is empty.
+    shares.fail_delete(false);
+    block_on(delete_account_remote_with_shares(
+        &server_mailbox,
+        &[],
+        Some(&shares),
+        &persisted_ids,
+    ))
+    .unwrap();
+    assert!(shares.ids().is_empty());
+
+    // Replaying again is idempotent.
+    block_on(delete_account_remote_with_shares(
+        &server_mailbox,
+        &[],
+        Some(&shares),
+        &persisted_ids,
+    ))
+    .unwrap();
+}
+
+#[test]
 fn purge_account_fallback_deletes_v3_shares_and_reports_share_deletion_errors() {
     let net = MemoryBackend::new();
     net.register_chat_device(A, signer(1).0.verifying_key().to_bytes());
     let shares = MemoryShares::new(A);
-    let fallback = FallbackMailbox {
-        inner: Arc::new(net.mailbox(A)),
-    };
+    let fallback = FallbackMailbox::new(net.mailbox(A));
     let mut alice = block_on(Labyrinth::initialize(
         A,
         Box::new(signer(1)),
@@ -510,11 +619,12 @@ fn purge_account_fallback_deletes_v3_shares_and_reports_share_deletion_errors() 
     let r1 = block_on(alice.create_recovery_code(Mechanism::Code)).unwrap();
     assert!(shares.contains(&r1.vdevice_id));
 
-    // When delete_share fails, the fallback path still completes and surfaces the error.
+    // When delete_share fails, the fallback path still completes and surfaces both
+    // shares_not_deleted and remote_pending so retry is queued.
     shares.fail_delete(true);
     let report = block_on(alice.purge_account()).unwrap();
     assert!(!report.server_side);
-    assert!(report.remote_pending.is_none());
+    assert!(matches!(report.remote_pending, Some(Error::Backend(_))));
     assert_eq!(report.shares_not_deleted.len(), 1);
     assert_eq!(report.shares_not_deleted[0].0, r1.vdevice_id);
     assert!(matches!(report.shares_not_deleted[0].1, Error::Backend(_)));
@@ -541,9 +651,7 @@ fn purge_account_fallback_deletes_v3_shares_and_reports_share_deletion_errors() 
     let net2 = MemoryBackend::new();
     net2.register_chat_device(A, signer(3).0.verifying_key().to_bytes());
     let shares2 = MemoryShares::new(A);
-    let fallback2 = FallbackMailbox {
-        inner: Arc::new(net2.mailbox(A)),
-    };
+    let fallback2 = FallbackMailbox::new(net2.mailbox(A));
     let mut alice2 = block_on(Labyrinth::initialize(
         A,
         Box::new(signer(3)),
@@ -559,6 +667,137 @@ fn purge_account_fallback_deletes_v3_shares_and_reports_share_deletion_errors() 
     assert!(report2.remote_pending.is_none());
     assert!(report2.shares_not_deleted.is_empty());
     assert!(shares2.ids().is_empty());
+}
+
+#[test]
+fn simultaneous_mailbox_and_share_failures_preserve_pending_ids_and_replay_cleanly() {
+    // 1. Server-side delete_account_data failure + share deletion failure.
+    let net = MemoryBackend::new();
+    let down = Arc::new(AtomicBool::new(true));
+    net.register_chat_device(A, signer(1).0.verifying_key().to_bytes());
+    net.register_chat_device(B, signer(2).0.verifying_key().to_bytes());
+    let shares = MemoryShares::new(A);
+    let flaky = FlakyMailbox {
+        inner: Arc::new(net.mailbox(A)),
+        down: down.clone(),
+    };
+    let mut alice = block_on(Labyrinth::initialize(
+        A,
+        Box::new(signer(1)),
+        backends(&net, Box::new(flaky.clone()), A),
+    ))
+    .unwrap();
+    alice.set_recovery_shares(Some(RecoveryShares::new(shares.boxed())));
+    let _bob = block_on(Labyrinth::initialize(
+        B,
+        Box::new(signer(2)),
+        backends(&net, Box::new(net.mailbox(B)), B),
+    ))
+    .unwrap();
+    block_on(alice.resolve_roster(&[A, B])).unwrap();
+
+    let r1 = block_on(alice.create_recovery_code(Mechanism::Code)).unwrap();
+    let r2 = block_on(alice.create_recovery_code(Mechanism::Code)).unwrap();
+    assert_eq!(shares.ids().len(), 2);
+
+    // Both mailbox and ShareStore fail during purge_account.
+    shares.fail_delete(true);
+    let report = block_on(alice.purge_account()).unwrap();
+    assert!(matches!(report.remote_pending, Some(Error::Backend(_))));
+    assert!(!report.server_side);
+    // Failed share IDs must be preserved even though delete_account_data returned Err.
+    let pending_ids = report.pending_share_deletions();
+    assert_eq!(pending_ids.len(), 2);
+    assert!(pending_ids.contains(&r1.vdevice_id));
+    assert!(pending_ids.contains(&r2.vdevice_id));
+    // Local state was still cleared.
+    assert!(alice.peer_pin(B).is_none());
+    assert_eq!(shares.ids().len(), 2);
+
+    // Mailbox recovers while ShareStore still fails: retry must fail BEFORE wiping
+    // the mailbox so virtual devices remain intact for subsequent retries.
+    down.store(false, Ordering::SeqCst);
+    assert!(
+        block_on(delete_account_remote_with_shares(
+            &flaky,
+            &[],
+            Some(&shares),
+            &pending_ids,
+        ))
+        .is_err()
+    );
+    assert_eq!(shares.ids().len(), 2);
+    assert_eq!(block_on(flaky.list_virtual_devices()).unwrap().len(), 2);
+
+    // ShareStore recovers while mailbox is down again: shares are deleted, mailbox fails.
+    shares.fail_delete(false);
+    down.store(true, Ordering::SeqCst);
+    assert!(
+        block_on(delete_account_remote_with_shares(
+            &flaky,
+            &[],
+            Some(&shares),
+            &pending_ids,
+        ))
+        .is_err()
+    );
+    assert!(shares.ids().is_empty());
+
+    // Both up: retry finishes deleting the mailbox and is idempotent.
+    down.store(false, Ordering::SeqCst);
+    block_on(delete_account_remote_with_shares(
+        &flaky,
+        &[],
+        Some(&shares),
+        &pending_ids,
+    ))
+    .unwrap();
+    assert!(shares.ids().is_empty());
+    assert!(block_on(flaky.list_devices()).unwrap().is_empty());
+    block_on(delete_account_remote_with_shares(
+        &flaky,
+        &[],
+        Some(&shares),
+        &pending_ids,
+    ))
+    .unwrap();
+
+    // 2. Fallback purge_mailbox failure + share deletion failure.
+    let net2 = MemoryBackend::new();
+    let down2 = Arc::new(AtomicBool::new(true));
+    net2.register_chat_device(A, signer(3).0.verifying_key().to_bytes());
+    let shares2 = MemoryShares::new(A);
+    let flaky_fallback = FallbackMailbox::with_down(net2.mailbox(A), down2.clone());
+    let mut alice2 = block_on(Labyrinth::initialize(
+        A,
+        Box::new(signer(3)),
+        backends(&net2, Box::new(flaky_fallback.clone()), A),
+    ))
+    .unwrap();
+    alice2.set_recovery_shares(Some(RecoveryShares::new(shares2.boxed())));
+    let r3 = block_on(alice2.create_recovery_code(Mechanism::Code)).unwrap();
+
+    shares2.fail_delete(true);
+    let report2 = block_on(alice2.purge_account()).unwrap();
+    assert!(matches!(report2.remote_pending, Some(Error::Backend(_))));
+    assert!(!report2.server_side);
+    assert_eq!(
+        report2.pending_share_deletions(),
+        vec![r3.vdevice_id],
+        "fallback purge_mailbox error must not discard shares_not_deleted"
+    );
+
+    down2.store(false, Ordering::SeqCst);
+    shares2.fail_delete(false);
+    block_on(delete_account_remote_with_shares(
+        &flaky_fallback,
+        &[],
+        Some(&shares2),
+        &report2.pending_share_deletions(),
+    ))
+    .unwrap();
+    assert!(shares2.ids().is_empty());
+    assert!(block_on(flaky_fallback.list_devices()).unwrap().is_empty());
 }
 
 #[test]
@@ -581,10 +820,12 @@ fn delete_account_remote_with_shares_deletes_v3_shares_retries_on_failure_and_is
     let r1 = block_on(alice.create_recovery_code(Mechanism::Code)).unwrap();
     assert!(shares.contains(&r1.vdevice_id));
 
-    // Mailbox is down during purge_account; local state clears and remote_pending is set.
+    // Mailbox is down during purge_account; local state clears, remote_pending is set,
+    // and failed share IDs are preserved in PurgeReport.
     shares.fail_delete(true);
     let report = block_on(alice.purge_account()).unwrap();
     assert!(report.remote_pending.is_some());
+    assert_eq!(report.pending_share_deletions(), vec![r1.vdevice_id]);
     assert!(shares.contains(&r1.vdevice_id));
 
     // Mailbox recovers, but ShareStore still fails: delete_account_remote_with_shares must fail
@@ -594,7 +835,8 @@ fn delete_account_remote_with_shares_deletes_v3_shares_retries_on_failure_and_is
         block_on(delete_account_remote_with_shares(
             &flaky,
             &[],
-            Some(&shares)
+            Some(&shares),
+            &report.pending_share_deletions(),
         ))
         .is_err()
     );
@@ -610,6 +852,7 @@ fn delete_account_remote_with_shares_deletes_v3_shares_retries_on_failure_and_is
         &flaky,
         &[],
         Some(&shares),
+        &report.pending_share_deletions(),
     ))
     .unwrap();
     assert!(shares.ids().is_empty());
@@ -620,6 +863,7 @@ fn delete_account_remote_with_shares_deletes_v3_shares_retries_on_failure_and_is
         &flaky,
         &[],
         Some(&shares),
+        &report.pending_share_deletions(),
     ))
     .unwrap();
 }
