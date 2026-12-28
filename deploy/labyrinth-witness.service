@@ -1,0 +1,53 @@
+# Labyrinth witness (#labyrinth_witness)
+#
+# Installation, keys, backups and rollback: deploy/README.md
+# IMAGE and RUN_AS belong to one server. Set them in a drop-in, never here.
+
+[Unit]
+Description=Labyrinth witness (#labyrinth_witness)
+Documentation=https://github.com/joshlacal/labyrinth/blob/main/deploy/README.md
+Wants=network-online.target
+Requires=docker.service
+After=docker.service network-online.target
+
+[Service]
+Type=exec
+Environment=IMAGE=
+Environment=RUN_AS=
+Environment=LABYRINTH_WITNESS_BIND=0.0.0.0:8081
+Environment=LABYRINTH_WITNESS_DID=did:web:witness.catbird.blue
+Environment=LABYRINTH_WITNESS_DB=/data/witness.db
+Environment=LABYRINTH_WITNESS_SIGNING_KEY_FILE=/keys/signing.key
+# Run the image that was reviewed, not whatever a tag points at today.
+ExecStartPre=/bin/sh -c 'printf "%%s" "$$IMAGE" | grep -Eq "@sha256:[0-9a-f]{64}$$" || { echo "IMAGE must end in @sha256:<digest>" >&2; exit 1; }'
+ExecStartPre=/bin/sh -c 'printf "%%s" "$$RUN_AS" | grep -Eq "^[1-9][0-9]*:[1-9][0-9]*$$" || { echo "RUN_AS must be a numeric uid:gid other than root" >&2; exit 1; }'
+ExecStartPre=/bin/sh -c 'docker image inspect "$$IMAGE" >/dev/null 2>&1 || exec docker pull --quiet "$$IMAGE"'
+ExecStartPre=/bin/sh -c 'docker network inspect labyrinth-witness >/dev/null 2>&1 || exec docker network create labyrinth-witness'
+ExecStartPre=-/bin/sh -c 'docker rm --force labyrinth-witness >/dev/null 2>&1'
+ExecStart=/usr/bin/docker run --rm --name labyrinth-witness \
+  --user ${RUN_AS} \
+  --read-only \
+  --tmpfs /tmp:size=16m \
+  --cap-drop ALL \
+  --security-opt no-new-privileges \
+  --pids-limit 256 \
+  --memory 512m \
+  --log-driver none \
+  --network labyrinth-witness \
+  --publish 127.0.0.1:8081:8081 \
+  --mount type=bind,source=/var/lib/labyrinth-witness,target=/data \
+  --mount type=bind,source=/etc/labyrinth-witness/keys,target=/keys,readonly \
+  --env LABYRINTH_WITNESS_BIND \
+  --env LABYRINTH_WITNESS_DID \
+  --env LABYRINTH_WITNESS_DB \
+  --env LABYRINTH_WITNESS_SIGNING_KEY_FILE \
+  ${IMAGE}
+ExecStartPost=/usr/bin/curl --fail --silent --show-error --output /dev/null --max-time 5 --retry 30 --retry-delay 1 --retry-all-errors http://127.0.0.1:8081/health
+ExecStop=/usr/bin/docker stop --time 20 labyrinth-witness
+Restart=always
+RestartSec=5
+TimeoutStartSec=300
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
