@@ -59,8 +59,14 @@ jobs:
   msrv:
     name: MSRV (Rust 1.89)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # Overrides any rust-toolchain.toml in the repository.
+      RUSTUP_TOOLCHAIN: '1.89'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Check out Petrel and the Spaces compatibility crate
         run: |
           git init -q ../Petrel
