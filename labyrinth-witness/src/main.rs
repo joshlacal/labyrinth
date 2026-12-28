@@ -17,6 +17,21 @@ fn parse_bool_env(name: &str) -> bool {
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
+/// Resolve on SIGTERM, which service managers and `docker stop` send, or on Ctrl-C.
+async fn shutdown_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            _ = terminate.recv() => Ok(()),
+            interrupted = tokio::signal::ctrl_c() => interrupted,
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -33,7 +48,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let service_endpoint = std::env::var("LABYRINTH_WITNESS_PUBLIC_ENDPOINT").ok();
     let db_path = std::env::var("LABYRINTH_WITNESS_DB")
         .ok()
-        .map(PathBuf::from);
+        .filter(|path| !path.trim().is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            WitnessError::Config(
+                "missing LABYRINTH_WITNESS_DB (set :memory: for a throwaway run)".into(),
+            )
+        })?;
     let scrub_legacy_keys = parse_bool_env("LABYRINTH_WITNESS_SCRUB_LEGACY_KEYS");
 
     let key_file = std::env::var("LABYRINTH_WITNESS_SIGNING_KEY_FILE").ok();
@@ -61,7 +82,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = WitnessState::open(WitnessConfig {
         service_did,
         service_endpoint,
-        db_path,
+        db_path: Some(db_path),
         signing_seed,
         scrub_legacy_keys,
         key_resolver: network_key_resolver()?,
@@ -72,7 +93,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         addr = %server.addr(),
         "labyrinth-witness listening"
     );
-    tokio::signal::ctrl_c().await?;
+    shutdown_signal().await?;
     server.shutdown().await;
     Ok(())
 }
