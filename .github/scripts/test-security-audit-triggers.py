@@ -10,9 +10,11 @@ Verifies that:
      workflow itself (including every .github/scripts/* helper it invokes).
   3. Non-audit changes (Rust source-only edits, unrelated .cargo files such as
      .cargo/mutants.toml, and docs-only edits) do not trigger security-audit.
-  4. Docs-only PRs skip only the intended workflows (ci.yml, security-audit.yml,
-     workflow-lint.yml) while still running docs-pages.yml for docs/** changes,
-     and mixed docs + audit-input PRs still trigger security-audit.yml.
+  4. Docs-only PRs skip security-audit.yml and workflow-lint.yml at the trigger
+     level, trigger ci.yml unconditionally so its job-level `changes` filter skips
+     heavy Rust jobs without stalling required checks, still run docs-pages.yml for
+     docs/** changes, and mixed docs + audit-input PRs still trigger
+     security-audit.yml and ci.yml code checks.
 """
 
 from __future__ import annotations
@@ -175,6 +177,23 @@ def workflow_runs_on_pr(workflow_path: Path, changed_files: list[str]) -> bool:
     return True
 
 
+def ci_code_jobs_run_on_pr(workflow_path: Path, changed_files: list[str]) -> bool:
+    """Return True if ci.yml's job-level `changes` filter marks `changed_files` as code."""
+    workflow_text = workflow_path.read_text(encoding="utf-8")
+    changes_match = re.search(
+        r"(?m)^  changes:\n((?:    .*\n| *\n)+)",
+        workflow_text,
+    )
+    assert changes_match is not None, f"Could not locate `changes` job in {workflow_path}"
+    changes_block = changes_match.group(1)
+    ignore_patterns = [
+        strip_yaml_scalar(pat)
+        for pat in re.findall(r"--ignore\s+('[^']+'|\"[^\"]+\"|\S+)", changes_block)
+    ]
+    assert ignore_patterns, f"Expected `--ignore` patterns in `changes` job of {workflow_path}"
+    return any(not matches_any(f, ignore_patterns) for f in changed_files)
+
+
 class SecurityAuditTriggerTests(unittest.TestCase):
     def test_glob_matcher_semantics(self) -> None:
         self.assertTrue(matches_any("Cargo.toml", ["**/Cargo.toml"]))
@@ -295,22 +314,36 @@ class SecurityAuditTriggerTests(unittest.TestCase):
         docs_pages = WORKFLOWS_DIR / "docs-pages.yml"
         workflow_lint = WORKFLOWS_DIR / "workflow-lint.yml"
 
-        # Book/docs edits under docs/** still validate the docs build, while skipping
-        # CI, security-audit, and workflow-lint.
+        # ci.yml keeps pull_request unfiltered so the required `rust` gate never stalls,
+        # while push retains paths-ignore and the `changes` job filters docs/markdown.
+        ci_triggers = parse_workflow_on(ci)
+        self.assertIn("pull_request", ci_triggers)
+        self.assertNotIn("paths", ci_triggers["pull_request"])
+        self.assertNotIn("paths-ignore", ci_triggers["pull_request"])
+        self.assertEqual(
+            ci_triggers["push"].get("paths-ignore"),
+            ["docs/**", "**/*.md"],
+        )
+
+        # Book/docs edits under docs/** still validate the docs build, trigger ci.yml's
+        # lightweight gate with code=false, and skip security-audit and workflow-lint.
         docs_tree_changes = ["docs/book/src/intro.md", "docs/design.md"]
         self.assertTrue(workflow_runs_on_pr(docs_pages, docs_tree_changes))
-        self.assertFalse(workflow_runs_on_pr(ci, docs_tree_changes))
+        self.assertTrue(workflow_runs_on_pr(ci, docs_tree_changes))
+        self.assertFalse(ci_code_jobs_run_on_pr(ci, docs_tree_changes))
         self.assertFalse(workflow_runs_on_pr(SECURITY_AUDIT_WORKFLOW, docs_tree_changes))
         self.assertFalse(workflow_runs_on_pr(workflow_lint, docs_tree_changes))
 
-        # Top-level Markdown-only edits skip all four PR workflows.
+        # Top-level Markdown-only edits skip docs-pages, security-audit, and workflow-lint,
+        # while ci.yml triggers unconditionally and skips heavy Rust jobs at job level.
         markdown_only = ["README.md", "SECURITY.md"]
         self.assertFalse(workflow_runs_on_pr(docs_pages, markdown_only))
-        self.assertFalse(workflow_runs_on_pr(ci, markdown_only))
+        self.assertTrue(workflow_runs_on_pr(ci, markdown_only))
+        self.assertFalse(ci_code_jobs_run_on_pr(ci, markdown_only))
         self.assertFalse(workflow_runs_on_pr(SECURITY_AUDIT_WORKFLOW, markdown_only))
         self.assertFalse(workflow_runs_on_pr(workflow_lint, markdown_only))
 
-        # Mixing docs with an audit input still triggers security-audit (and CI).
+        # Mixing docs with an audit input still triggers security-audit and CI code jobs.
         for audit_input in (
             "rust-toolchain.toml",
             ".cargo/config.toml",
@@ -322,6 +355,7 @@ class SecurityAuditTriggerTests(unittest.TestCase):
             with self.subTest(mixed_with=audit_input):
                 self.assertTrue(workflow_runs_on_pr(SECURITY_AUDIT_WORKFLOW, mixed))
                 self.assertTrue(workflow_runs_on_pr(ci, mixed))
+                self.assertTrue(ci_code_jobs_run_on_pr(ci, mixed))
                 self.assertTrue(workflow_runs_on_pr(docs_pages, mixed))
 
 
