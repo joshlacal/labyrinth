@@ -1,5 +1,12 @@
 [workspace]
-members = [".", "labyrinth-protocol", "labyrinth-service-auth", "labyrinth-witness", "labyrinth-recovery"]
+members = [
+    ".",
+    "labyrinth-protocol",
+    "labyrinth-service-auth",
+    "labyrinth-service-common",
+    "labyrinth-witness",
+    "labyrinth-recovery",
+]
 resolver = "2"
 
 [workspace.dependencies]
@@ -19,6 +26,7 @@ k256 = { version = "0.14", features = ["ecdsa"] }
 labyrinth = { path = "." }
 labyrinth-protocol = { path = "labyrinth-protocol" }
 labyrinth-service-auth = { path = "labyrinth-service-auth" }
+labyrinth-service-common = { path = "labyrinth-service-common" }
 ml-kem = { version = "0.3", features = ["zeroize", "hazmat"] }
 multibase = "0.9"
 p256 = { version = "0.14", features = ["ecdsa"] }
