@@ -1,0 +1,120 @@
+{
+  "description": "Cross-language golden test vectors for Partridge v2 O(1) channel archive eras, one-way era chain, Mode A / Mode B epoch keys, senderBatchKey, mekId, deterministic eraLink, 0xFF01 / 0xFF03 Welcome extensions, per-era shard capability derivation, and deterministic k=2 recent-sender witness sampling (Spec §7.1–§7.3).",
+  "era0": {
+    "chainKeysHex": [
+      "365843e7de94cb343d5374c9a700cf39d2ceee6cce2d98826eceec62762c2ec2",
+      "bd9165d35d0109ed1b129c8cec3f54ecadc9a6991e513c54fd6bb6fabb66bd51",
+      "a30777821f75a7efb2546f45fb494179ad08c6e5910f54f476de399f2b765561",
+      "99c25c447e823839a9d076146a73f0f1abf64b0b0a0c1feb7fd44685ef800b45"
+    ],
+    "eraReadSecretHex": "a7fdea8f6b9aa1db2fd8cbab4d683ffb2149ea784b05035ec538305a916de7ca",
+    "eraRootHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+    "exporterContextCborHex": "a4656572614964006a67656e65726174696f6e036c6f70656e696e6745706f6368006e636f6e766572736174696f6e49645011111111222243338444555555555555"
+  },
+  "era1": {
+    "eraRootHex": "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40",
+    "exporterContextCborHex": "a4656572614964016a67656e65726174696f6e036c6f70656e696e6745706f6368046e636f6e766572736174696f6e49645011111111222243338444555555555555"
+  },
+  "eraLink": {
+    "aadCborHex": "a3656572614964016a67656e65726174696f6e036e636f6e766572736174696f6e49645011111111222243338444555555555555",
+    "ciphertextHex": "02000000000000000000000000000000000000000000000000163bf992848cc00851afda6f6a5fc0a8092e4a73fd62454c94f2365bc3efd689bf9f0aeb6630b4d617e3a0a435731daa40dd560af27bf6cc41e0fe8049d0c00d3e1b2cb5fcc7fd8579b5b4b8d96f2902ca50f701f22b66e5ea552d9fd49bc3a542595409ddd5bc279d9d94a2a8f7290496b5fd97eefaa576512bdf2104734079adebaeaa2602a2d76e4cc4fa",
+    "deterministicNonceHex": "000000000000000000000000000000000000000000000000",
+    "eraId": 1,
+    "eraLinkKeyHex": "3e044ced0cba7b7c0955010dc9e5628a191a2558fced185e8542162b0e1c42f1",
+    "generation": 3,
+    "openingEpoch": 4,
+    "prevEraId": 0,
+    "prevGeneration": 3,
+    "prevOpeningEpoch": 0
+  },
+  "extensions": {
+    "ff01SharedJoinEpoch2": {
+      "chainKeyAtJoinEpoch": {
+        "$bytes": "owd3gh91p++yVG9F+0lBea0IxuWRD1T0dt45nyt2VWE"
+      },
+      "eraId": 0,
+      "eraReadSecret": {
+        "$bytes": "p/3qj2uaodsv2MurTWg/+yFJ6nhLBQNexTgwWpFt58o"
+      },
+      "openingEpoch": 0
+    },
+    "ff03CborHex": "a2617601646572617382a46565726149640167657261526f6f7458202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f406a67656e65726174696f6e036c6f70656e696e6745706f636804a46565726149640067657261526f6f7458200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f206a67656e65726174696f6e036c6f70656e696e6745706f636800"
+  },
+  "inputs": {
+    "conversationId": "11111111-2222-4333-8444-555555555555",
+    "conversationIdBytes16Hex": "11111111222243338444555555555555",
+    "era0": {
+      "eraId": 0,
+      "openingEpoch": 0
+    },
+    "era1": {
+      "eraId": 1,
+      "openingEpoch": 4
+    },
+    "generation": 3,
+    "senderDid": "did:plc:alice0000000000000000000"
+  },
+  "labels": {
+    "channelEpochExporter": "blue.catbird.partridge.channel-epoch.v2",
+    "epochMekIdInfo": "blue.catbird.partridge.epoch-mek-id.v2\\0",
+    "eraChainInitInfo": "blue.catbird.partridge.era-chain.v2\\0",
+    "eraChainStepDomain": "blue.catbird.partridge.era-chain-step.v2\\0",
+    "eraLinkKeyInfo": "blue.catbird.partridge.era-link.v2\\0",
+    "eraMsgKeyInfo": "blue.catbird.partridge.era-msg.v2\\0",
+    "eraReadCapSalt": "blue.catbird.partridge.era-read-cap.v2",
+    "eraReadSecretInfo": "blue.catbird.partridge.era-read.v2\\0",
+    "eraRootExporter": "blue.catbird.partridge.history-era-root.v2",
+    "senderBatchKeyInfo": "blue.catbird.partridge.sender-batch.v2\\0"
+  },
+  "modeA": {
+    "epoch": 2,
+    "epochArchiveKeyHex": "a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0",
+    "exporterContextCborHex": "a36565706f6368026a67656e65726174696f6e036e636f6e766572736174696f6e49645011111111222243338444555555555555",
+    "mekIdHex": "222c0b702618261be07281a4",
+    "senderBatchKeyHex": "74568014cf5a88e2b5cb04c96459e9eae8873a534e06a2ee7c286d5e9088b054"
+  },
+  "modeB": {
+    "chainStep": 2,
+    "epoch": 2,
+    "epochArchiveKeyHex": "3c4b8c70d4ecce18a6c0021329f9328f8c46586ee9cc9932e90e626fcbbd7a00",
+    "mekIdHex": "88d4294f829dbff63288b9ea",
+    "senderBatchKeyHex": "6f1af41b57a9e4b6a12fe8ed8698308c6fbf705283e646ce0e6555753de03272"
+  },
+  "referenceChecker": "tests/check_partridge_v2_vectors.py",
+  "schemaVersion": 1,
+  "shardCapability": {
+    "ed25519PubkeyHex": "2c9461febdf9c05daa1864f7f2db122102b0b765b2992ea4f6bef8ca425d2b5b",
+    "ed25519SeedHex": "d0a0f65b358825b5c40f1bd47ad7443d3ae2b438bdfcf71b4afe53bec4a7dd29",
+    "spaceUri": "at:space/did:plc:alice0000000000000000000/blue.catbird.partridge.conversation/11111111-2222-4333-8444-555555555555-3-0"
+  },
+  "witnessSelection": {
+    "candidateScores": [
+      {
+        "did": "did:plc:bob000000000000000000000",
+        "sha256Hex": "f7aeb91a44152a9fb749742a5905ebdeb268241fde0b1ce9ed37e9b4c3070ca9"
+      },
+      {
+        "did": "did:plc:carol0000000000000000000",
+        "sha256Hex": "d83a282d2edd3fa583808a486081c1acbd8781422adba3a5bc3795d6a15e3487"
+      },
+      {
+        "did": "did:plc:dave00000000000000000000",
+        "sha256Hex": "5bcd224fe33b3f6b1db9f1a9d62f8b98c4813f29f86fec40735948834e9fdebf"
+      }
+    ],
+    "lookbackSenders": [
+      "did:plc:alice0000000000000000000",
+      "did:plc:bob000000000000000000000",
+      "did:plc:carol0000000000000000000",
+      "did:plc:dave00000000000000000000",
+      "did:plc:bob000000000000000000000",
+      "did:plc:carol0000000000000000000"
+    ],
+    "messageSenderDid": "did:plc:alice0000000000000000000",
+    "selectedWitnesses": [
+      "did:plc:dave00000000000000000000",
+      "did:plc:carol0000000000000000000"
+    ],
+    "seq": 128
+  }
+}

@@ -19,10 +19,17 @@ use super::Labyrinth;
 use super::circle_ops::VerifiedOwnerState;
 use super::circle_roster::CircleOwnerState;
 use crate::aead::{self, Suite};
+use crate::channel_archive::keyring::{
+    ChannelKeyringChunk, ChannelKeyringEntry, channel_keyring_rkey, merge_channel_keyring_entries,
+    open_channel_keyring_chunk, parse_channel_keyring_rkey, seal_channel_keyring_chunk,
+    shard_channel_keyring_entries,
+};
 use crate::encoding::{kdf32, minos_salt, random};
 use crate::epoch::EpochKeys as _;
 use crate::padding::{pad, unpad};
-use crate::records::{CircleOwnerStateRecord, ReadStateRecord, ms_from_datetime, nsid};
+use crate::records::{
+    ChannelKeyringRecord, CircleOwnerStateRecord, ReadStateRecord, ms_from_datetime, nsid,
+};
 use crate::{Error, Result};
 
 const READ_STATE_KDF_LABEL: &[u8] = b"catbird.labyrinth.read_state.v1\0";
@@ -615,6 +622,207 @@ impl Labyrinth {
                 cas_version,
                 epoch: record.epoch,
             });
+        }
+        Ok(out)
+    }
+
+    async fn decrypt_channel_keyring_record(
+        &mut self,
+        rkey: &str,
+        record: &ChannelKeyringRecord,
+        cas_version: u64,
+    ) -> Result<ChannelKeyringChunk> {
+        record.check()?;
+        if record.rkey() != rkey {
+            return Err(Error::Malformed("channelKeyring rkey mismatch"));
+        }
+        let root = self.root_for_owner_state_epoch(record.epoch).await?;
+        let did = self.did.clone();
+        let chunk = open_channel_keyring_chunk(&root, &did, record, cas_version)?;
+        self.confirm_owner_state_version(nsid::CHANNEL_KEYRING, rkey, cas_version)?;
+        Ok(chunk)
+    }
+
+    async fn encrypt_channel_keyring_chunk(
+        &mut self,
+        chunk: &ChannelKeyringChunk,
+        cas_version: u64,
+        updated_at: String,
+    ) -> Result<ChannelKeyringRecord> {
+        chunk.validate()?;
+        self.sync_epochs_for_archive().await?;
+        let epoch_seq = self.latest;
+        let root = *self.epoch_secret(epoch_seq).await?.root();
+        seal_channel_keyring_chunk(&root, epoch_seq, &self.did, chunk, cas_version, updated_at)
+    }
+
+    /// Fetch and decrypt all sharded `blue.catbird.partridge.channelKeyring` chunks for
+    /// `(conversation_id, generation)` across current and historical mailbox epochs.
+    pub async fn get_channel_keyring(
+        &mut self,
+        conversation_id: &str,
+        generation: u64,
+    ) -> Result<Vec<ChannelKeyringEntry>> {
+        let _ = channel_keyring_rkey(conversation_id, generation, 0)?;
+        self.seed_store_writer_floors();
+        self.seed_store_owner_state_floors();
+        let rows = self.b.mailbox.list_channel_keyrings_versioned().await?;
+        self.sync_store_writer_floors()?;
+        self.sync_store_owner_state_floors()?;
+
+        let mut chunks: Vec<(u16, ChannelKeyringChunk)> = Vec::new();
+        for (rkey, record, _cid, cas_version) in rows {
+            let Ok((cid, rec_gen, chunk_idx)) = parse_channel_keyring_rkey(&rkey) else {
+                continue;
+            };
+            if cid != conversation_id || rec_gen != generation {
+                continue;
+            }
+            let chunk = self
+                .decrypt_channel_keyring_record(&rkey, &record, cas_version)
+                .await?;
+            chunks.push((chunk_idx, chunk));
+        }
+        chunks.sort_by_key(|(idx, _)| *idx);
+        let mut combined = Vec::new();
+        for (_, chunk) in chunks {
+            combined = merge_channel_keyring_entries(&combined, &chunk.entries, generation)?;
+        }
+        Ok(combined)
+    }
+
+    /// Merge `incoming` era/epoch entries into sharded `blue.catbird.partridge.channelKeyring`
+    /// records (`rkey = <conversationId>-<generation>-<chunk4>`, max 256 entries/shard) in this
+    /// account's personal `OwnerMailbox` Space via optimistic `swapRecord` CAS.
+    ///
+    /// Unchanged existing shards are skipped to keep incremental writes $O(1)$.
+    /// Returns all active shard records for `(conversation_id, generation)` sorted by `chunkIndex`.
+    pub async fn upsert_channel_keyring_entries(
+        &mut self,
+        conversation_id: &str,
+        generation: u64,
+        incoming: Vec<ChannelKeyringEntry>,
+    ) -> Result<Vec<ChannelKeyringRecord>> {
+        let _ = channel_keyring_rkey(conversation_id, generation, 0)?;
+        if incoming.is_empty() {
+            return Err(Error::Malformed(
+                "channelKeyring upsert requires >= 1 entry",
+            ));
+        }
+        let mut pending = merge_channel_keyring_entries(&[], &incoming, generation)?;
+
+        for attempt in 0..CAS_MAX_ATTEMPTS {
+            self.seed_store_writer_floors();
+            self.seed_store_owner_state_floors();
+            let rows = self.b.mailbox.list_channel_keyrings_versioned().await?;
+            self.sync_store_writer_floors()?;
+            self.sync_store_owner_state_floors()?;
+
+            let mut existing_chunks: std::collections::BTreeMap<
+                u16,
+                (
+                    ChannelKeyringRecord,
+                    ChannelKeyringChunk,
+                    Option<String>,
+                    u64,
+                ),
+            > = std::collections::BTreeMap::new();
+            let mut existing_entries: Vec<ChannelKeyringEntry> = Vec::new();
+
+            for (rkey, record, cid, cas_version) in rows {
+                let Ok((cid_str, rec_gen, chunk_idx)) = parse_channel_keyring_rkey(&rkey) else {
+                    continue;
+                };
+                if cid_str != conversation_id || rec_gen != generation {
+                    continue;
+                }
+                let chunk = self
+                    .decrypt_channel_keyring_record(&rkey, &record, cas_version)
+                    .await?;
+                existing_entries =
+                    merge_channel_keyring_entries(&existing_entries, &chunk.entries, generation)?;
+                existing_chunks.insert(chunk_idx, (record, chunk, cid, cas_version));
+            }
+
+            let merged = merge_channel_keyring_entries(&existing_entries, &pending, generation)?;
+            pending = merged.clone();
+            let target_chunks = shard_channel_keyring_entries(conversation_id, generation, merged)?;
+
+            let mut result_records = Vec::with_capacity(target_chunks.len());
+            let mut conflicted = false;
+
+            for chunk in target_chunks {
+                if let Some((existing_rec, existing_chunk, _, _)) =
+                    existing_chunks.get(&chunk.chunk_index)
+                    && existing_chunk.entries == chunk.entries
+                {
+                    result_records.push(existing_rec.clone());
+                    continue;
+                }
+                let (expected_cid, next_cas_version) = match existing_chunks.get(&chunk.chunk_index)
+                {
+                    Some((_, _, cid, cur_ver)) => (
+                        cid.as_deref(),
+                        cur_ver
+                            .checked_add(1)
+                            .ok_or_else(|| Error::Backend("cas version overflow".into()))?,
+                    ),
+                    None => (None, 1),
+                };
+                let rkey = chunk.rkey()?;
+                let updated_at = self.now();
+                let record = self
+                    .encrypt_channel_keyring_chunk(&chunk, next_cas_version, updated_at)
+                    .await?;
+                self.seed_store_owner_state_floors();
+                match self
+                    .b
+                    .mailbox
+                    .put_channel_keyring(&rkey, &record, expected_cid)
+                    .await
+                {
+                    Ok(_cid) => {
+                        self.sync_store_owner_state_floors()?;
+                        self.confirm_owner_state_version(
+                            nsid::CHANNEL_KEYRING,
+                            &rkey,
+                            next_cas_version,
+                        )?;
+                        result_records.push(record);
+                    }
+                    Err(Error::Conflict) => {
+                        self.sync_store_owner_state_floors()?;
+                        conflicted = true;
+                        break;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+
+            if !conflicted {
+                return Ok(result_records);
+            }
+            if attempt + 1 < CAS_MAX_ATTEMPTS {
+                conflict_backoff_jitter();
+            }
+        }
+        Err(Error::Conflict)
+    }
+
+    /// List and decrypt every `blue.catbird.partridge.channelKeyring` chunk in the personal
+    /// `OwnerMailbox` Space across current and historical mailbox epochs.
+    pub async fn list_channel_keyrings(&mut self) -> Result<Vec<ChannelKeyringChunk>> {
+        self.seed_store_writer_floors();
+        self.seed_store_owner_state_floors();
+        let rows = self.b.mailbox.list_channel_keyrings_versioned().await?;
+        self.sync_store_writer_floors()?;
+        self.sync_store_owner_state_floors()?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (rkey, record, _cid, cas_version) in rows {
+            out.push(
+                self.decrypt_channel_keyring_record(&rkey, &record, cas_version)
+                    .await?,
+            );
         }
         Ok(out)
     }

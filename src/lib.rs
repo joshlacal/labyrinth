@@ -9,6 +9,7 @@
 pub mod aead;
 pub(crate) mod async_util;
 pub mod attachment;
+pub mod channel_archive;
 pub mod client;
 pub mod deletion;
 pub mod device;

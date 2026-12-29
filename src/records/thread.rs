@@ -392,3 +392,77 @@ impl AttachmentManifest {
         ))
     }
 }
+
+/// Minimum ciphertext byte length in `blue.catbird.partridge.eraLink` (`minLength: 16`).
+pub const MIN_ERA_LINK_CIPHERTEXT: usize = 16;
+
+/// Maximum ciphertext byte length in `blue.catbird.partridge.eraLink` (`maxLength: 4096`).
+pub const MAX_ERA_LINK_CIPHERTEXT: usize = 4_096;
+
+/// `blue.catbird.partridge.eraLink` (`rkey = "<generation>-<eraId>"`, Spec §7.1):
+/// deterministic AEAD era-link record published in per-era conversation shards for
+/// unlimited `shared` channel history (omitted for `rollingDays` and `fromJoin`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EraLinkRecord {
+    #[serde(rename = "$type")]
+    pub type_: String,
+    pub conversation_id: String,
+    pub generation: u64,
+    pub era_id: u64,
+    pub opening_epoch: u64,
+    pub ciphertext: Bytes,
+    pub created_at: String,
+}
+
+impl EraLinkRecord {
+    pub fn new(
+        conversation_id: impl Into<String>,
+        generation: u64,
+        era_id: u64,
+        opening_epoch: u64,
+        ciphertext: Vec<u8>,
+        created_at: String,
+    ) -> Result<Self> {
+        let r = Self {
+            type_: nsid::ERA_LINK.into(),
+            conversation_id: conversation_id.into(),
+            generation,
+            era_id,
+            opening_epoch,
+            ciphertext: Bytes(ciphertext),
+            created_at,
+        };
+        r.check()?;
+        Ok(r)
+    }
+
+    /// Canonical record key: `<generation>-<eraId>`.
+    pub fn rkey(&self) -> String {
+        format!("{}-{}", self.generation, self.era_id)
+    }
+
+    pub fn check(&self) -> Result<()> {
+        check_type(&self.type_, nsid::ERA_LINK)?;
+        if !crate::store::is_valid_uuid_v4(&self.conversation_id) {
+            return Err(Error::Malformed("eraLink conversationId"));
+        }
+        let max = super::mailbox::MAX_PARTRIDGE_V2_SAFE_INT;
+        if self.generation > max {
+            return Err(Error::Malformed("eraLink generation out of range"));
+        }
+        if self.era_id == 0 || self.era_id > max {
+            return Err(Error::Malformed("eraLink eraId out of range"));
+        }
+        if self.opening_epoch == 0 || self.opening_epoch > max {
+            return Err(Error::Malformed("eraLink openingEpoch out of range"));
+        }
+        if self.ciphertext.0.len() < MIN_ERA_LINK_CIPHERTEXT
+            || self.ciphertext.0.len() > MAX_ERA_LINK_CIPHERTEXT
+        {
+            return Err(Error::Malformed("eraLink ciphertext length"));
+        }
+        let _ = super::ms_from_datetime(&self.created_at)?;
+        Ok(())
+    }
+}
