@@ -15,6 +15,7 @@ hex = "0.4"
 hkdf = "0.13"
 hmac = "0.13"
 http = "1"
+k256 = { version = "0.14", features = ["ecdsa"] }
 labyrinth = { path = "." }
 labyrinth-protocol = { path = "labyrinth-protocol" }
 labyrinth-service-auth = { path = "labyrinth-service-auth" }
