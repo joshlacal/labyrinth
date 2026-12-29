@@ -72,7 +72,7 @@ jobs:
 
       - name: Check wasm32-unknown-unknown portability
         working-directory: ${{ env.CI_REPO }}
-        run: cargo check $CARGO_LOCKED -p labyrinth -p labyrinth-protocol --target wasm32-unknown-unknown
+        run: cargo check ${CARGO_LOCKED:+"$CARGO_LOCKED"} -p labyrinth -p labyrinth-protocol --target wasm32-unknown-unknown
 
       - name: Verify frozen v2/v3 recovery-code test vectors
         working-directory: ${{ env.CI_REPO }}
@@ -81,6 +81,6 @@ jobs:
       - name: Run workspace tests
         working-directory: ${{ env.CI_REPO }}
         run: |
-          cargo nextest run --workspace --release $CARGO_LOCKED
-          cargo nextest run --workspace --all-features --release $CARGO_LOCKED
-          cargo test --workspace --doc $CARGO_LOCKED
+          cargo nextest run --workspace --release ${CARGO_LOCKED:+"$CARGO_LOCKED"}
+          cargo nextest run --workspace --all-features --release ${CARGO_LOCKED:+"$CARGO_LOCKED"}
+          cargo test --workspace --doc ${CARGO_LOCKED:+"$CARGO_LOCKED"}
