@@ -7,6 +7,11 @@ on:
   pull_request:
     paths-ignore: ['docs/**', '**/*.md']
   workflow_dispatch:
+    inputs:
+      use_self_hosted_linux:
+        description: 'Run Linux CI jobs on a self-hosted Linux runner (["self-hosted", "linux"])'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -20,7 +25,13 @@ env:
 
 jobs:
   rust:
-    runs-on: self-hosted
+    runs-on: >-
+      ${{
+        github.event_name == 'workflow_dispatch'
+        && inputs.use_self_hosted_linux
+        && fromJSON('["self-hosted", "linux"]')
+        || 'ubuntu-latest'
+      }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -76,7 +87,13 @@ jobs:
 
   msrv:
     name: MSRV (Rust 1.89)
-    runs-on: self-hosted
+    runs-on: >-
+      ${{
+        github.event_name == 'workflow_dispatch'
+        && inputs.use_self_hosted_linux
+        && fromJSON('["self-hosted", "linux"]')
+        || 'ubuntu-latest'
+      }}
     timeout-minutes: 30
     env:
       # Overrides any rust-toolchain.toml in the repository.
@@ -128,7 +145,7 @@ jobs:
   mutants-pr-diff:
     name: cargo-mutants PR diff gate
     if: github.event_name == 'pull_request'
-    runs-on: self-hosted
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -166,7 +183,7 @@ jobs:
           rustup install
           rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: ${{ steps.diff.outputs.changed == 'true' && runner.environment == 'github-hosted' }}
+        if: steps.diff.outputs.changed == 'true'
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2

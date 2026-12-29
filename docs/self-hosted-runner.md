@@ -1,36 +1,46 @@
-# Self-Hosted CI Runner
+# Self-Hosted CI Runners (Optional Opt-In)
 
-Heavy Rust compilation, test, MSRV, and deep verification jobs in this repository run on a self-hosted GitHub Actions runner instead of GitHub-hosted cloud runners.
+All default CI, pull request, push, and daily scheduled verification runs continue to use GitHub-hosted platform runners (`ubuntu-latest` / `ubuntu-24.04` for Linux jobs and `macos-15` for macOS jobs). Ordinary contributors and PRs do **not** need a self-hosted runner.
 
-## Expected Runner Label
+When you want to run heavy compilation, tests, or deep verification locally, you can explicitly opt in via manual `workflow_dispatch` inputs that enforce platform-specific runner labels.
 
-- **Label:** `self-hosted` (the default label applied automatically when registering a GitHub Actions runner).
-- **Workflows using `self-hosted`:**
-  - `.github/workflows/ci.yml` (`rust`, `msrv`, `mutants-pr-diff`)
-  - `.github/workflows/verification-deep.yml` (manual `workflow_dispatch`; daily `schedule` is disabled)
-- **Workflows remaining on GitHub-hosted runners:**
-  - `workflow-lint.yml`, `security-audit.yml`, `docs-pages.yml`, `rustdoc-pages.yml`, `release.yml`, and `sibling-repin.yml`.
+## Platform-Qualified Opt-In Matrix
+
+| Workflow | Default Runner(s) | `workflow_dispatch` Opt-In Input | Self-Hosted Runner Labels | Jobs Affected |
+| --- | --- | --- | --- | --- |
+| `.github/workflows/ci.yml` | `ubuntu-latest` (`mutants-pr-diff` stays on `ubuntu-24.04`) | `use_self_hosted_linux` (`false`) | `["self-hosted", "linux"]` | `rust`, `msrv` (`mutants-pr-diff` only runs on `pull_request` on `ubuntu-24.04`) |
+| `.github/workflows/verification-deep.yml` | `ubuntu-24.04` (including daily `schedule`) | `use_self_hosted_linux` (`false`) | `["self-hosted", "linux"]` | `kani`, `miri`, `mutants`, `proptest-deep` |
+| `.github/workflows/verification-deep.yml` | `macos-15` (including daily `schedule`) | `use_self_hosted_macos` (`false`) | `["self-hosted", "macOS"]` | `dudect-macos` |
+
+- `push`, `pull_request`, `schedule`, and default `workflow_dispatch` runs always use GitHub-hosted runners (`ubuntu-latest`, `ubuntu-24.04`, `macos-15`).
+- The labels `self-hosted`, `linux`, and `macOS` are standard built-in labels automatically applied by the GitHub Actions runner for its host OS; no custom repository settings or extra runner labels are required.
+- Lightweight workflows (`workflow-lint.yml`, `security-audit.yml`, `docs-pages.yml`, `rustdoc-pages.yml`, `release.yml`, and `sibling-repin.yml`) are unchanged.
 
 ## Required Local Tools
 
-Install these tools on the machine hosting the runner:
+Install the prerequisites matching the platform runner you opt into:
 
+### Linux Runner (`["self-hosted", "linux"]`)
 - **Rust toolchain (`rustup`)**: Workflows run `rustup install` using `rust-toolchain.toml`, add `wasm32-unknown-unknown`, and check MSRV (`1.89`).
-- **`cargo-nextest`**: Required for workspace release and `--all-features` test runs (also installed via `taiki-e/install-action` if not already on `PATH`).
+- **`cargo-nextest` and `cargo-machete`**: Used by `ci.yml` (installed via `taiki-e/install-action` if not already on `PATH`).
 - **`python3`**: Required for sibling pin checks and recovery-code test vector validation.
-- **Optional (for `verification-deep.yml` / `mutants-pr-diff`)**: `cmake`, `pkg-config`, OpenSSL headers (`libssl-dev` on Debian/Ubuntu or `openssl` via Homebrew on macOS), `cargo-mutants`, `kani-verifier`, and nightly Rust with `miri`/`rust-src`.
+- **Verification tools (for `verification-deep.yml`)**: `cmake`, `pkg-config`, OpenSSL headers (`libssl-dev`), `cargo-mutants`, `kani-verifier`, and nightly Rust with `miri`/`rust-src`.
+
+### macOS Runner (`["self-hosted", "macOS"]`)
+- **Rust toolchain (`rustup`)**: Workflows run `rustup install` using `rust-toolchain.toml`.
+- **Xcode Command Line Tools**: C compiler/linker toolchain required for building release tests in `dudect-macos`.
 
 ## Local Machine Protections
 
-- System package installation steps (`sudo apt-get`) are gated behind `if: runner.environment == 'github-hosted'` so CI never modifies system packages on your machine.
-- `Swatinem/rust-cache` is gated behind `if: runner.environment == 'github-hosted'`, keeping your local `~/.cargo` cache untouched and fast.
-- Scheduled runs on `verification-deep.yml` are disabled; trigger deep verification manually with `workflow_dispatch` when desired.
+- System package installation steps (`sudo apt-get` in `verification-deep.yml`) are gated behind `if: runner.environment == 'github-hosted'` so opt-in self-hosted runs never modify system packages on your machine.
+- `Swatinem/rust-cache` is gated behind `if: runner.environment == 'github-hosted'` on opt-in jobs, keeping your local `~/.cargo` cache untouched.
+- `kani` installs the pinned toolchain without running `rustup default`, leaving your host's default Rust toolchain unchanged.
 
-## Registering the Runner
+## Registering a Runner
 
 1. Open **Settings → Actions → Runners → New self-hosted runner** in `joshlacal/labyrinth`.
 2. Download and unpack the GitHub Actions runner package for your OS/architecture.
-3. Configure the runner (the `self-hosted` label is added automatically):
+3. Configure the runner (the `self-hosted` and OS labels `linux` or `macOS` are added automatically):
    ```bash
    ./config.sh --url https://github.com/joshlacal/labyrinth --token <REGISTRATION_TOKEN>
    ```
