@@ -206,3 +206,111 @@ jobs:
           print(counts)
           assert counts["missed"] == 0 and counts["timeout"] == 0
           PY
+
+  docker-validate:
+    name: Validate ${{ matrix.service }} Docker image
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        service:
+          - labyrinth-witness
+          - labyrinth-recovery
+    steps:
+      - name: Checkout labyrinth
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out pinned Petrel sibling repository
+        run: |
+          set -euo pipefail
+          dest="$(mktemp -d "${RUNNER_TEMP}/labyrinth-docker-siblings.XXXXXX")"
+          ./.github/scripts/checkout-siblings.sh --dest "${dest}" Petrel
+          echo "SIBLINGS_DIR=${dest}" >> "${GITHUB_ENV}"
+
+      - name: Run Trivy Dockerfile misconfiguration scanner
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: 'config'
+          scan-ref: './${{ matrix.service }}/Dockerfile'
+          format: 'sarif'
+          output: 'trivy-dockerfile-${{ matrix.service }}.sarif'
+          version: 'v0.71.0'
+          severity: 'CRITICAL,HIGH'
+          limit-severities-for-sarif: true
+          exit-code: '1'
+
+      - name: Upload Trivy Dockerfile results to GitHub Security
+        if: ${{ (success() || failure()) && hashFiles(format('trivy-dockerfile-{0}.sarif', matrix.service)) != '' }}
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v3
+        with:
+          sarif_file: 'trivy-dockerfile-${{ matrix.service }}.sarif'
+          category: 'trivy-dockerfile-${{ matrix.service }}'
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build ${{ matrix.service }} Docker image (no push)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v6.14.0
+        with:
+          context: .
+          file: ./${{ matrix.service }}/Dockerfile
+          build-contexts: |
+            petrel=${{ env.SIBLINGS_DIR }}/Petrel/rust
+          tags: ${{ matrix.service }}:ci
+          push: false
+          load: true
+          platforms: linux/amd64
+
+      - name: Smoke test ${{ matrix.service }} /health endpoint
+        env:
+          SERVICE: ${{ matrix.service }}
+        run: |
+          set -euo pipefail
+          if [ "${SERVICE}" = "labyrinth-witness" ]; then
+            port=8081
+            signing_key_hex="$(openssl rand -hex 32)"
+            cid="$(docker run -d \
+              -p "127.0.0.1:${port}:${port}" \
+              -e "LABYRINTH_WITNESS_BIND=0.0.0.0:${port}" \
+              -e "LABYRINTH_WITNESS_DB=:memory:" \
+              -e "LABYRINTH_WITNESS_SIGNING_KEY_HEX=${signing_key_hex}" \
+              "${SERVICE}:ci")"
+          elif [ "${SERVICE}" = "labyrinth-recovery" ]; then
+            port=8082
+            cid="$(docker run -d \
+              -p "127.0.0.1:${port}:${port}" \
+              -e "LABYRINTH_RECOVERY_BIND=0.0.0.0:${port}" \
+              -e "LABYRINTH_RECOVERY_DB=:memory:" \
+              -e "LABYRINTH_RECOVERY_TOMBSTONE_FILE=/tmp/tombstones.log" \
+              -e "LABYRINTH_RECOVERY_SHARE_KEK_ID=ci-smoke-kek" \
+              -e "LABYRINTH_RECOVERY_SHARE_KEK_FILE=/tmp/kek.bin" \
+              -e "LABYRINTH_RECOVERY_SIGNING_KEY_FILE=/tmp/signing.key" \
+              -e "LABYRINTH_RECOVERY_KEM_KEY_FILE=/tmp/kem.key" \
+              --entrypoint sh \
+              "${SERVICE}:ci" \
+              -c 'set -eu; umask 077; head -c 32 /dev/urandom > /tmp/kek.bin; head -c 32 /dev/urandom > /tmp/signing.key; head -c 32 /dev/urandom > /tmp/kem.key; chmod 600 /tmp/kek.bin /tmp/signing.key /tmp/kem.key; exec labyrinth-recovery')"
+          else
+            echo "ERROR: unknown service ${SERVICE}" >&2
+            exit 1
+          fi
+          cleanup() {
+            docker rm -f "${cid}" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          for _ in $(seq 1 30); do
+            status="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${port}/health" || true)"
+            if [ "${status}" = "200" ]; then
+              echo "${SERVICE} /health returned HTTP 200"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "ERROR: ${SERVICE} /health did not return HTTP 200 within 30s" >&2
+          docker logs "${cid}" >&2 || true
+          exit 1
