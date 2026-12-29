@@ -8,13 +8,24 @@ When you want to run heavy compilation, tests, or deep verification locally, you
 
 | Workflow | Default Runner(s) | `workflow_dispatch` Opt-In Input | Self-Hosted Runner Labels | Jobs Affected |
 | --- | --- | --- | --- | --- |
-| `.github/workflows/ci.yml` | `ubuntu-latest` (`mutants-pr-diff` stays on `ubuntu-24.04`) | `use_self_hosted_linux` (`false`) | `["self-hosted", "linux"]` | `rust`, `msrv` (`mutants-pr-diff` only runs on `pull_request` on `ubuntu-24.04`) |
+| `.github/workflows/ci.yml` | `ubuntu-latest` (`changes`, `rust`, and `mutants-pr-diff` stay on `ubuntu-24.04`) | `use_self_hosted_linux` (`false`) | `["self-hosted", "linux"]` | `rust-tests`, `msrv` |
 | `.github/workflows/verification-deep.yml` | `ubuntu-24.04` (including daily `schedule`) | `use_self_hosted_linux` (`false`) | `["self-hosted", "linux"]` | `kani`, `miri`, `mutants`, `proptest-deep` |
 | `.github/workflows/verification-deep.yml` | `macos-15` (including daily `schedule`) | `use_self_hosted_macos` (`false`) | `["self-hosted", "macOS"]` | `dudect-macos` |
 
-- `push`, `pull_request`, `schedule`, and default `workflow_dispatch` runs always use GitHub-hosted runners (`ubuntu-latest`, `ubuntu-24.04`, `macos-15`).
-- The labels `self-hosted`, `linux`, and `macOS` are standard built-in labels automatically applied by the GitHub Actions runner for its host OS; no custom repository settings or extra runner labels are required.
-- Lightweight workflows (`workflow-lint.yml`, `security-audit.yml`, `docs-pages.yml`, `rustdoc-pages.yml`, `release.yml`, and `sibling-repin.yml`) are unchanged.
+### Required Opt-In Guards
+
+A job will only schedule on a self-hosted runner when **all** of the following conditions hold simultaneously:
+
+1. **Manual trigger:** `github.event_name == 'workflow_dispatch'`
+2. **Upstream repository:** `github.repository == 'joshlacal/labyrinth'` (forks always stay on GitHub-hosted runners)
+3. **Default branch ref:** `github.ref == 'refs/heads/main'` (non-main branches and tags always stay on GitHub-hosted runners)
+4. **Explicit repository variable:** `vars.ENABLE_SELF_HOSTED_RUNNERS == 'true'` (unset/missing or any other value falls back to GitHub-hosted runners)
+5. **Platform-qualified input:** `inputs.use_self_hosted_linux` or `inputs.use_self_hosted_macos` is explicitly set to `true` (both default to `false`)
+
+- `push`, `pull_request`, `schedule`, non-main refs, forks, and default `workflow_dispatch` runs always use GitHub-hosted runners (`ubuntu-latest`, `ubuntu-24.04`, `macos-15`).
+- The labels `self-hosted`, `linux`, and `macOS` are standard built-in labels automatically applied by the GitHub Actions runner for its host OS.
+- Lightweight workflows (`workflow-lint.yml`, `security-audit.yml`, `docs-pages.yml`, `rustdoc-pages.yml`, `release.yml`, and `sibling-repin.yml`) stay strictly on GitHub-hosted runners.
+- Regression coverage for missing/false `ENABLE_SELF_HOSTED_RUNNERS`, false/missing inputs, non-main refs, other events, and forks is enforced by `python3 .github/scripts/test-self-hosted-runners.py`.
 
 ## Required Local Tools
 
@@ -50,3 +61,4 @@ Install the prerequisites matching the platform runner you opt into:
    # Or as a service:
    ./svc.sh install && ./svc.sh start
    ```
+5. When ready to allow manual `workflow_dispatch` runs on `main` to opt into the runner, set the repository variable `ENABLE_SELF_HOSTED_RUNNERS` to `true` under **Settings → Secrets and variables → Actions → Variables** (removing it or setting it to `false` immediately forces all runs back to GitHub-hosted runners).

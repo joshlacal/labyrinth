@@ -35,6 +35,12 @@ jobs:
         run: python3 .github/scripts/check-sibling-pins.py
       - name: Test sibling checkout helpers
         run: python3 .github/scripts/test-sibling-helpers.py
+      - name: Test path filter helpers and rust gate
+        run: python3 .github/scripts/test-changed-paths.py
+      - name: Test security-audit trigger filters
+        run: python3 .github/scripts/test-security-audit-triggers.py
+      - name: Test self-hosted runner scheduling guards
+        run: python3 .github/scripts/test-self-hosted-runners.py
       - name: Run zizmor
         uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:
