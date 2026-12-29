@@ -158,6 +158,12 @@ pub enum Error {
     /// custodian reached its tombstone quota.
     #[error("recovery share tombstone quota reached")]
     RecoveryTombstoneLimitReached,
+    /// Account storage quota on the Space host has been exceeded.
+    #[error("storage limit exceeded: {0}")]
+    StorageLimitExceeded(String),
+    /// The Space host has run out of total storage capacity.
+    #[error("host storage full: {0}")]
+    HostStorageFull(String),
 }
 
 pub type Result<T> = core::result::Result<T, Error>;
