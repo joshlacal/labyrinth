@@ -11,23 +11,7 @@ use labyrinth_recovery::{
     RecoveryError, RecoveryServer, RecoveryState, load_key_file, parse_trusted_proxies,
 };
 use labyrinth_service_auth::network_key_resolver;
-
-fn parse_bool_env(name: &str) -> bool {
-    std::env::var(name)
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-}
-
-fn parse_env_usize(name: &str, default: usize) -> Result<usize, Box<dyn std::error::Error>> {
-    match std::env::var(name) {
-        Ok(raw) => Ok(raw
-            .trim()
-            .parse::<usize>()
-            .map_err(|e| format!("invalid {name}='{raw}': {e}"))?),
-        Err(std::env::VarError::NotPresent) => Ok(default),
-        Err(err) => Err(err.into()),
-    }
-}
+use labyrinth_service_common::{init_tracing, parse_bool_env, parse_env_usize, shutdown_signal};
 
 fn parse_env_u64(name: &str, default: u64) -> Result<u64, Box<dyn std::error::Error>> {
     match std::env::var(name) {
@@ -40,29 +24,9 @@ fn parse_env_u64(name: &str, default: u64) -> Result<u64, Box<dyn std::error::Er
     }
 }
 
-/// Resolve on SIGTERM, which service managers and `docker stop` send, or on Ctrl-C.
-async fn shutdown_signal() -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut terminate = signal(SignalKind::terminate())?;
-        tokio::select! {
-            _ = terminate.recv() => Ok(()),
-            interrupted = tokio::signal::ctrl_c() => interrupted,
-        }
-    }
-    #[cfg(not(unix))]
-    tokio::signal::ctrl_c().await
-}
-
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    init_tracing();
 
     let bind_addr =
         std::env::var("LABYRINTH_RECOVERY_BIND").unwrap_or_else(|_| "127.0.0.1:8082".to_owned());
