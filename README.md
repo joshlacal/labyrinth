@@ -85,6 +85,17 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo fmt --check
 ```
 
+### Pre-commit Hooks
+
+Install [`lefthook`](https://github.com/evilmartians/lefthook) and enable the repository hooks (`lefthook.yml`) to run merge-conflict, `cargo fmt --all -- --check`, and `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` checks on staged Rust changes:
+
+```bash
+brew install lefthook
+# or: go install github.com/evilmartians/lefthook@latest
+
+lefthook install
+```
+
 Key suites include `tests/workstream_d_vault_hardening.rs` (`0xFF02`, v6 MLS-bound AAD, GGM `VaultKeyTable` Hard Shred), `tests/control_seq_markers.rs` (gap-free `I13` control-seq markers), `tests/partridge_hardening.rs`, `tests/decoupling_core.rs`, `tests/proptest_owner_state_machine.rs` & `tests/mixed_version_owner_state_proptest.rs` (`CircleOwnerState` CRDTs), `tests/quint_itf_replay.rs`, `tests/secret_hygiene_and_dudect.rs`, `tests/recovery_code_v3.rs`, and `tests/lexicon_records.rs`. Tier-2 CI (`.github/workflows/verification-deep.yml`) runs Kani CBMC proofs, Miri strict provenance, `cargo-mutants` (0 survivors), `PROPTEST_CASES=2000`, and macOS release `dudect` Welch t-tests.
 
 ## Security Caveats & Residual Limitations

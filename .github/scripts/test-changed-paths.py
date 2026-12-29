@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import textwrap
 import unittest
 
@@ -81,6 +82,47 @@ class PathFilterTests(unittest.TestCase):
 
         changed, _ = check_paths.evaluate_changed_files(["sub/Cargo.toml"], include=patterns)
         self.assertFalse(changed)
+
+    def test_git_changed_files_reports_removed_source_when_moved_into_docs(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = Path(tmpdir)
+
+            def git(*args: str) -> None:
+                subprocess.run(
+                    ["git", "-C", str(repo), *args],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+
+            git("init", "-b", "main")
+            git("config", "user.name", "Test User")
+            git("config", "user.email", "test@example.com")
+            git("config", "commit.gpgsign", "false")
+            git("config", "diff.renames", "true")
+
+            src_file = repo / "src" / "lib.rs"
+            src_file.parent.mkdir(parents=True, exist_ok=True)
+            src_file.write_text("pub fn answer() -> u32 {\n    42\n}\n", encoding="utf-8")
+            git("add", "src/lib.rs")
+            git("commit", "-m", "initial source")
+
+            git("checkout", "-b", "move-src-to-docs")
+            docs_dir = repo / "docs"
+            docs_dir.mkdir(parents=True, exist_ok=True)
+            git("mv", "src/lib.rs", "docs/lib.md")
+            git("commit", "-m", "move source into docs")
+
+            files = check_paths.git_changed_files("main", "HEAD", repo=repo)
+            self.assertIn("src/lib.rs", files)
+            self.assertIn("docs/lib.md", files)
+
+            changed, triggers = check_paths.evaluate_changed_files(
+                files,
+                ignore=["docs/**", "**/*.md"],
+            )
+            self.assertTrue(changed)
+            self.assertEqual(triggers, ["src/lib.rs"])
 
 
 def _extract_rust_aggregate_script(workflow_text: str) -> str:
