@@ -33,9 +33,11 @@ jobs:
           ws="$(mktemp -d "${RUNNER_TEMP}/labyrinth-kani.XXXXXX")"
           cp -a . "${ws}/labyrinth"
           ./.github/scripts/checkout-siblings.sh --dest "${ws}" Petrel catbird-atproto PetrelCatbird catbird-mls
-          echo "CI_WORKSPACE=${ws}" >> "${GITHUB_ENV}"
-          echo "CI_REPO=${ws}/labyrinth" >> "${GITHUB_ENV}"
-          echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/target" >> "${GITHUB_ENV}"
+          {
+            echo "CI_WORKSPACE=${ws}"
+            echo "CI_REPO=${ws}/labyrinth"
+            echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/target"
+          } >> "${GITHUB_ENV}"
       - name: Install build dependencies
         if: runner.environment == 'github-hosted'
         run: |
