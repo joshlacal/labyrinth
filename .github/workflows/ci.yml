@@ -30,6 +30,8 @@ jobs:
         run: python3 .github/scripts/check-sibling-pins.py
       - name: Test sibling checkout helpers
         run: python3 .github/scripts/test-sibling-helpers.py
+      - name: Test security-audit trigger filters
+        run: python3 .github/scripts/test-security-audit-triggers.py
       - name: Prepare fresh temporary workspace and check out pinned siblings
         run: |
           set -euo pipefail
