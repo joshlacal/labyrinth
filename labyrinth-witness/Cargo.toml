@@ -9,12 +9,10 @@ description = "Standalone Labyrinth epoch-head and RecoveryCustodianBinding tran
 [dependencies]
 labyrinth-protocol = { workspace = true }
 labyrinth-service-auth = { workspace = true }
+labyrinth-service-common = { workspace = true }
 axum = { workspace = true }
-base64 = { workspace = true }
-chrono = { workspace = true }
 ed25519-dalek = { workspace = true, features = ["rand_core"] }
 getrandom = { workspace = true }
-hex = { workspace = true }
 multibase = { workspace = true }
 rusqlite = { workspace = true }
 serde = { workspace = true }
@@ -22,11 +20,12 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
 labyrinth-service-auth = { workspace = true, features = ["test-support"] }
+labyrinth-service-common = { workspace = true, features = ["test-support"] }
+hex = { workspace = true }
 reqwest = { workspace = true }
 tempfile = { workspace = true }
 tower = { workspace = true }

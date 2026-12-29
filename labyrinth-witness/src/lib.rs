@@ -3,10 +3,6 @@
 
 #![forbid(unsafe_code)]
 
-mod db;
-
-use std::fs::OpenOptions;
-use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -19,19 +15,22 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use base64::Engine as _;
-use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
-use chrono::{SecondsFormat, Utc};
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use labyrinth_protocol::{
     EpochPublicHeader, ProtocolError, RecoveryCustodianBinding, limits::MAX_EPOCH_NUMBER,
     transcripts::push_len_prefixed, verify_epoch_public_chain,
 };
 use labyrinth_service_auth::{CallerAuth, CallerAuthError, ServiceAuthKeyResolver};
+pub use labyrinth_service_common::AtBytes;
+use labyrinth_service_common::{
+    DbPool, HttpServer, ServiceCommonError, fixed as common_fixed, health_check, load_key_file,
+    now_rfc3339, parse_key_hex, parse_query_params, prepare_sqlite_file as common_prepare_sqlite,
+    require_own_account as common_require_own_account, resolve_service_endpoint,
+    validate_did as common_validate_did, validate_https_endpoint,
+};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 pub const WITNESS_EPOCH_DOMAIN_V1: &[u8] = b"CATBIRD-LABYRINTH-WITNESS-EPOCH-V1\0";
@@ -121,48 +120,20 @@ impl From<CallerAuthError> for WitnessError {
     }
 }
 
+impl From<ServiceCommonError> for WitnessError {
+    fn from(error: ServiceCommonError) -> Self {
+        match error {
+            ServiceCommonError::Config(msg) => Self::Config(msg),
+            ServiceCommonError::Io(err) => Self::Io(err),
+            ServiceCommonError::Sqlite(err) => Self::Sqlite(err),
+            ServiceCommonError::InvalidRequest(msg) => Self::invalid(msg),
+            ServiceCommonError::Forbidden(msg) => Self::forbidden(msg),
+            ServiceCommonError::Internal => Self::internal(),
+        }
+    }
+}
+
 pub type Result<T, E = WitnessError> = core::result::Result<T, E>;
-
-/// ATProto `$bytes` wrapper accepting padded/unpadded standard or URL-safe base64.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct AtBytes(pub Vec<u8>);
-
-impl Serialize for AtBytes {
-    fn serialize<S: Serializer>(&self, s: S) -> core::result::Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct Repr<'a> {
-            #[serde(rename = "$bytes")]
-            bytes: &'a str,
-        }
-        let encoded = STANDARD_NO_PAD.encode(&self.0);
-        Repr { bytes: &encoded }.serialize(s)
-    }
-}
-
-impl<'de> Deserialize<'de> for AtBytes {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> core::result::Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Repr {
-            Obj {
-                #[serde(rename = "$bytes")]
-                bytes: String,
-            },
-            Raw(String),
-        }
-        let encoded = match Repr::deserialize(d)? {
-            Repr::Obj { bytes } => bytes,
-            Repr::Raw(s) => s,
-        };
-        let decoded = STANDARD_NO_PAD
-            .decode(encoded.trim())
-            .or_else(|_| STANDARD.decode(encoded.trim()))
-            .or_else(|_| URL_SAFE_NO_PAD.decode(encoded.trim()))
-            .or_else(|_| URL_SAFE.decode(encoded.trim()))
-            .map_err(|_| serde::de::Error::custom("invalid base64 in $bytes"))?;
-        Ok(Self(decoded))
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -189,9 +160,7 @@ pub struct EpochPublicWire {
 }
 
 fn fixed<const N: usize>(bytes: &[u8], field: &str) -> Result<[u8; N]> {
-    bytes
-        .try_into()
-        .map_err(|_| WitnessError::invalid(format!("{field} must be {N} bytes")))
+    Ok(common_fixed(bytes, field)?)
 }
 
 /// Converts to SQLite's signed integer. A plain cast would turn 2^63 and above negative.
@@ -231,17 +200,8 @@ impl EpochPublicWire {
     }
 }
 
-fn is_bare_did(did: &str) -> bool {
-    (did.starts_with("did:plc:") || did.starts_with("did:web:"))
-        && !did.contains('#')
-        && did.len() <= 256
-}
-
 fn validate_did(did: &str, label: &str) -> Result<()> {
-    if !is_bare_did(did) {
-        return Err(WitnessError::invalid(format!("{label} must be a bare DID")));
-    }
-    Ok(())
+    Ok(common_validate_did(did, label)?)
 }
 
 /// Canonical domain-separated bytes co-signed by the witness for an `EpochPublicHeader`.
@@ -345,127 +305,18 @@ fn map_protocol_err(err: ProtocolError) -> WitnessError {
     }
 }
 
-fn validate_private_file_permissions(path: &Path, label: &str) -> Result<()> {
-    let metadata = std::fs::metadata(path)
-        .map_err(|e| WitnessError::Config(format!("read {label} metadata: {e}")))?;
-    if !metadata.is_file() {
-        return Err(WitnessError::Config(format!(
-            "{label} path is not a regular file"
-        )));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o077 != 0 {
-            return Err(WitnessError::Config(format!(
-                "{label} permits group/other access"
-            )));
-        }
-    }
-    Ok(())
-}
-
 fn prepare_sqlite_file(path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut opts = OpenOptions::new();
-    opts.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    match opts.open(path) {
-        Ok(_) => Ok(()),
-        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-            validate_private_file_permissions(path, "SQLite database file")
-        }
-        Err(err) => Err(WitnessError::Io(err)),
-    }
+    Ok(common_prepare_sqlite(path)?)
 }
 
 /// Decode a 32-byte Ed25519 signing seed from a 64-character hex string into zeroizing memory.
 pub fn parse_signing_key_hex(hex_str: &str) -> Result<Zeroizing<[u8; 32]>> {
-    let decoded = Zeroizing::new(
-        hex::decode(hex_str.trim())
-            .map_err(|_| WitnessError::Config("signing key must be valid hex".into()))?,
-    );
-    if decoded.len() != 32 {
-        return Err(WitnessError::Config("signing key must be 32 bytes".into()));
-    }
-    let mut seed = Zeroizing::new([0u8; 32]);
-    seed.copy_from_slice(&decoded);
-    Ok(seed)
+    Ok(parse_key_hex(hex_str, "signing key")?)
 }
 
 /// Load a 32-byte Ed25519 signing seed from an operator-managed `0600` file (raw 32 bytes or 64-char hex).
 pub fn load_signing_key_file(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
-    validate_private_file_permissions(path, "signing key file")?;
-    let raw = Zeroizing::new(
-        std::fs::read(path)
-            .map_err(|e| WitnessError::Config(format!("read signing key file: {e}")))?,
-    );
-    if raw.len() == 32 {
-        let mut seed = Zeroizing::new([0u8; 32]);
-        seed.copy_from_slice(&raw);
-        return Ok(seed);
-    }
-    let as_str = std::str::from_utf8(&raw).map_err(|_| {
-        WitnessError::Config("signing key file must contain 32 raw bytes or 64 hex chars".into())
-    })?;
-    parse_signing_key_hex(as_str)
-}
-
-fn validate_https_endpoint(url: &str) -> Result<String> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(WitnessError::Config(
-            "public service endpoint must be a valid https:// URL without whitespace".into(),
-        ));
-    }
-    let Some(rest) = trimmed.strip_prefix("https://") else {
-        return Err(WitnessError::Config(
-            "public service endpoint must use the https:// scheme".into(),
-        ));
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
-        return Err(WitnessError::Config(
-            "public service endpoint must include a valid host".into(),
-        ));
-    }
-    if let Some((host, port)) = authority.rsplit_once(':')
-        && !authority.ends_with(']')
-        && (host.is_empty() || port.parse::<u16>().is_err())
-    {
-        return Err(WitnessError::Config(
-            "public service endpoint has an invalid host or port".into(),
-        ));
-    }
-    Ok(trimmed.to_owned())
-}
-
-fn resolve_service_endpoint(service_did: &str, explicit: Option<&str>) -> Result<String> {
-    if let Some(override_url) = explicit {
-        return validate_https_endpoint(override_url);
-    }
-    let derived = service_did
-        .strip_prefix("did:web:")
-        .map(|h| {
-            format!(
-                "https://{}",
-                h.replace(':', "/").replace("%3A", ":").replace("%3a", ":")
-            )
-        })
-        .ok_or_else(|| {
-            WitnessError::Config(
-                "non-did:web service_did requires an explicit https:// service_endpoint".into(),
-            )
-        })?;
-    validate_https_endpoint(&derived)
+    Ok(load_key_file(path, "signing key file")?)
 }
 
 pub struct WitnessConfig {
@@ -486,7 +337,7 @@ pub struct WitnessState {
     key_id: String,
     service_endpoint: Mutex<String>,
     signing_key: SigningKey,
-    db: db::DbPool,
+    db: DbPool<WitnessError>,
     caller_auth: CallerAuth,
 }
 
@@ -512,7 +363,7 @@ impl WitnessState {
             prepare_sqlite_file(path)?;
         }
 
-        let db = db::DbPool::open(db_path.as_deref(), |conn| {
+        let db = DbPool::open(db_path.as_deref(), |conn| {
             let legacy_table_exists: bool = conn.query_row(
                 "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'witness_config')",
                 [],
@@ -620,11 +471,8 @@ impl WitnessState {
 
 /// Running ephemeral or configured `labyrinth-witness` HTTP server.
 pub struct WitnessServer {
-    addr: SocketAddr,
-    base_url: String,
+    server: HttpServer,
     state: Arc<WitnessState>,
-    shutdown_tx: Option<oneshot::Sender<()>>,
-    task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl WitnessServer {
@@ -664,36 +512,22 @@ impl WitnessServer {
         state: Arc<WitnessState>,
         advertise_loopback_endpoint: bool,
     ) -> Result<Self> {
-        let listener = tokio::net::TcpListener::bind(bind_addr).await?;
-        let addr = listener.local_addr()?;
-        let base_url = format!("http://{addr}");
-        if advertise_loopback_endpoint {
-            state.set_ephemeral_service_endpoint(base_url.clone());
-        }
-        let app = router(Arc::clone(&state));
-        let (tx, rx) = oneshot::channel::<()>();
-        let task = tokio::spawn(async move {
-            let _ = axum::serve(listener, app)
-                .with_graceful_shutdown(async {
-                    let _ = rx.await;
-                })
-                .await;
-        });
-        Ok(Self {
-            addr,
-            base_url,
-            state,
-            shutdown_tx: Some(tx),
-            task: Some(task),
+        let server = HttpServer::serve_on(bind_addr, |base_url| {
+            if advertise_loopback_endpoint {
+                state.set_ephemeral_service_endpoint(base_url.to_owned());
+            }
+            router(Arc::clone(&state))
         })
+        .await?;
+        Ok(Self { server, state })
     }
 
     pub fn addr(&self) -> SocketAddr {
-        self.addr
+        self.server.addr()
     }
 
     pub fn base_url(&self) -> &str {
-        &self.base_url
+        self.server.base_url()
     }
 
     pub fn service_did(&self) -> &str {
@@ -716,24 +550,8 @@ impl WitnessServer {
         &self.state
     }
 
-    pub async fn shutdown(mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
-        if let Some(task) = self.task.take() {
-            let _ = task.await;
-        }
-    }
-}
-
-impl Drop for WitnessServer {
-    fn drop(&mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
-        if let Some(task) = self.task.take() {
-            task.abort();
-        }
+    pub async fn shutdown(self) {
+        self.server.shutdown().await;
     }
 }
 
@@ -761,45 +579,16 @@ pub fn router(state: Arc<WitnessState>) -> Router {
         .with_state(state)
 }
 
-fn now_rfc3339() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
-}
-
 /// A request may repeat its account DID, but only the verified caller's own.
 fn require_own_account(caller: &str, stated: Option<&str>) -> Result<()> {
-    match stated {
-        Some(stated) if stated != caller => Err(WitnessError::forbidden(
-            "the stated account is not the authenticated caller",
-        )),
-        _ => Ok(()),
-    }
+    Ok(common_require_own_account(caller, stated)?)
 }
 
 /// `GET /health`: 200 while stored data can be read, 503 otherwise.
 ///
 /// The probe reads a table, because SQLite answers a bare `SELECT 1` without touching the file.
 async fn health(State(state): State<Arc<WitnessState>>) -> Response {
-    let probe = state
-        .db
-        .read(|conn| {
-            Ok(
-                conn.query_row("SELECT EXISTS (SELECT 1 FROM epoch_heads)", [], |row| {
-                    row.get::<_, bool>(0)
-                })?,
-            )
-        })
-        .await;
-    match probe {
-        Ok(_) => Json(json!({ "status": "ok" })).into_response(),
-        Err(error) => {
-            tracing::error!(%error, "health check failed");
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "status": "unavailable" })),
-            )
-                .into_response()
-        }
-    }
+    health_check(&state.db, "SELECT EXISTS (SELECT 1 FROM epoch_heads)").await
 }
 
 async fn well_known_did(State(state): State<Arc<WitnessState>>) -> Json<Value> {
@@ -998,51 +787,6 @@ async fn publish_epoch_head(
         "epochHead": AtBytes(epoch_head.to_vec()),
         "receivedAt": final_received_at,
     })))
-}
-
-fn parse_query_params(raw: Option<&str>) -> std::collections::HashMap<String, String> {
-    let mut map = std::collections::HashMap::new();
-    let Some(q) = raw else { return map };
-    for pair in q.split('&').filter(|s| !s.is_empty()) {
-        if let Some((k, v)) = pair.split_once('=') {
-            map.insert(percent_decode(k), percent_decode(v));
-        } else {
-            map.insert(percent_decode(pair), String::new());
-        }
-    }
-    map
-}
-
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        if bytes[i] == b'+' {
-            out.push(b' ');
-        } else {
-            out.push(bytes[i]);
-        }
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 async fn get_epoch_head(
