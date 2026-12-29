@@ -17,206 +17,61 @@ use crate::records::{BATCH_BYTE_BUDGET, Batch, MAX_BATCH_ITEMS, MekDistribution,
 use crate::store::{ChatDeviceKey, MailboxDirectory};
 use crate::{Error, Result};
 
-/// Default lifetime (15 seconds) of verified peer directory entries retained in
-/// `FlushDirectoryCache` across consecutive flushes.
-pub const DEFAULT_FLUSH_CACHE_TTL_MS: u64 = 15_000;
-
-/// Default strict upper bound on cached peer entries in `FlushDirectoryCache`.
-pub const DEFAULT_FLUSH_CACHE_MAX_ENTRIES: usize = 256;
-
-/// Default bounded concurrency for parallel per-peer directory lookups.
-pub const DEFAULT_PEER_RESOLVE_CONCURRENCY: usize = DEFAULT_CONCURRENCY;
+/// Maximum lifetime of cached peer directory lookups within a single batching
+/// session before requiring a fresh directory check.
+const FLUSH_DIRECTORY_CACHE_TTL_MS: u64 = 30_000;
 
 /// Maximum attempts for batch and MEK writes on transient multi-device Space
 /// repository write contention (`409 ConcurrentWrite` → [`Error::Conflict`]).
 const FLUSH_CONFLICT_MAX_ATTEMPTS: usize = 4;
 
-#[derive(Clone, Debug)]
-struct CachedPeerEpoch {
-    epoch: EpochPublic,
-    cached_at_ms: u64,
-    /// True once validated during a live `flush` pass; entries populated only by
-    /// `resolve_roster` / `archive_outgoing` have `flush_validated = false` so the
-    /// first flush still re-validates against the live directory, while consecutive
-    /// flushes within the short TTL reuse verified entries without redundant RTTs.
-    flush_validated: bool,
-    last_used: u64,
-}
-
-/// Bounded short-TTL directory cache so queuing `M` messages for `N` peers
-/// performs `O(N)` directory checks and consecutive flushes within the TTL
-/// reuse verified peer epochs without repeating the directory waterfall.
-#[derive(Clone, Debug)]
+/// Bounded per-batch directory cache so queuing `M` messages for `N` peers
+/// performs `O(N)` directory checks rather than `O(M * N)`, while `flush`
+/// always re-validates once per peer against the live directory.
+#[derive(Clone, Debug, Default)]
 pub(super) struct FlushDirectoryCache {
-    ttl_ms: u64,
-    max_entries: usize,
+    created_at_ms: Option<u64>,
     own_epoch_seq: Option<u64>,
-    own_cached_at_ms: Option<u64>,
-    own_flush_validated: bool,
-    access_tick: u64,
-    peers: HashMap<String, CachedPeerEpoch>,
-}
-
-impl Default for FlushDirectoryCache {
-    fn default() -> Self {
-        Self {
-            ttl_ms: DEFAULT_FLUSH_CACHE_TTL_MS,
-            max_entries: DEFAULT_FLUSH_CACHE_MAX_ENTRIES,
-            own_epoch_seq: None,
-            own_cached_at_ms: None,
-            own_flush_validated: false,
-            access_tick: 0,
-            peers: HashMap::new(),
-        }
-    }
+    peers: HashMap<String, EpochPublic>,
 }
 
 impl FlushDirectoryCache {
     pub(super) fn clear(&mut self) {
+        self.created_at_ms = None;
         self.own_epoch_seq = None;
-        self.own_cached_at_ms = None;
-        self.own_flush_validated = false;
         self.peers.clear();
     }
 
-    pub(super) fn remove_peer(&mut self, did: &str) {
-        self.peers.remove(did);
-    }
-
-    fn set_ttl_ms(&mut self, ttl_ms: u64) {
-        self.ttl_ms = ttl_ms;
-        if ttl_ms == 0 {
-            self.clear();
-        }
-    }
-
-    fn ttl_ms(&self) -> u64 {
-        self.ttl_ms
-    }
-
-    fn set_max_entries(&mut self, max_entries: usize) {
-        self.max_entries = max_entries;
-        while self.peers.len() > self.max_entries {
-            self.evict_lru();
-        }
-    }
-
-    fn len(&self) -> usize {
-        self.peers.len()
-    }
-
-    fn next_tick(&mut self) -> u64 {
-        self.access_tick = self.access_tick.saturating_add(1);
-        self.access_tick
-    }
-
-    fn is_within_ttl(&self, now_ms: u64, cached_at_ms: u64) -> bool {
-        self.ttl_ms > 0 && now_ms >= cached_at_ms && now_ms - cached_at_ms <= self.ttl_ms
-    }
-
-    fn evict_lru(&mut self) {
-        let victim = self
-            .peers
-            .iter()
-            .min_by(|(did_a, a), (did_b, b)| a.last_used.cmp(&b.last_used).then(did_a.cmp(did_b)))
-            .map(|(did, _)| did.clone());
-        if let Some(did) = victim {
-            self.peers.remove(&did);
-        }
-    }
-
-    fn has_fresh_own(&self, now_ms: u64, own_seq: u64, require_flush_validated: bool) -> bool {
+    fn is_fresh(&self, now_ms: u64, own_seq: u64) -> bool {
         self.own_epoch_seq == Some(own_seq)
-            && (!require_flush_validated || self.own_flush_validated)
-            && self
-                .own_cached_at_ms
-                .is_some_and(|cached_at| self.is_within_ttl(now_ms, cached_at))
+            && self.created_at_ms.is_some_and(|created| {
+                now_ms >= created && now_ms - created <= FLUSH_DIRECTORY_CACHE_TTL_MS
+            })
     }
 
-    fn touch_own(&mut self, now_ms: u64, own_seq: u64, flush_validated: bool) {
-        if self.ttl_ms == 0 {
-            self.clear();
-            return;
-        }
-        if self.own_epoch_seq != Some(own_seq) {
+    fn has_fresh_own(&self, now_ms: u64, own_seq: u64) -> bool {
+        self.is_fresh(now_ms, own_seq)
+    }
+
+    fn touch_own(&mut self, now_ms: u64, own_seq: u64) {
+        if !self.is_fresh(now_ms, own_seq) {
             self.peers.clear();
+            self.created_at_ms = Some(now_ms);
             self.own_epoch_seq = Some(own_seq);
-            self.own_cached_at_ms = Some(now_ms);
-            self.own_flush_validated = flush_validated;
+        }
+    }
+
+    fn get_peer(&self, now_ms: u64, own_seq: u64, did: &str) -> Option<EpochPublic> {
+        if self.is_fresh(now_ms, own_seq) {
+            self.peers.get(did).cloned()
         } else {
-            self.own_cached_at_ms = Some(now_ms);
-            if flush_validated {
-                self.own_flush_validated = true;
-            }
+            None
         }
     }
 
-    fn get_peer(
-        &mut self,
-        now_ms: u64,
-        own_seq: u64,
-        did: &str,
-        require_flush_validated: bool,
-    ) -> Option<EpochPublic> {
-        if self.own_epoch_seq != Some(own_seq) {
-            return None;
-        }
-        let is_valid = self.peers.get(did).is_some_and(|entry| {
-            (!require_flush_validated || entry.flush_validated)
-                && self.is_within_ttl(now_ms, entry.cached_at_ms)
-        });
-        if !is_valid {
-            return None;
-        }
-        let tick = self.next_tick();
-        let entry = self.peers.get_mut(did)?;
-        entry.last_used = tick;
-        Some(entry.epoch.clone())
-    }
-
-    fn insert_peer(
-        &mut self,
-        now_ms: u64,
-        own_seq: u64,
-        did: String,
-        epoch: EpochPublic,
-        flush_validated: bool,
-    ) {
-        if self.ttl_ms == 0 || self.max_entries == 0 {
-            self.peers.clear();
-            return;
-        }
-        if self.own_epoch_seq != Some(own_seq) {
-            self.peers.clear();
-            self.own_epoch_seq = Some(own_seq);
-            self.own_cached_at_ms = Some(now_ms);
-            self.own_flush_validated = flush_validated;
-        }
-        if !self.peers.contains_key(&did) && self.peers.len() >= self.max_entries {
-            let ttl_ms = self.ttl_ms;
-            self.peers
-                .retain(|_, v| now_ms >= v.cached_at_ms && now_ms - v.cached_at_ms <= ttl_ms);
-            while self.peers.len() >= self.max_entries {
-                self.evict_lru();
-            }
-        }
-        let tick = self.next_tick();
-        let preserve_validated = flush_validated
-            || self.peers.get(&did).is_some_and(|prev| {
-                prev.flush_validated
-                    && prev.epoch.seq == epoch.seq
-                    && prev.epoch.head == epoch.head
-                    && self.is_within_ttl(now_ms, prev.cached_at_ms)
-            });
-        self.peers.insert(
-            did,
-            CachedPeerEpoch {
-                epoch,
-                cached_at_ms: now_ms,
-                flush_validated: preserve_validated,
-                last_used: tick,
-            },
-        );
+    fn insert_peer(&mut self, now_ms: u64, own_seq: u64, did: String, epoch: EpochPublic) {
+        self.touch_own(now_ms, own_seq);
+        self.peers.insert(did, epoch);
     }
 }
 
@@ -315,41 +170,6 @@ fn is_roster_exclusion(e: &Error) -> bool {
 }
 
 impl Labyrinth {
-    /// Configure the short-TTL window (in milliseconds) for retaining verified
-    /// peer directory entries across consecutive flushes (default:
-    /// [`DEFAULT_FLUSH_CACHE_TTL_MS`]). Setting `0` disables cross-flush caching.
-    pub fn set_flush_cache_ttl_ms(&mut self, ttl_ms: u64) {
-        self.flush_cache.set_ttl_ms(ttl_ms);
-    }
-
-    /// Current short-TTL window (in milliseconds) of the flush directory cache.
-    pub fn flush_cache_ttl_ms(&self) -> u64 {
-        self.flush_cache.ttl_ms()
-    }
-
-    /// Configure the strict upper bound on cached peer entries in the flush
-    /// directory cache (default: [`DEFAULT_FLUSH_CACHE_MAX_ENTRIES`]).
-    pub fn set_flush_cache_max_entries(&mut self, max_entries: usize) {
-        self.flush_cache.set_max_entries(max_entries);
-    }
-
-    /// Number of peer entries currently held in the flush directory cache.
-    pub fn flush_cache_len(&self) -> usize {
-        self.flush_cache.len()
-    }
-
-    /// Explicitly invalidate all entries in the flush directory cache.
-    pub fn invalidate_flush_cache(&mut self) {
-        self.flush_cache.clear();
-    }
-
-    /// Configure the maximum number of peers resolved concurrently during
-    /// roster resolution, archiving, and flushing (default:
-    /// [`DEFAULT_PEER_RESOLVE_CONCURRENCY`]).
-    pub fn set_peer_resolve_concurrency(&mut self, concurrency: usize) {
-        self.peer_resolve_concurrency = concurrency.max(1);
-    }
-
     async fn accept_fetched_peer(
         &mut self,
         fetched: FetchedPeer,
@@ -381,34 +201,59 @@ impl Labyrinth {
         let me = self.did.clone();
         let own = self.own_latest_for_archive().await?;
         let now_ms = self.b.clock.now_ms();
-        self.flush_cache.touch_own(now_ms, self.latest, false);
-        let peer_dids: Vec<String> = member_dids
-            .iter()
-            .filter(|d| **d != me)
-            .map(|d| (*d).to_owned())
-            .collect();
+        self.flush_cache.touch_own(now_ms, self.latest);
+        let mut unique_peer_dids = Vec::new();
+        let mut seen_peers = HashSet::new();
+        for &did in member_dids.iter().filter(|d| **d != me) {
+            if seen_peers.insert(did) {
+                unique_peer_dids.push(did.to_owned());
+            }
+        }
         let fetched = fetch_peers_bounded(
             self.b.directory.as_ref(),
-            peer_dids,
-            self.peer_resolve_concurrency,
+            unique_peer_dids,
+            DEFAULT_CONCURRENCY,
         )
         .await;
-        for item in fetched {
-            let did = item.did.clone();
+        let mut fetched_map: HashMap<String, FetchedPeer> = fetched
+            .into_iter()
+            .map(|item| (item.did.clone(), item))
+            .collect();
+        let mut resolved_in_call: HashMap<String, Option<EpochPublic>> = HashMap::new();
+        let mut excluded_in_call: HashMap<String, Error> = HashMap::new();
+        for &did in member_dids.iter().filter(|d| **d != me) {
+            if let Some(entry) = resolved_in_call.get(did) {
+                if let Some(epoch) = entry {
+                    out.roster.push((did.to_owned(), epoch.clone()));
+                }
+                continue;
+            }
+            if let Some(error) = excluded_in_call.get(did) {
+                out.excluded.push(RosterExclusion {
+                    did: did.to_owned(),
+                    error: error.clone(),
+                });
+                continue;
+            }
+            let item = fetched_map
+                .remove(did)
+                .expect("unique peer was fetched in bounded batch");
             match self.accept_fetched_peer(item).await {
                 Ok(Some((did, epoch))) => {
-                    self.flush_cache.insert_peer(
-                        now_ms,
-                        self.latest,
-                        did.clone(),
-                        epoch.clone(),
-                        false,
-                    );
+                    self.flush_cache
+                        .insert_peer(now_ms, self.latest, did.clone(), epoch.clone());
+                    resolved_in_call.insert(did.clone(), Some(epoch.clone()));
                     out.roster.push((did, epoch));
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    resolved_in_call.insert(did.to_owned(), None);
+                }
                 Err(error) if is_roster_exclusion(&error) => {
-                    out.excluded.push(RosterExclusion { did, error });
+                    excluded_in_call.insert(did.to_owned(), error.clone());
+                    out.excluded.push(RosterExclusion {
+                        did: did.to_owned(),
+                        error,
+                    });
                 }
                 Err(error) => return Err(error),
             }
@@ -431,28 +276,42 @@ impl Labyrinth {
         let me = self.did.clone();
         let own = self.own_latest_for_archive().await?;
         let now_ms = self.b.clock.now_ms();
-        self.flush_cache.touch_own(now_ms, self.latest, false);
-        let peer_dids: Vec<String> = member_dids
-            .iter()
-            .filter(|d| **d != me)
-            .map(|d| (*d).to_owned())
-            .collect();
+        self.flush_cache.touch_own(now_ms, self.latest);
+        let mut unique_peer_dids = Vec::new();
+        let mut seen_peers = HashSet::new();
+        for &did in member_dids.iter().filter(|d| **d != me) {
+            if seen_peers.insert(did) {
+                unique_peer_dids.push(did.to_owned());
+            }
+        }
         let fetched = fetch_peers_bounded(
             self.b.directory.as_ref(),
-            peer_dids,
-            self.peer_resolve_concurrency,
+            unique_peer_dids,
+            DEFAULT_CONCURRENCY,
         )
         .await;
-        for item in fetched {
+        let mut fetched_map: HashMap<String, FetchedPeer> = fetched
+            .into_iter()
+            .map(|item| (item.did.clone(), item))
+            .collect();
+        let mut resolved_in_call: HashMap<String, Option<EpochPublic>> = HashMap::new();
+        for &did in member_dids.iter().filter(|d| **d != me) {
+            if let Some(entry) = resolved_in_call.get(did) {
+                if let Some(epoch) = entry {
+                    roster.push((did.to_owned(), epoch.clone()));
+                }
+                continue;
+            }
+            let item = fetched_map
+                .remove(did)
+                .expect("unique peer was fetched in bounded batch");
             if let Some((did, epoch)) = self.accept_fetched_peer(item).await? {
-                self.flush_cache.insert_peer(
-                    now_ms,
-                    self.latest,
-                    did.clone(),
-                    epoch.clone(),
-                    false,
-                );
+                self.flush_cache
+                    .insert_peer(now_ms, self.latest, did.clone(), epoch.clone());
+                resolved_in_call.insert(did.clone(), Some(epoch.clone()));
                 roster.push((did, epoch));
+            } else {
+                resolved_in_call.insert(did.to_owned(), None);
             }
         }
         roster.push((self.did.clone(), own));
@@ -714,14 +573,14 @@ impl Labyrinth {
         }
 
         let now_ms = self.b.clock.now_ms();
-        let me_public = if self.flush_cache.has_fresh_own(now_ms, self.latest, false)
+        let me_public = if self.flush_cache.has_fresh_own(now_ms, self.latest)
             && self.own_attester_checked
             && let Ok(pub_own) = self.latest_public()
         {
             pub_own
         } else {
             let pub_own = self.own_latest_for_archive().await?;
-            self.flush_cache.touch_own(now_ms, self.latest, false);
+            self.flush_cache.touch_own(now_ms, self.latest);
             pub_own
         };
         let mut full = Vec::with_capacity(roster.len() + 1);
@@ -731,7 +590,7 @@ impl Labyrinth {
         let mut seen_misses = HashSet::new();
         let mut cached_hits: HashMap<String, EpochPublic> = HashMap::new();
         for (did, epoch) in roster.iter().filter(|(d, _)| *d != me) {
-            if let Some(cached) = self.flush_cache.get_peer(now_ms, self.latest, did, false)
+            if let Some(cached) = self.flush_cache.get_peer(now_ms, self.latest, did)
                 && cached.seq == epoch.seq
                 && cached.head == epoch.head
             {
@@ -740,12 +599,8 @@ impl Labyrinth {
                 miss_dids.push(did.clone());
             }
         }
-        let fetched_list = fetch_peers_bounded(
-            self.b.directory.as_ref(),
-            miss_dids,
-            self.peer_resolve_concurrency,
-        )
-        .await;
+        let fetched_list =
+            fetch_peers_bounded(self.b.directory.as_ref(), miss_dids, DEFAULT_CONCURRENCY).await;
         let mut fetched_map: HashMap<String, FetchedPeer> = fetched_list
             .into_iter()
             .map(|item| (item.did.clone(), item))
@@ -767,13 +622,8 @@ impl Labyrinth {
                     .accept_fetched_peer(item)
                     .await?
                     .ok_or(Error::NotFound("recipient mailbox keys"))?;
-                self.flush_cache.insert_peer(
-                    now_ms,
-                    self.latest,
-                    did.clone(),
-                    fetched.clone(),
-                    false,
-                );
+                self.flush_cache
+                    .insert_peer(now_ms, self.latest, did.clone(), fetched.clone());
                 verified_in_call.insert(did.clone(), fetched.clone());
                 pin_updated = true;
                 fetched
@@ -955,7 +805,6 @@ impl Labyrinth {
             self.outbox_rosters
                 .insert(thread_id.to_owned(), pending_roster);
         } else if self.outbox_rosters.get(thread_id) != Some(&pending_roster) {
-            self.flush_cache.clear();
             return Err(Error::RosterMismatch);
         }
         let queue = self.outbox.entry(thread_id.to_owned()).or_default();
@@ -966,42 +815,50 @@ impl Labyrinth {
         Ok(out)
     }
 
-    /// Write every buffered sender and owner batch, reusing verified peer
-    /// directory entries within the configured short-TTL cache window.
+    /// Write every buffered sender and owner batch.
     pub async fn flush(&mut self) -> Result<Vec<FlushedBatch>> {
+        self.flush_cache.clear();
         let mut out = Vec::new();
         let threads: Vec<String> = self.outbox.keys().cloned().collect();
         for t in threads {
-            out.extend(self.flush_sender_with_cache(&t).await?);
+            if let Err(err) = self
+                .flush_sender_with_cache(&t)
+                .await
+                .map(|b| out.extend(b))
+            {
+                self.flush_cache.clear();
+                return Err(err);
+            }
         }
         let threads: Vec<String> = self.owner_outbox.keys().cloned().collect();
         for t in threads {
-            out.extend(self.flush_owner(&t).await?);
+            if let Err(err) = self.flush_owner(&t).await.map(|b| out.extend(b)) {
+                self.flush_cache.clear();
+                return Err(err);
+            }
         }
+        self.flush_cache.clear();
         Ok(out)
     }
 
-    /// Write every buffered sender and owner batch after forcing a live
-    /// directory refresh for all members (zero-staleness validation).
-    pub async fn flush_live(&mut self) -> Result<Vec<FlushedBatch>> {
-        self.flush_cache.clear();
-        self.flush().await
-    }
-
-    /// Write the buffered sender and owner batches of `thread_id` only,
-    /// reusing verified peer directory entries within the short-TTL cache.
+    /// Write the buffered sender and owner batches of `thread_id` only.
     pub async fn flush_thread(&mut self, thread_id: &str) -> Result<Vec<FlushedBatch>> {
-        let mut out = Vec::new();
-        out.extend(self.flush_sender_with_cache(thread_id).await?);
-        out.extend(self.flush_owner(thread_id).await?);
-        Ok(out)
-    }
-
-    /// Write the buffered sender and owner batches of `thread_id` after
-    /// forcing a live directory refresh (zero-staleness validation).
-    pub async fn flush_thread_live(&mut self, thread_id: &str) -> Result<Vec<FlushedBatch>> {
         self.flush_cache.clear();
-        self.flush_thread(thread_id).await
+        let mut out = Vec::new();
+        if let Err(err) = self
+            .flush_sender_with_cache(thread_id)
+            .await
+            .map(|b| out.extend(b))
+        {
+            self.flush_cache.clear();
+            return Err(err);
+        }
+        if let Err(err) = self.flush_owner(thread_id).await.map(|b| out.extend(b)) {
+            self.flush_cache.clear();
+            return Err(err);
+        }
+        self.flush_cache.clear();
+        Ok(out)
     }
 
     /// Drop every buffered, unwritten message of `thread_id`.
@@ -1018,15 +875,18 @@ impl Labyrinth {
             + self.owner_outbox.get(thread_id).map_or(0, Vec::len)
     }
 
-    /// Writes the sender buffer of one thread, reusing `flush_cache` within
-    /// its short-TTL window.
+    /// Writes the sender buffer of one thread, always performing a fresh
+    /// per-member directory re-validation before committing the batch.
     pub(super) async fn flush_sender(&mut self, thread_id: &str) -> Result<Option<FlushedBatch>> {
-        self.flush_sender_with_cache(thread_id).await
+        self.flush_cache.clear();
+        let res = self.flush_sender_with_cache(thread_id).await;
+        self.flush_cache.clear();
+        res
     }
 
-    /// Writes the sender buffer of one thread, reusing flush-validated
-    /// `flush_cache` entries within the configured short TTL; on error the
-    /// buffer is kept and [`Error::RosterMismatch`] invalidates the cache.
+    /// Writes the sender buffer of one thread, reusing `flush_cache` across
+    /// multiple threads inside a single [`flush`](Self::flush) pass; on error
+    /// the buffer is kept.
     async fn flush_sender_with_cache(&mut self, thread_id: &str) -> Result<Option<FlushedBatch>> {
         let Some(mek_id) = self
             .outbox
@@ -1042,14 +902,14 @@ impl Labyrinth {
             .cloned()
             .ok_or(Error::Malformed("pending sender roster missing"))?;
         let now_ms = self.b.clock.now_ms();
-        let own = if self.flush_cache.has_fresh_own(now_ms, self.latest, true)
+        let own = if self.flush_cache.has_fresh_own(now_ms, self.latest)
             && self.own_attester_checked
             && let Ok(pub_own) = self.latest_public()
         {
             pub_own
         } else {
             let pub_own = self.own_latest_for_archive().await?;
-            self.flush_cache.touch_own(now_ms, self.latest, true);
+            self.flush_cache.touch_own(now_ms, self.latest);
             pub_own
         };
         let me = self.did.clone();
@@ -1060,18 +920,14 @@ impl Labyrinth {
             if *did == me {
                 continue;
             }
-            if let Some(cached) = self.flush_cache.get_peer(now_ms, self.latest, did, true) {
+            if let Some(cached) = self.flush_cache.get_peer(now_ms, self.latest, did) {
                 cached_hits.insert(did.clone(), cached);
             } else if seen_misses.insert(did.clone()) {
                 miss_dids.push(did.clone());
             }
         }
-        let fetched_list = fetch_peers_bounded(
-            self.b.directory.as_ref(),
-            miss_dids,
-            self.peer_resolve_concurrency,
-        )
-        .await;
+        let fetched_list =
+            fetch_peers_bounded(self.b.directory.as_ref(), miss_dids, DEFAULT_CONCURRENCY).await;
         let mut fetched_map: HashMap<String, FetchedPeer> = fetched_list
             .into_iter()
             .map(|item| (item.did.clone(), item))
@@ -1094,13 +950,8 @@ impl Labyrinth {
                     .accept_fetched_peer(item)
                     .await?
                     .ok_or(Error::NotFound("recipient mailbox keys"))?;
-                self.flush_cache.insert_peer(
-                    now_ms,
-                    self.latest,
-                    did.clone(),
-                    current.clone(),
-                    true,
-                );
+                self.flush_cache
+                    .insert_peer(now_ms, self.latest, did.clone(), current.clone());
                 verified_in_call.insert(did.clone(), current.clone());
                 pin_updated = true;
                 current
@@ -1109,7 +960,6 @@ impl Labyrinth {
                 if pin_updated {
                     let _ = self.checkpoint_state();
                 }
-                self.flush_cache.clear();
                 return Err(Error::RosterMismatch);
             }
             heads.push(current.head);
@@ -1123,7 +973,6 @@ impl Labyrinth {
             .and_then(|meks| meks.iter().find(|mek| *mek.id() == mek_id))
             .is_some_and(|mek| mek.reusable_for(&self.did, &heads));
         if !valid_mek {
-            self.flush_cache.clear();
             return Err(Error::RosterMismatch);
         }
         let items = self

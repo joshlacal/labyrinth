@@ -1,6 +1,7 @@
 //! Integration tests for bounded parallel peer resolution, concurrent
-//! `CompositeDirectory` / attestation lookups, parallel intermediate epoch
-//! fetching, and the bounded short-TTL `FlushDirectoryCache`.
+//! `CompositeDirectory` / attestation lookups, single-operation deduplication,
+//! live validation across consecutive flushes, error precedence, and parallel
+//! intermediate epoch fetching.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -10,9 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use futures::executor::block_on;
-use labyrinth::client::{
-    Backends, Clock, CompositeDirectory, DEFAULT_FLUSH_CACHE_TTL_MS, Labyrinth,
-};
+use labyrinth::client::{Backends, Clock, CompositeDirectory, Labyrinth};
 use labyrinth::mailbox::EpochPublic;
 use labyrinth::sign::Ed25519Transport;
 use labyrinth::store::memory::{MemoryBackend, MemoryDirectory};
@@ -27,17 +26,13 @@ const BOB: &str = "did:plc:bob";
 const CAROL: &str = "did:plc:carol";
 const DAVE: &str = "did:plc:dave";
 
-/// Deterministic manual clock for testing TTL expiration without wall-clock sleeps.
+/// Deterministic manual clock for testing live validation without wall-clock sleeps.
 #[derive(Clone)]
 struct ManualClock(Arc<AtomicU64>);
 
 impl ManualClock {
     fn new(start_ms: u64) -> Self {
         Self(Arc::new(AtomicU64::new(start_ms)))
-    }
-
-    fn advance(&self, delta_ms: u64) {
-        self.0.fetch_add(delta_ms, Ordering::SeqCst);
     }
 }
 
@@ -482,11 +477,12 @@ fn group_roster_of_20_peers_caps_in_flight_at_8_and_completes_in_3_phases() {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Multi-flush short-TTL cache, expiration, RosterMismatch, live refresh, cap
+// 3. Consecutive immediate flushes validate live & observe directory changes,
+//    while deduplicating repeated peers within a single operation
 // ---------------------------------------------------------------------------
 
 #[test]
-fn multi_flush_reuses_short_ttl_cache_and_refetches_on_expiry_mismatch_or_live_flush() {
+fn consecutive_immediate_flushes_validate_live_and_observe_directory_changes() {
     let net = MemoryBackend::new();
     let clock = ManualClock::new(1_791_000_000_000);
     let tracker = ConcurrencyTracker::default();
@@ -497,109 +493,249 @@ fn multi_flush_reuses_short_ttl_cache_and_refetches_on_expiry_mismatch_or_live_f
     let _carol = init_member(&net, &clock, CAROL, 3);
     let _dave = init_member(&net, &clock, DAVE, 4);
 
-    assert_eq!(alice.flush_cache_ttl_ms(), DEFAULT_FLUSH_CACHE_TTL_MS);
-    assert_eq!(DEFAULT_FLUSH_CACHE_TTL_MS, 15_000);
-
-    let group = [ALICE, BOB, CAROL, DAVE];
-    let roster = block_on(alice.resolve_roster(&group)).unwrap();
-
-    // Queue message 1 and perform the FIRST flush: must validate live.
-    block_on(alice.archive_outgoing("t1", &roster, "m1", 1, b"first")).unwrap();
+    // Deduplication within a single `resolve_roster` call when DIDs repeat.
     tracker.reset();
-    let flushed1 = block_on(alice.flush()).unwrap();
-    assert_eq!(flushed1.len(), 1);
+    let dup_roster =
+        block_on(alice.resolve_roster(&[ALICE, BOB, CAROL, BOB, DAVE, CAROL])).unwrap();
+    let dup_order: Vec<&str> = dup_roster.iter().map(|(d, _)| d.as_str()).collect();
+    assert_eq!(dup_order, vec![BOB, CAROL, BOB, DAVE, CAROL, ALICE]);
     {
         let g = tracker.0.lock().unwrap();
         for peer in [BOB, CAROL, DAVE] {
             assert_eq!(
                 g.peer_latest_calls.get(peer).copied().unwrap_or(0),
                 1,
-                "first flush must query live directory for {peer}"
+                "duplicate peer {peer} must be fetched once within a single resolve_roster"
             );
             assert_eq!(
                 g.peer_transport_calls.get(peer).copied().unwrap_or(0),
                 1,
-                "first flush must query device transport keys for {peer}"
+                "duplicate peer {peer} transport keys must be fetched once within resolve_roster"
             );
         }
     }
 
-    // Advance 5s (within 15s TTL), archive message 2, perform SECOND flush: ZERO directory lookups.
-    clock.advance(5_000);
+    let group = [ALICE, BOB, CAROL, DAVE];
+    let roster = block_on(alice.resolve_roster(&group)).unwrap();
+
+    // Queue messages on two threads sharing the same peers and flush once:
+    // within a single `flush()` call, each peer is validated live once across threads.
+    block_on(alice.archive_outgoing("t1", &roster, "m1", 1, b"first")).unwrap();
+    block_on(alice.archive_outgoing("t2", &roster, "m1b", 1, b"first-t2")).unwrap();
+    tracker.reset();
+    let flushed1 = block_on(alice.flush()).unwrap();
+    assert_eq!(flushed1.len(), 2);
+    {
+        let g = tracker.0.lock().unwrap();
+        for peer in [BOB, CAROL, DAVE] {
+            assert_eq!(
+                g.peer_latest_calls.get(peer).copied().unwrap_or(0),
+                1,
+                "single multi-thread flush must query live directory once per peer {peer}"
+            );
+            assert_eq!(
+                g.peer_transport_calls.get(peer).copied().unwrap_or(0),
+                1,
+                "single multi-thread flush must query device transport keys once per peer {peer}"
+            );
+        }
+    }
+
+    // Immediate second flush (0ms clock delta, no directory change): must still validate live.
     block_on(alice.archive_outgoing("t1", &roster, "m2", 2, b"second")).unwrap();
     tracker.reset();
     let flushed2 = block_on(alice.flush()).unwrap();
     assert_eq!(flushed2.len(), 1);
     {
         let g = tracker.0.lock().unwrap();
-        assert!(
-            g.total_rpc_calls.is_empty(),
-            "second flush within TTL must issue zero directory lookups, got {:?}",
-            g.total_rpc_calls
-        );
-    }
-
-    // `flush_live` within TTL must force live directory re-validation.
-    clock.advance(1_000);
-    block_on(alice.archive_outgoing("t1", &roster, "m3", 3, b"third")).unwrap();
-    tracker.reset();
-    let flushed3 = block_on(alice.flush_live()).unwrap();
-    assert_eq!(flushed3.len(), 1);
-    {
-        let g = tracker.0.lock().unwrap();
-        for peer in [BOB, CAROL, DAVE] {
-            assert_eq!(g.peer_latest_calls.get(peer).copied().unwrap_or(0), 1);
-            assert_eq!(g.peer_transport_calls.get(peer).copied().unwrap_or(0), 1);
-        }
-    }
-
-    // Advance past 15s TTL: next flush must re-fetch from live directory.
-    block_on(alice.archive_outgoing("t1", &roster, "m4", 4, b"fourth")).unwrap();
-    clock.advance(DEFAULT_FLUSH_CACHE_TTL_MS + 1);
-    tracker.reset();
-    let flushed4 = block_on(alice.flush()).unwrap();
-    assert_eq!(flushed4.len(), 1);
-    {
-        let g = tracker.0.lock().unwrap();
         for peer in [BOB, CAROL, DAVE] {
             assert_eq!(
                 g.peer_latest_calls.get(peer).copied().unwrap_or(0),
                 1,
-                "flush after TTL expiry must re-fetch {peer}"
+                "second immediate flush must re-validate live directory for {peer}"
+            );
+            assert_eq!(
+                g.peer_transport_calls.get(peer).copied().unwrap_or(0),
+                1,
+                "second immediate flush must re-validate device transport keys for {peer}"
             );
         }
     }
 
-    // Verify `RosterMismatch` invalidates the cache and forces live re-fetch.
-    block_on(alice.archive_outgoing("t1", &roster, "m5", 5, b"fifth")).unwrap();
+    // Regression 1: directory epoch rotates between two immediate flushes (0ms elapsed).
+    // Queue message 3, rotate Bob's epoch before the immediate flush, and verify flush observes it.
+    block_on(alice.archive_outgoing("t1", &roster, "m3", 3, b"third")).unwrap();
     block_on(bob.rotate_epoch()).unwrap();
     assert_eq!(
-        block_on(alice.flush_live()).unwrap_err(),
-        Error::RosterMismatch
-    );
-    assert_eq!(
-        alice.flush_cache_len(),
-        0,
-        "RosterMismatch must clear flush cache"
+        block_on(alice.flush()).unwrap_err(),
+        Error::RosterMismatch,
+        "immediate flush must observe peer epoch rotation without stale cache"
     );
     assert_eq!(alice.discard_pending("t1"), 1);
 
-    // Bounded max entries cap prevents unbounded cache growth.
-    alice.set_flush_cache_max_entries(2);
+    // Regression 2: peer chat device key is revoked between two immediate flushes (0ms elapsed).
     let fresh_roster = block_on(alice.resolve_roster(&group)).unwrap();
+    block_on(alice.archive_outgoing("t1", &fresh_roster, "m4", 4, b"fourth")).unwrap();
+    assert_eq!(block_on(alice.flush()).unwrap().len(), 1);
+    block_on(alice.archive_outgoing("t1", &fresh_roster, "m5", 5, b"fifth")).unwrap();
+    net.remove_chat_device(CAROL, tpub(3), 1);
     assert_eq!(
-        alice.flush_cache_len(),
-        2,
-        "cache must enforce strict max_entries bound"
+        block_on(alice.flush()).unwrap_err(),
+        Error::Unattested,
+        "second immediate flush must observe peer chat device revocation"
     );
-    block_on(alice.archive_outgoing("t1", &fresh_roster, "m6", 6, b"sixth")).unwrap();
-    block_on(alice.flush()).unwrap();
-    assert!(alice.flush_cache_len() <= 2);
-
-    // `discard_pending` invalidates cache.
-    block_on(alice.archive_outgoing("t1", &fresh_roster, "m7", 7, b"seventh")).unwrap();
     assert_eq!(alice.discard_pending("t1"), 1);
-    assert_eq!(alice.flush_cache_len(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// 4. Error-precedence tests for concurrent directory and peer lookups
+// ---------------------------------------------------------------------------
+
+struct ErrorPrecedenceDir {
+    inner: MemoryDirectory,
+    latest_err: Mutex<HashMap<String, (usize, Error)>>,
+    latest_override: Mutex<HashMap<String, (usize, EpochPublic)>>,
+    chain_err: Mutex<HashMap<String, (usize, Error)>>,
+    keys_err: Mutex<HashMap<String, (usize, Error)>>,
+}
+
+impl ErrorPrecedenceDir {
+    fn new(inner: MemoryDirectory) -> Self {
+        Self {
+            inner,
+            latest_err: Mutex::new(HashMap::new()),
+            latest_override: Mutex::new(HashMap::new()),
+            chain_err: Mutex::new(HashMap::new()),
+            keys_err: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl MailboxDirectory for ErrorPrecedenceDir {
+    async fn latest(&self, did: &str) -> Result<Option<EpochPublic>> {
+        let err = self.latest_err.lock().unwrap().get(did).cloned();
+        if let Some((yields, e)) = err {
+            YieldN::new(yields).await;
+            return Err(e);
+        }
+        let ov = self.latest_override.lock().unwrap().get(did).cloned();
+        if let Some((yields, epoch)) = ov {
+            YieldN::new(yields).await;
+            return Ok(Some(epoch));
+        }
+        self.inner.latest(did).await
+    }
+
+    async fn epoch(&self, did: &str, seq: u64) -> Result<Option<EpochPublic>> {
+        self.inner.epoch(did, seq).await
+    }
+
+    async fn epoch_chain(&self, did: &str) -> Result<Option<(Vec<EpochPublicHeader>, u64)>> {
+        let err = self.chain_err.lock().unwrap().get(did).cloned();
+        if let Some((yields, e)) = err {
+            YieldN::new(yields).await;
+            return Err(e);
+        }
+        Ok(None)
+    }
+
+    async fn device_transport_keys(&self, did: &str) -> Result<Vec<ChatDeviceKey>> {
+        let err = self.keys_err.lock().unwrap().get(did).cloned();
+        if let Some((yields, e)) = err {
+            YieldN::new(yields).await;
+            return Err(e);
+        }
+        self.inner.device_transport_keys(did).await
+    }
+
+    async fn member_device_keys(
+        &self,
+        thread_id: &str,
+        did: &str,
+    ) -> Result<Option<Vec<MemberDeviceKey>>> {
+        self.inner.member_device_keys(thread_id, did).await
+    }
+
+    async fn sequencer_receipt_key(&self, thread_id: &str) -> Result<Option<SequencerReceiptKey>> {
+        self.inner.sequencer_receipt_key(thread_id).await
+    }
+}
+
+#[test]
+fn parallel_resolution_preserves_error_precedence() {
+    let net = MemoryBackend::new();
+    let clock = ManualClock::new(1_791_000_000_000);
+
+    // 1. CompositeDirectory::latest_strict: pds.latest error precedes ds.epoch_chain and ds.latest,
+    //    even when ds finishes faster (0 yields vs 3 yields).
+    let pds = ErrorPrecedenceDir::new(net.directory());
+    pds.latest_err.lock().unwrap().insert(
+        BOB.to_owned(),
+        (3, Error::Backend("pds-latest-failed".into())),
+    );
+    let ds = ErrorPrecedenceDir::new(net.directory());
+    ds.chain_err.lock().unwrap().insert(
+        BOB.to_owned(),
+        (1, Error::Backend("ds-chain-failed".into())),
+    );
+    ds.latest_err.lock().unwrap().insert(
+        BOB.to_owned(),
+        (0, Error::Backend("ds-latest-failed".into())),
+    );
+    let composite = CompositeDirectory::new(Box::new(pds), Box::new(ds));
+    assert_eq!(
+        block_on(composite.latest(BOB)).unwrap_err(),
+        Error::Backend("pds-latest-failed".into())
+    );
+
+    // ds.epoch_chain error precedes ds.latest error when pds succeeds.
+    let pds2 = ErrorPrecedenceDir::new(net.directory());
+    let ds2 = ErrorPrecedenceDir::new(net.directory());
+    ds2.chain_err.lock().unwrap().insert(
+        BOB.to_owned(),
+        (3, Error::Backend("ds-chain-failed".into())),
+    );
+    ds2.latest_err.lock().unwrap().insert(
+        BOB.to_owned(),
+        (0, Error::Backend("ds-latest-failed".into())),
+    );
+    let composite2 = CompositeDirectory::new(Box::new(pds2), Box::new(ds2));
+    assert_eq!(
+        block_on(composite2.latest(BOB)).unwrap_err(),
+        Error::Backend("ds-chain-failed".into())
+    );
+
+    // 2. Peer resolution: input order error precedence (earlier peer wins over faster later peer),
+    //    and epoch.verify (BadSignature) precedes device_transport_keys transport error.
+    let _bob = init_member(&net, &clock, BOB, 2);
+    let _carol = init_member(&net, &clock, CAROL, 3);
+    let mut bad_bob_epoch = block_on(net.directory().latest(BOB)).unwrap().unwrap();
+    bad_bob_epoch.attestation.sig = [0xEE; 64];
+
+    let peer_dir = ErrorPrecedenceDir::new(net.directory());
+    peer_dir
+        .latest_override
+        .lock()
+        .unwrap()
+        .insert(BOB.to_owned(), (3, bad_bob_epoch));
+    peer_dir
+        .keys_err
+        .lock()
+        .unwrap()
+        .insert(BOB.to_owned(), (0, Error::Backend("keys-failed".into())));
+    peer_dir.latest_err.lock().unwrap().insert(
+        CAROL.to_owned(),
+        (0, Error::Backend("carol-failed-first".into())),
+    );
+
+    let mut alice = init_member_with_dir(&net, &clock, ALICE, 1, Box::new(peer_dir), vec![]);
+    assert_eq!(
+        block_on(alice.resolve_roster(&[ALICE, BOB, CAROL])).unwrap_err(),
+        Error::BadSignature,
+        "earlier peer's epoch signature error must precede both its own keys error and later peer's faster error"
+    );
 }
 
 // ---------------------------------------------------------------------------

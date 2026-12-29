@@ -246,7 +246,6 @@ impl Labyrinth {
         }
         let pin = PeerPin::of(&latest);
         self.pins.insert(did.to_owned(), pin.clone());
-        self.flush_cache.remove_peer(did);
         self.checkpoint_state()?;
         Ok(pin)
     }

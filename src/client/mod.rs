@@ -70,10 +70,7 @@ pub use read::{
     ShardReadStatus, ShreddedMessage, ThreadHistory, Undecryptable,
 };
 pub use recovery::{AUTO_RECOVERY_TTL_MS, RecoveryMethod, recovery_stale_at};
-pub use send::{
-    ArchiveOutcome, DEFAULT_FLUSH_CACHE_MAX_ENTRIES, DEFAULT_FLUSH_CACHE_TTL_MS,
-    DEFAULT_PEER_RESOLVE_CONCURRENCY, FlushedBatch, ResolvedRoster, RosterExclusion,
-};
+pub use send::{ArchiveOutcome, FlushedBatch, ResolvedRoster, RosterExclusion};
 pub use state::ThreadBindings;
 
 use crate::device::{DevicePublic, DeviceSecrets};
@@ -242,7 +239,6 @@ pub struct Labyrinth {
     outbox_rosters: BTreeMap<String, Vec<(String, [u8; 32])>>,
     owner_outbox: BTreeMap<String, Vec<OwnerMessage>>,
     flush_cache: send::FlushDirectoryCache,
-    peer_resolve_concurrency: usize,
     /// Authenticated [`VaultKeyTable`] (either attached locally before a cut or
     /// opened from the most recent Hard Shred Compaction Cut epoch).
     vault_key_table: Option<VaultKeyTable>,
@@ -354,7 +350,6 @@ impl Labyrinth {
             outbox_rosters: BTreeMap::new(),
             owner_outbox: BTreeMap::new(),
             flush_cache: send::FlushDirectoryCache::default(),
-            peer_resolve_concurrency: send::DEFAULT_PEER_RESOLVE_CONCURRENCY,
             vault_key_table: None,
             vault_key_table_epoch: None,
             vault_key_table_checked_up_to: None,
