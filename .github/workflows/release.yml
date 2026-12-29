@@ -230,10 +230,7 @@ jobs:
             echo "ERROR: unknown service ${SERVICE}" >&2
             exit 1
           fi
-          cleanup() {
-            docker rm -f "${cid}" >/dev/null 2>&1 || true
-          }
-          trap cleanup EXIT
+          trap 'docker rm -f "${cid}" >/dev/null 2>&1 || true' EXIT
           for _ in $(seq 1 30); do
             status="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${port}/health" || true)"
             if [ "${status}" = "200" ]; then
