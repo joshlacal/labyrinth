@@ -1,0 +1,99 @@
+name: Cargo Dependency Updates
+
+on:
+  schedule:
+    - cron: '0 8 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: cargo-dependency-updates-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  CARGO_NET_RETRY: "10"
+  GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+  GIT_HTTP_LOW_SPEED_TIME: "60"
+
+jobs:
+  update:
+    name: Update and validate Cargo.lock
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      OSV_SCANNER_VERSION: "v2.8.1"
+      OSV_SCANNER_SHA256: "57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare fresh temporary workspace and check out pinned siblings
+        run: |
+          set -euo pipefail
+          ws="$(mktemp -d "${RUNNER_TEMP}/labyrinth-deps.XXXXXX")"
+          cp -a . "${ws}/labyrinth"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" Petrel
+          echo "CI_REPO=${ws}/labyrinth" >> "${GITHUB_ENV}"
+
+      - name: Install Rust toolchain
+        working-directory: ${{ env.CI_REPO }}
+        run: |
+          set -euo pipefail
+          rustup install
+          rustup show active-toolchain
+
+      - name: Update Cargo.lock
+        working-directory: ${{ env.CI_REPO }}
+        run: |
+          set -euo pipefail
+          cargo update
+
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+        with:
+          tool: cargo-deny
+
+      - name: Run cargo-deny policy check
+        working-directory: ${{ env.CI_REPO }}
+        run: cargo-deny check
+
+      - name: Install verified osv-scanner
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 5 -o "${RUNNER_TEMP}/osv-scanner" \
+            "https://github.com/google/osv-scanner/releases/download/${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
+          echo "${OSV_SCANNER_SHA256}  ${RUNNER_TEMP}/osv-scanner" | sha256sum -c -
+          chmod +x "${RUNNER_TEMP}/osv-scanner"
+          "${RUNNER_TEMP}/osv-scanner" --version
+          echo "${RUNNER_TEMP}" >> "${GITHUB_PATH}"
+
+      - name: Run OSV-Scanner on Cargo.lock
+        working-directory: ${{ env.CI_REPO }}
+        run: osv-scanner scan source --lockfile=Cargo.lock --config=osv-scanner.toml
+
+      - name: Sync updated Cargo.lock and prepare review artifacts
+        id: lockfile-diff
+        run: |
+          set -euo pipefail
+          cp "${CI_REPO}/Cargo.lock" ./Cargo.lock
+
+          python3 .github/scripts/cargo-lock-review-artifacts.py \
+            --output-dir "${RUNNER_TEMP}/cargo-dependency-updates" \
+            --github-output "${GITHUB_OUTPUT}" \
+            --github-step-summary "${GITHUB_STEP_SUMMARY}" \
+            Cargo.lock
+
+      - name: Upload lockfile patch and crate change report
+        if: ${{ steps.lockfile-diff.outputs.changed == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cargo-dependency-updates
+          path: |
+            ${{ runner.temp }}/cargo-dependency-updates/cargo-lockfiles.patch
+            ${{ runner.temp }}/cargo-dependency-updates/crate-change-report.md
+          if-no-files-found: error
+          retention-days: 30
