@@ -603,6 +603,15 @@ pub const MAX_READ_STATE_CIPHERTEXT: usize = 16_384;
 /// Maximum ciphertext byte length in `blue.catbird.partridge.circleOwnerState` (`maxLength: 262144`).
 pub const MAX_CIRCLE_OWNER_STATE_CIPHERTEXT: usize = 262_144;
 
+/// Maximum ciphertext byte length in `blue.catbird.partridge.channelKeyring` (`maxLength: 131072`).
+pub const MAX_CHANNEL_KEYRING_CIPHERTEXT: usize = 131_072;
+
+/// Maximum number of era/epoch entries encrypted inside one `blue.catbird.partridge.channelKeyring` shard.
+pub const MAX_CHANNEL_KEYRING_ENTRIES: u16 = 256;
+
+/// Maximum IEEE-754 / ATProto safe integer (`2^53 - 1`) for Partridge v2 `generation`/`eraId`/`openingEpoch`.
+pub const MAX_PARTRIDGE_V2_SAFE_INT: u64 = 9_007_199_254_740_991;
+
 /// `blue.catbird.partridge.readState` in the personal OwnerMailbox Space (`rkey = <conversationId>`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -666,6 +675,76 @@ impl CircleOwnerStateRecord {
             || self.ciphertext.0.len() > MAX_CIRCLE_OWNER_STATE_CIPHERTEXT
         {
             return Err(Error::Malformed("circleOwnerState ciphertext length"));
+        }
+        let _ = super::check_epoch_number(self.epoch)?;
+        let _ = super::ms_from_datetime(&self.updated_at)?;
+        Ok(())
+    }
+}
+
+/// `blue.catbird.partridge.channelKeyring` in the personal OwnerMailbox Space
+/// (`rkey = "<conversationId>-<generation>-<chunk4>"`, max 256 entries/shard, `swapRecord` CAS).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChannelKeyringRecord {
+    #[serde(rename = "$type")]
+    pub type_: String,
+    pub conversation_id: String,
+    pub generation: u64,
+    pub chunk_index: u16,
+    pub entry_count: u16,
+    pub ciphertext: Bytes,
+    pub epoch: u64,
+    pub updated_at: String,
+}
+
+impl ChannelKeyringRecord {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        conversation_id: impl Into<String>,
+        generation: u64,
+        chunk_index: u16,
+        entry_count: u16,
+        ciphertext: Vec<u8>,
+        epoch: u64,
+        updated_at: String,
+    ) -> Result<Self> {
+        let r = Self {
+            type_: nsid::CHANNEL_KEYRING.into(),
+            conversation_id: conversation_id.into(),
+            generation,
+            chunk_index,
+            entry_count,
+            ciphertext: Bytes(ciphertext),
+            epoch,
+            updated_at,
+        };
+        r.check()?;
+        Ok(r)
+    }
+
+    /// Canonical sharded rkey: `<conversationId>-<generation>-<chunk4>` (4 lowercase hex digits).
+    pub fn rkey(&self) -> String {
+        format!(
+            "{}-{}-{:04x}",
+            self.conversation_id, self.generation, self.chunk_index
+        )
+    }
+
+    pub fn check(&self) -> Result<()> {
+        check_type(&self.type_, nsid::CHANNEL_KEYRING)?;
+        if !crate::store::is_valid_uuid_v4(&self.conversation_id) {
+            return Err(Error::Malformed("channelKeyring conversationId"));
+        }
+        if self.generation > MAX_PARTRIDGE_V2_SAFE_INT {
+            return Err(Error::Malformed("channelKeyring generation out of range"));
+        }
+        if self.entry_count == 0 || self.entry_count > MAX_CHANNEL_KEYRING_ENTRIES {
+            return Err(Error::Malformed("channelKeyring entryCount out of range"));
+        }
+        if self.ciphertext.0.is_empty() || self.ciphertext.0.len() > MAX_CHANNEL_KEYRING_CIPHERTEXT
+        {
+            return Err(Error::Malformed("channelKeyring ciphertext length"));
         }
         let _ = super::check_epoch_number(self.epoch)?;
         let _ = super::ms_from_datetime(&self.updated_at)?;

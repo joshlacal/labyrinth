@@ -10,6 +10,10 @@ use sha2::Sha256;
 /// HKDF-SHA256 salt for deterministic Space read capability derivation (`CB-45`).
 pub const SPACE_READ_CAP_SALT: &[u8] = b"catbird.labyrinth.space-read-cap.v1";
 
+/// HKDF-SHA256 salt for deterministic Partridge v2 per-era channel shard read
+/// capability derivation (`Spec §7.2`).
+pub const CHANNEL_ERA_READ_CAP_SALT: &[u8] = b"blue.catbird.partridge.era-read-cap.v2";
+
 pub const SPACE_READ_CAP_TYP: &str = "catbird-space-read-cap+jwt";
 pub const SPACE_READ_CAP_MAX_LIFETIME_SECS: i64 = 60;
 const SPACE_READ_CAP_ALG: &str = "EdDSA";
@@ -63,6 +67,38 @@ pub fn derive_space_read_capability_keypair(
     generation: u64,
 ) -> ([u8; 32], [u8; 32]) {
     derive_space_read_capability(gen_secret, conversation_id, generation)
+}
+
+/// Canonical Partridge v2 per-era owner-authority conversation shard Space URI (`Spec §7.2`):
+/// `at:space/{writer_did}/blue.catbird.partridge.conversation/{conversation_id}-{generation}-{era_id}`.
+pub fn channel_era_space_uri(
+    writer_did: &str,
+    conversation_id: &str,
+    generation: u64,
+    era_id: u64,
+) -> String {
+    format!(
+        "at:space/{writer_did}/blue.catbird.partridge.conversation/{conversation_id}-{generation}-{era_id}"
+    )
+}
+
+/// Deterministically derive the Partridge v2 per-era Ed25519 Space read capability
+/// keypair `(sk_seed, pk)` from `era_read_secret` (`Spec §7.1–§7.2`), strictly
+/// domain-separated from Partridge v1 capabilities and from message keys.
+pub fn derive_channel_era_read_capability(
+    era_read_secret: &[u8; 32],
+    conversation_id: &str,
+    generation: u64,
+    era_id: u64,
+) -> ([u8; 32], [u8; 32]) {
+    let hk = Hkdf::<Sha256>::new(Some(CHANNEL_ERA_READ_CAP_SALT), era_read_secret);
+    let info = format!("era-read-cap|conv={conversation_id}|gen={generation}|era={era_id}");
+    let mut sk_seed = [0u8; 32];
+    hk.expand(info.as_bytes(), &mut sk_seed)
+        .expect("32-byte HKDF output is valid");
+    let signing_key = SigningKey::from_bytes(&sk_seed);
+    let pk = signing_key.verifying_key().to_bytes();
+    (sk_seed, pk)
 }
 
 /// Mint a compact `EdDSA` JWS (`typ: "catbird-space-read-cap+jwt"`) signed by `sk_seed`.
@@ -231,6 +267,28 @@ mod tests {
                 1_700_000_010
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn channel_era_capability_is_domain_separated_across_eras_and_v1() {
+        let secret = [0x77u8; 32];
+        let conv = "11111111-2222-4333-8444-555555555555";
+        let (v1_sk, v1_pk) = derive_space_read_capability(&secret, conv, 0);
+        let (era0_sk, era0_pk) = derive_channel_era_read_capability(&secret, conv, 0, 0);
+        let (era1_sk, era1_pk) = derive_channel_era_read_capability(&secret, conv, 0, 1);
+
+        assert_ne!(v1_sk, era0_sk);
+        assert_ne!(v1_pk, era0_pk);
+        assert_ne!(era0_sk, era1_sk);
+        assert_ne!(era0_pk, era1_pk);
+
+        let uri0 = channel_era_space_uri("did:plc:alice0000000000000000000", conv, 0, 0);
+        assert_eq!(
+            uri0,
+            format!(
+                "at:space/did:plc:alice0000000000000000000/blue.catbird.partridge.conversation/{conv}-0-0"
+            )
         );
     }
 }

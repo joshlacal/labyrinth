@@ -8,6 +8,7 @@
 
 pub mod aead;
 pub mod attachment;
+pub mod channel_archive;
 pub mod client;
 pub mod deletion;
 pub mod device;

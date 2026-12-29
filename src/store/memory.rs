@@ -12,8 +12,8 @@ use super::{
 use crate::attachment::{AttachmentCiphertextMeta, verify_attachment_ciphertext};
 use crate::epoch::space_epoch_id;
 use crate::records::{
-    AttachmentManifest, CircleOwnerStateRecord, Device, Epoch, EpochMember, MailboxKeysRecord,
-    OtcSession, OwnerBatch, ReadStateRecord, VirtualDevice,
+    AttachmentManifest, ChannelKeyringRecord, CircleOwnerStateRecord, Device, Epoch, EpochMember,
+    MailboxKeysRecord, OtcSession, OwnerBatch, ReadStateRecord, VirtualDevice,
 };
 use crate::sign::XVerifyingKey;
 use crate::{Error, Result};
@@ -36,6 +36,7 @@ struct Mailbox {
     otc_sessions: BTreeMap<String, OtcSession>,
     read_states: BTreeMap<String, (ReadStateRecord, String, u64)>,
     circle_owner_states: BTreeMap<String, (CircleOwnerStateRecord, String, u64)>,
+    channel_keyrings: BTreeMap<String, (ChannelKeyringRecord, String, u64)>,
     owner_batches: BTreeMap<String, (OwnerBatch, Option<ServerOrder>)>,
     attachments: BTreeMap<String, AttachmentManifest>,
     next_seq: u64,
@@ -1274,6 +1275,130 @@ impl MailboxStore for MemoryMailbox {
     ) -> Result<Vec<(String, CircleOwnerStateRecord, Option<String>)>> {
         Ok(self
             .list_circle_owner_states_versioned()
+            .await?
+            .into_iter()
+            .map(|(k, rec, cid, _)| (k, rec, cid))
+            .collect())
+    }
+
+    async fn get_channel_keyring_versioned(
+        &self,
+        rkey: &str,
+    ) -> Result<Option<(ChannelKeyringRecord, Option<String>, u64)>> {
+        let row = self.with(|m| {
+            Ok(m.channel_keyrings
+                .get(rkey)
+                .map(|(rec, cid, ver)| (rec.clone(), Some(cid.clone()), *ver)))
+        })?;
+        match row {
+            Some((rec, cid, ver)) => {
+                self.check_version(crate::records::nsid::CHANNEL_KEYRING, rkey, ver)?;
+                Ok(Some((rec, cid, ver)))
+            }
+            None => {
+                if self.pinned_version(crate::records::nsid::CHANNEL_KEYRING, rkey) > 0 {
+                    return Err(Error::Malformed("owner state version rollback"));
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    async fn get_channel_keyring(
+        &self,
+        rkey: &str,
+    ) -> Result<Option<(ChannelKeyringRecord, Option<String>)>> {
+        Ok(self
+            .get_channel_keyring_versioned(rkey)
+            .await?
+            .map(|(rec, cid, _)| (rec, cid)))
+    }
+
+    async fn put_channel_keyring(
+        &self,
+        rkey: &str,
+        record: &ChannelKeyringRecord,
+        expected_cid: Option<&str>,
+    ) -> Result<String> {
+        record.check()?;
+        if record.rkey() != rkey {
+            return Err(Error::Malformed("channelKeyring rkey mismatch"));
+        }
+        let cid = record_cid_json(record)?;
+        let pinned = self.pinned_version(crate::records::nsid::CHANNEL_KEYRING, rkey);
+        let next_ver = self.with(|m| {
+            let next_ver = match (m.channel_keyrings.get(rkey), expected_cid) {
+                (Some(_), None) => return Err(Error::Conflict),
+                (None, Some(_)) => {
+                    if pinned > 0 {
+                        return Err(Error::Malformed("owner state version rollback"));
+                    }
+                    return Err(Error::Conflict);
+                }
+                (None, None) => {
+                    if pinned > 0 {
+                        return Err(Error::Malformed("owner state version rollback"));
+                    }
+                    1
+                }
+                (Some((_, cur_cid, cur_ver)), Some(exp)) => {
+                    if *cur_ver < pinned {
+                        return Err(Error::Malformed("owner state version rollback"));
+                    }
+                    if cur_cid != exp {
+                        return Err(Error::Conflict);
+                    }
+                    cur_ver
+                        .checked_add(1)
+                        .ok_or_else(|| Error::Backend("cas version overflow".into()))?
+                }
+            };
+            m.channel_keyrings
+                .insert(rkey.to_owned(), (record.clone(), cid.clone(), next_ver));
+            Ok(next_ver)
+        })?;
+        self.observe_version(crate::records::nsid::CHANNEL_KEYRING, rkey, next_ver)?;
+        Ok(cid)
+    }
+
+    async fn list_channel_keyrings_versioned(
+        &self,
+    ) -> Result<Vec<(String, ChannelKeyringRecord, Option<String>, u64)>> {
+        let rows = self.with(|m| {
+            Ok(m.channel_keyrings
+                .iter()
+                .map(|(k, (rec, cid, ver))| (k.clone(), rec.clone(), Some(cid.clone()), *ver))
+                .collect::<Vec<_>>())
+        })?;
+        let seen: BTreeMap<&str, u64> = rows
+            .iter()
+            .map(|(id, _, _, ver)| (id.as_str(), *ver))
+            .collect();
+        {
+            let guard = self
+                .version_floors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for ((col, id), &pinned) in guard.iter() {
+                if col == crate::records::nsid::CHANNEL_KEYRING
+                    && pinned > 0
+                    && seen.get(id.as_str()).is_none_or(|&v| v < pinned)
+                {
+                    return Err(Error::Malformed("owner state version rollback"));
+                }
+            }
+        }
+        for (id, _, _, ver) in &rows {
+            self.check_version(crate::records::nsid::CHANNEL_KEYRING, id, *ver)?;
+        }
+        Ok(rows)
+    }
+
+    async fn list_channel_keyrings(
+        &self,
+    ) -> Result<Vec<(String, ChannelKeyringRecord, Option<String>)>> {
+        Ok(self
+            .list_channel_keyrings_versioned()
             .await?
             .into_iter()
             .map(|(k, rec, cid, _)| (k, rec, cid))

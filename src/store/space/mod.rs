@@ -23,9 +23,9 @@ use super::{
 use crate::attachment::{AttachmentCiphertextMeta, verify_attachment_ciphertext};
 use crate::epoch::space_epoch_id;
 use crate::records::{
-    AttachmentManifest, Bytes, CircleOwnerStateRecord, Device, Epoch, EpochMember,
-    MailboxKeysRecord, OtcSession, OwnerBatch, ReadStateRecord, VirtualDevice, datetime_from_ms,
-    nsid,
+    AttachmentManifest, Bytes, ChannelKeyringRecord, CircleOwnerStateRecord, Device, Epoch,
+    EpochMember, MailboxKeysRecord, OtcSession, OwnerBatch, ReadStateRecord, VirtualDevice,
+    datetime_from_ms, nsid,
 };
 use crate::sign::XVerifyingKey;
 use crate::{Error, Result};
@@ -62,9 +62,11 @@ pub const MAX_SPACE_HEADER_BYTES: usize = 64 * 1024;
 
 pub(super) fn max_record_response_bytes(collection: &str) -> usize {
     match collection {
-        nsid::BATCH | nsid::OWNER_BATCH | nsid::MEK | nsid::CIRCLE_OWNER_STATE => {
-            MAX_SPACE_RECORD_RESPONSE_BYTES
-        }
+        nsid::BATCH
+        | nsid::OWNER_BATCH
+        | nsid::MEK
+        | nsid::CIRCLE_OWNER_STATE
+        | nsid::CHANNEL_KEYRING => MAX_SPACE_RECORD_RESPONSE_BYTES,
         _ => MAX_SPACE_SMALL_RESPONSE_BYTES,
     }
 }
@@ -101,7 +103,7 @@ pub mod endpoint {
 }
 
 /// Every collection the personal mailbox Space holds, for purge.
-pub const MAILBOX_COLLECTIONS: [&str; 9] = [
+pub const MAILBOX_COLLECTIONS: [&str; 10] = [
     nsid::DEVICE,
     nsid::EPOCH,
     nsid::EPOCH_MEMBER,
@@ -109,6 +111,7 @@ pub const MAILBOX_COLLECTIONS: [&str; 9] = [
     nsid::OTC_SESSION,
     nsid::READ_STATE,
     nsid::CIRCLE_OWNER_STATE,
+    nsid::CHANNEL_KEYRING,
     nsid::OWNER_BATCH,
     nsid::ATTACHMENT_MANIFEST,
 ];
@@ -2259,6 +2262,73 @@ impl MailboxStore for SpaceMailboxStore {
     ) -> Result<Vec<(String, CircleOwnerStateRecord, Option<String>)>> {
         Ok(self
             .list_circle_owner_states_versioned()
+            .await?
+            .into_iter()
+            .map(|(id, rec, cid, _)| (id, rec, cid))
+            .collect())
+    }
+
+    async fn get_channel_keyring_versioned(
+        &self,
+        rkey: &str,
+    ) -> Result<Option<(ChannelKeyringRecord, Option<String>, u64)>> {
+        let Some((rec, cid, ver)) = self
+            .get_versioned_cas::<ChannelKeyringRecord>(nsid::CHANNEL_KEYRING, rkey)
+            .await?
+        else {
+            return Ok(None);
+        };
+        rec.check()?;
+        if rec.rkey() != rkey {
+            return Err(Error::Malformed("channelKeyring rkey mismatch"));
+        }
+        Ok(Some((rec, cid, ver)))
+    }
+
+    async fn get_channel_keyring(
+        &self,
+        rkey: &str,
+    ) -> Result<Option<(ChannelKeyringRecord, Option<String>)>> {
+        Ok(self
+            .get_channel_keyring_versioned(rkey)
+            .await?
+            .map(|(rec, cid, _)| (rec, cid)))
+    }
+
+    async fn put_channel_keyring(
+        &self,
+        rkey: &str,
+        record: &ChannelKeyringRecord,
+        expected_cid: Option<&str>,
+    ) -> Result<String> {
+        record.check()?;
+        if record.rkey() != rkey {
+            return Err(Error::Malformed("channelKeyring rkey mismatch"));
+        }
+        self.put_versioned_cas(nsid::CHANNEL_KEYRING, rkey, record, expected_cid)
+            .await
+    }
+
+    async fn list_channel_keyrings_versioned(
+        &self,
+    ) -> Result<Vec<(String, ChannelKeyringRecord, Option<String>, u64)>> {
+        let rows = self
+            .list_versioned_cas::<ChannelKeyringRecord>(nsid::CHANNEL_KEYRING)
+            .await?;
+        for (rkey, rec, _, _) in &rows {
+            rec.check()?;
+            if rec.rkey() != *rkey {
+                return Err(Error::Malformed("channelKeyring rkey mismatch"));
+            }
+        }
+        Ok(rows)
+    }
+
+    async fn list_channel_keyrings(
+        &self,
+    ) -> Result<Vec<(String, ChannelKeyringRecord, Option<String>)>> {
+        Ok(self
+            .list_channel_keyrings_versioned()
             .await?
             .into_iter()
             .map(|(id, rec, cid, _)| (id, rec, cid))
