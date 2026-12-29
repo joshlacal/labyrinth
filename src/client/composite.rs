@@ -27,7 +27,7 @@
 //! needs the mailbox host and the other directory to collude.
 
 use super::pins::MAX_PIN_ADVANCE;
-use crate::async_util::{DEFAULT_CONCURRENCY, join2, join3, map_bounded};
+use crate::async_util::{DEFAULT_CONCURRENCY, join2, join3, map_bounded_all};
 use crate::mailbox::EpochPublic;
 use crate::store::{ChatDeviceKey, MailboxDirectory, MemberDeviceKey, SequencerReceiptKey};
 use crate::{Error, Result};
@@ -368,17 +368,19 @@ impl CompositeDirectory {
             endpoint.verify(did, None)?;
         }
         let seqs: Vec<u64> = (older.seq + 1..newer.seq).collect();
-        let fetched = map_bounded(seqs, DEFAULT_CONCURRENCY, |seq| async move {
-            self.epoch(did, seq)
-                .await?
-                .ok_or(Error::DirectoryIncomplete {
-                    pds_present: false,
-                    ds_present: false,
-                })
-        })
-        .await?;
+        let fetched: Vec<Result<EpochPublic>> =
+            map_bounded_all(seqs, DEFAULT_CONCURRENCY, |seq| async move {
+                self.epoch(did, seq)
+                    .await?
+                    .ok_or(Error::DirectoryIncomplete {
+                        pds_present: false,
+                        ds_present: false,
+                    })
+            })
+            .await;
         let mut prev = older;
-        for (seq, e) in (prev.seq + 1..newer.seq).zip(fetched) {
+        for (seq, res) in (prev.seq + 1..newer.seq).zip(fetched) {
+            let e = res?;
             if e.seq != seq {
                 return Err(Error::Malformed("directory epoch under the wrong number"));
             }

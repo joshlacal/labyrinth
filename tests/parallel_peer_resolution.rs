@@ -934,3 +934,102 @@ fn pin_advance_preserves_earlier_sequence_error_when_later_lookup_completes_firs
         );
     }
 }
+
+#[test]
+fn composite_reconcile_preserves_earlier_sequence_error_when_later_lookup_completes_first() {
+    let net = MemoryBackend::new();
+    let clock = ManualClock::new(1_791_000_000_000);
+    let mut bob = init_member(&net, &clock, BOB, 2);
+
+    // Bob rotates 4 times (epochs 1..=4; intermediate epochs between 0 and 4 are 1, 2, 3).
+    for _ in 0..4 {
+        block_on(bob.rotate_epoch()).unwrap();
+    }
+    assert_eq!(bob.latest_epoch(), 4);
+
+    let epoch0 = block_on(net.directory().epoch(BOB, 0)).unwrap().unwrap();
+
+    // PDS lags at epoch 0 while DS is at epoch 4, triggering CompositeDirectory::reconcile
+    // over intermediate epochs 1, 2, 3 (after verifying endpoint seq 4).
+    let pds = ErrorPrecedenceDir::new(net.directory());
+    pds.latest_override
+        .lock()
+        .unwrap()
+        .insert(BOB.to_owned(), (0, epoch0));
+    let pds_epoch_err = pds.epoch_err.clone();
+    let pds_epoch_override = pds.epoch_override.clone();
+    let pds_completed_order = pds.epoch_completed_order.clone();
+
+    let ds = ErrorPrecedenceDir::new(net.directory());
+    let ds_epoch_override = ds.epoch_override.clone();
+
+    let composite = CompositeDirectory::new(Box::new(pds), Box::new(ds));
+
+    // Case 1: Two lookup errors where seq 3 fails immediately (0 yields) while
+    // seq 1 fails later (3 yields). Seq 1's error must still be reported.
+    pds_completed_order.lock().unwrap().clear();
+    pds_epoch_err.lock().unwrap().insert(
+        (BOB.to_owned(), 1),
+        (3, Error::Backend("seq-1-reconcile-lookup-failed".into())),
+    );
+    pds_epoch_err.lock().unwrap().insert(
+        (BOB.to_owned(), 3),
+        (
+            0,
+            Error::Backend("seq-3-reconcile-lookup-failed-first".into()),
+        ),
+    );
+    assert_eq!(
+        block_on(composite.latest(BOB)).unwrap_err(),
+        Error::Backend("seq-1-reconcile-lookup-failed".into()),
+        "earlier sequence lookup error in reconcile must precede faster later lookup error"
+    );
+    {
+        let order = pds_completed_order.lock().unwrap();
+        let pos3 = order.iter().position(|&s| s == 3).expect("seq 3 completed");
+        let pos1 = order.iter().position(|&s| s == 1).expect("seq 1 completed");
+        assert!(
+            pos3 < pos1,
+            "seq 3 lookup must deterministically complete before seq 1 (order={order:?})"
+        );
+    }
+
+    // Case 2: Earlier fork error (tampered prev_sig at slot 1, 3 yields) vs
+    // faster later lookup error (seq 3 fails immediately, 0 yields).
+    // Both PDS and DS agree on the tampered slot 1 so `self.epoch(BOB, 1)` succeeds,
+    // and `reconcile`'s sequence-ordered `verify_link` loop must report `DirectoryFork`
+    // instead of short-circuiting on slot 3's lookup error.
+    pds_epoch_err.lock().unwrap().clear();
+    pds_completed_order.lock().unwrap().clear();
+    let mut bad_link_epoch1 = block_on(net.directory().epoch(BOB, 1)).unwrap().unwrap();
+    bad_link_epoch1.prev_sig = Some([0xFF; 64]);
+    pds_epoch_override
+        .lock()
+        .unwrap()
+        .insert((BOB.to_owned(), 1), (3, bad_link_epoch1.clone()));
+    ds_epoch_override
+        .lock()
+        .unwrap()
+        .insert((BOB.to_owned(), 1), (3, bad_link_epoch1));
+    pds_epoch_err.lock().unwrap().insert(
+        (BOB.to_owned(), 3),
+        (
+            0,
+            Error::Backend("seq-3-reconcile-lookup-failed-first".into()),
+        ),
+    );
+    assert_eq!(
+        block_on(composite.latest(BOB)).unwrap_err(),
+        Error::DirectoryFork { pds: 0, ds: 4 },
+        "earlier reconcile fork error must remain observable when later lookup fails first"
+    );
+    {
+        let order = pds_completed_order.lock().unwrap();
+        let pos3 = order.iter().position(|&s| s == 3).expect("seq 3 completed");
+        let pos1 = order.iter().position(|&s| s == 1).expect("seq 1 completed");
+        assert!(
+            pos3 < pos1,
+            "seq 3 lookup must deterministically complete before seq 1 (order={order:?})"
+        );
+    }
+}
