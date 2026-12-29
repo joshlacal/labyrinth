@@ -185,7 +185,7 @@ impl Fixture {
         let limiter = self.state.limiter.lock().unwrap();
         Snapshot {
             shares,
-            tombstones: self.state.tombstones.lock().unwrap().entries.len(),
+            tombstones: self.state.tombstones.total_count().unwrap(),
             rate_limited: limiter.by_did.len() + limiter.by_ip.len(),
         }
     }
