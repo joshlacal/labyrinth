@@ -28,6 +28,7 @@ use labyrinth::store::{
     ChatDeviceKey, KeyPublisher, MailboxDirectory, MailboxStore as _, MemberDeviceKey,
     QuarantineReason, SequencerReceiptKey, ThreadStore as _, TimeRange,
 };
+use labyrinth::vault_key_table::{GgmBucket, VaultKeyTable, seal_owner_ggm_item};
 use net::{A, B, TestClock, init, signer, tpub};
 use p256::ecdsa::SigningKey;
 
@@ -216,19 +217,20 @@ fn healthy_load_thread_skips_committed_owner_decryption_and_applies_tombstones()
     .unwrap();
     block_on(bob.flush()).unwrap();
 
-    // Plant a committed ownerBatch item attributed to Carol (not in Space batches) whose
-    // ciphertext is corrupted (would fail AEAD decryption if the healthy fast path tried to
-    // decrypt it), plus a valid delete-for-me tombstone hiding m2.
+    // Plant a duplicate committed ownerBatch item under in-Space message_id `m1`
+    // attributed to Carol whose ciphertext is corrupted (would fail AEAD decryption
+    // if FillSpaceGaps tried to decrypt it), plus a valid delete-for-me tombstone
+    // hiding m2.
     const CAROL: &str = "did:plc:carol";
     let carol_receipt = make_receipt(
-        &seq_sk, thread_id, CAROL, 3, "m-carol", 3, ts2, &[3u8; 32], b"carol",
+        &seq_sk, thread_id, CAROL, 3, "m1", seq1, ts1, &[3u8; 32], b"carol",
     );
     let mut corrupt_owner_msg = seal_owner_committed(
         &[0xAA; 32], // wrong epoch root — decryption would fail with Aead
         alice.latest_epoch(),
         thread_id,
-        "m-carol",
-        ts2,
+        "m1",
+        ts1,
         &[3u8; 32],
         b"carol",
         &carol_receipt,
@@ -251,7 +253,7 @@ fn healthy_load_thread_skips_committed_owner_decryption_and_applies_tombstones()
     assert!(history.missing_receipt_seqs.is_empty());
     assert!(
         history.undecryptable.is_empty(),
-        "corrupted committed owner copy must never be decrypted on healthy fast path, got {:?}",
+        "duplicate committed owner copy for in-Space m1 must never be decrypted, got {:?}",
         history.undecryptable
     );
     assert_eq!(history.messages.len(), 1);
@@ -259,16 +261,16 @@ fn healthy_load_thread_skips_committed_owner_decryption_and_applies_tombstones()
     assert_eq!(history.messages[0].source, MessageSource::Sender);
     assert_eq!(history.deleted_for_me, vec!["m2".to_owned()]);
 
-    // Zero directory lookups for Carol's committed owner copy.
+    // Zero directory lookups for Carol's duplicate committed owner copy.
     assert_eq!(
         leaf_calls.lock().unwrap().get(CAROL).copied().unwrap_or(0),
         0,
-        "committed owner copy must trigger zero member_leaves lookups on healthy fast path"
+        "duplicate committed owner copy must trigger zero member_leaves lookups"
     );
     assert_eq!(
         key_calls.lock().unwrap().get(CAROL).copied().unwrap_or(0),
         0,
-        "committed owner copy must trigger zero device_keys lookups on healthy fast path"
+        "duplicate committed owner copy must trigger zero device_keys lookups"
     );
     // Each Space participant's member_leaves was queried at most once across compute_receipts_required + open_batches.
     assert!(
@@ -280,6 +282,40 @@ fn healthy_load_thread_skips_committed_owner_decryption_and_applies_tombstones()
         leaf_calls.lock().unwrap().get(B).copied().unwrap_or(0) <= 1,
         "Bob member_leaves queried more than once: {:?}",
         leaf_calls.lock().unwrap()
+    );
+
+    // Paginated and single-message reads also skip Carol's duplicate committed owner copy.
+    leaf_calls.lock().unwrap().clear();
+    key_calls.lock().unwrap().clear();
+    let page = block_on(alice.load_thread_page(thread_id, None, 10)).unwrap();
+    assert!(page.history.space_readable);
+    assert!(page.history.undecryptable.is_empty());
+    assert_eq!(page.history.messages.len(), 1);
+    assert_eq!(page.history.messages[0].message_id, "m1");
+    assert_eq!(page.history.deleted_for_me, vec!["m2".to_owned()]);
+    assert_eq!(
+        leaf_calls.lock().unwrap().get(CAROL).copied().unwrap_or(0),
+        0
+    );
+    assert_eq!(
+        key_calls.lock().unwrap().get(CAROL).copied().unwrap_or(0),
+        0
+    );
+
+    leaf_calls.lock().unwrap().clear();
+    key_calls.lock().unwrap().clear();
+    let single = block_on(alice.load_message(thread_id, "m1")).unwrap();
+    assert!(single.space_readable);
+    assert!(single.undecryptable.is_empty());
+    assert_eq!(single.messages.len(), 1);
+    assert_eq!(single.messages[0].message_id, "m1");
+    assert_eq!(
+        leaf_calls.lock().unwrap().get(CAROL).copied().unwrap_or(0),
+        0
+    );
+    assert_eq!(
+        key_calls.lock().unwrap().get(CAROL).copied().unwrap_or(0),
+        0
     );
 }
 
@@ -698,4 +734,456 @@ fn space_mailbox_store_reuses_owner_batch_cache_across_threads_and_invalidates_o
         block_on(store1.list_owner_batches("thread-a", TimeRange::ALL)).unwrap();
     assert_eq!(a_batches_after_remote.len(), 2);
     assert_eq!(owner_batch_lists.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn space_readable_reads_recover_interior_gaps_edge_sequences_and_empty_space() {
+    let net = MemoryBackend::new();
+    net.enable_server_order();
+    let clock = TestClock::default();
+    let seq_sk = SigningKey::from_bytes((&[0x55u8; 32]).into()).unwrap();
+    let thread_id = "thread-edge-and-interior-gaps";
+    let empty_space_thread = "thread-empty-readable-space";
+
+    for tid in [thread_id, empty_space_thread] {
+        net.set_sequencer_receipt_key(
+            tid,
+            SequencerReceiptKey {
+                did: SEQUENCER.to_owned(),
+                public_key_sec1: seq_sk
+                    .verifying_key()
+                    .to_sec1_point(true)
+                    .as_bytes()
+                    .to_vec(),
+            },
+        );
+        net.add_leaf(tid, A, tpub(1));
+        net.add_leaf(tid, B, tpub(2));
+    }
+
+    let mut alice = init(&net, &clock, A, 1);
+    let _bob = init(&net, &clock, B, 2);
+    let roster_a = block_on(alice.resolve_roster(&[A, B])).unwrap();
+
+    // Thread 1: Space has seqs 2 and 4; owner archive has leading edge seq 1,
+    // interior gap seq 3, and trailing edge seq 5 (all from Bob).
+    for (idx, in_space) in [(1u8, false), (2, true), (3, false), (4, true), (5, false)] {
+        clock.advance(10);
+        let ts = clock.now_ms();
+        let seq = net.append_chat_entry(thread_id);
+        let msg_id = format!("m{idx}");
+        let body = format!("body-{idx}");
+        let nonce = [idx; 32];
+        if in_space {
+            let r = make_receipt(
+                &seq_sk,
+                thread_id,
+                A,
+                1,
+                &msg_id,
+                seq,
+                ts,
+                &nonce,
+                body.as_bytes(),
+            );
+            block_on(alice.archive_outgoing_committed(
+                thread_id,
+                &roster_a,
+                &msg_id,
+                ts,
+                &nonce,
+                body.as_bytes(),
+                &r,
+            ))
+            .unwrap();
+        } else {
+            let r = make_receipt(
+                &seq_sk,
+                thread_id,
+                B,
+                2,
+                &msg_id,
+                seq,
+                ts,
+                &nonce,
+                body.as_bytes(),
+            );
+            block_on(alice.archive_owner_committed(
+                thread_id,
+                &msg_id,
+                ts,
+                &nonce,
+                body.as_bytes(),
+                &r,
+            ))
+            .unwrap();
+        }
+    }
+    block_on(alice.flush()).unwrap();
+    block_on(alice.flush_owner(thread_id)).unwrap();
+
+    // Full read recovers all 5 messages (leading edge, interior gap, trailing edge).
+    let full = block_on(alice.load_thread(thread_id, TimeRange::ALL)).unwrap();
+    assert!(full.space_readable);
+    assert!(full.undecryptable.is_empty());
+    assert!(full.missing_receipt_seqs.is_empty());
+    let full_ids: Vec<&str> = full
+        .messages
+        .iter()
+        .map(|m| m.message_id.as_str())
+        .collect();
+    assert_eq!(full_ids, vec!["m1", "m2", "m3", "m4", "m5"]);
+
+    // Paginated reads walk newest-first across all 5 messages without skipping or duplicating.
+    let mut cursor = None;
+    let mut paged_ids = Vec::new();
+    let mut page_sizes = Vec::new();
+    loop {
+        let page = block_on(alice.load_thread_page(thread_id, cursor.as_ref(), 2)).unwrap();
+        assert!(page.history.space_readable);
+        assert!(page.history.undecryptable.is_empty());
+        page_sizes.push(page.history.messages.len());
+        paged_ids.extend(page.history.messages.into_iter().map(|m| m.message_id));
+        match page.next {
+            Some(c) => cursor = Some(c),
+            None => break,
+        }
+    }
+    assert_eq!(page_sizes, vec![2, 2, 1]);
+    assert_eq!(paged_ids, vec!["m5", "m4", "m3", "m2", "m1"]);
+
+    // Single-message reads recover leading edge, interior gap, trailing edge, and Space messages.
+    for (id, expected_source) in [
+        ("m1", MessageSource::Owner),
+        ("m2", MessageSource::Sender),
+        ("m3", MessageSource::Owner),
+        ("m4", MessageSource::Sender),
+        ("m5", MessageSource::Owner),
+    ] {
+        let one = block_on(alice.load_message(thread_id, id)).unwrap();
+        assert!(one.space_readable);
+        assert!(one.undecryptable.is_empty());
+        assert_eq!(one.messages.len(), 1, "load_message failed to recover {id}");
+        assert_eq!(one.messages[0].message_id, id);
+        assert_eq!(one.messages[0].source, expected_source);
+    }
+
+    // Thread 2: Empty readable Space with committed owner-archived messages only.
+    for idx in 1u8..=2 {
+        clock.advance(10);
+        let ts = clock.now_ms();
+        let seq = net.append_chat_entry(empty_space_thread);
+        let msg_id = format!("e{idx}");
+        let body = format!("empty-space-{idx}");
+        let nonce = [idx + 10; 32];
+        let r = make_receipt(
+            &seq_sk,
+            empty_space_thread,
+            B,
+            2,
+            &msg_id,
+            seq,
+            ts,
+            &nonce,
+            body.as_bytes(),
+        );
+        block_on(alice.archive_owner_committed(
+            empty_space_thread,
+            &msg_id,
+            ts,
+            &nonce,
+            body.as_bytes(),
+            &r,
+        ))
+        .unwrap();
+    }
+    block_on(alice.flush_owner(empty_space_thread)).unwrap();
+
+    let empty_full = block_on(alice.load_thread(empty_space_thread, TimeRange::ALL)).unwrap();
+    assert!(empty_full.space_readable);
+    assert_eq!(
+        empty_full
+            .messages
+            .iter()
+            .map(|m| m.message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["e1", "e2"]
+    );
+    let empty_page = block_on(alice.load_thread_page(empty_space_thread, None, 10)).unwrap();
+    assert!(empty_page.history.space_readable);
+    assert_eq!(
+        empty_page
+            .history
+            .messages
+            .iter()
+            .map(|m| m.message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["e2", "e1"]
+    );
+    let empty_one = block_on(alice.load_message(empty_space_thread, "e1")).unwrap();
+    assert!(empty_one.space_readable);
+    assert_eq!(empty_one.messages.len(), 1);
+    assert_eq!(empty_one.messages[0].message_id, "e1");
+}
+
+#[test]
+fn space_readable_reads_recover_owner_only_records_and_shredded_markers() {
+    let net = MemoryBackend::new();
+    let clock = TestClock::default();
+    let thread_id = "thread-owner-only-and-shredded";
+
+    let mut alice = init(&net, &clock, A, 1);
+    let roster_a = block_on(alice.resolve_roster(&[A])).unwrap();
+
+    // Archive a Space message (ts=200) and keep its MEK in the VaultKeyTable
+    // so it survives the Hard Shred compaction cut.
+    let space_out =
+        block_on(alice.archive_outgoing(thread_id, &roster_a, "space-m", 200, b"space body"))
+            .unwrap();
+    block_on(alice.flush()).unwrap();
+    let space_mek_id = space_out.mek_written.expect("minted Space MEK").mek_id;
+    let space_mek = alice
+        .cached_meks(thread_id)
+        .iter()
+        .find(|m| *m.id() == space_mek_id)
+        .expect("cached Space MEK");
+
+    // Seed a VaultKeyTable with the Space MEK and bucket 0 for GGM owner items.
+    let mut table = VaultKeyTable::new();
+    table.ingest_conversation_mek(space_mek);
+    table.insert_bucket(thread_id, 0, GgmBucket::new([0x77u8; 32]));
+
+    let ggm_shred_old = seal_owner_ggm_item(
+        &table,
+        0,
+        thread_id,
+        0,
+        1,
+        "ggm-shred-old",
+        150,
+        b"shredded old",
+    )
+    .unwrap();
+    let ggm_shred_deleted = seal_owner_ggm_item(
+        &table,
+        0,
+        thread_id,
+        0,
+        2,
+        "ggm-shred-deleted",
+        250,
+        b"shredded and deleted-for-me",
+    )
+    .unwrap();
+    let ggm_live =
+        seal_owner_ggm_item(&table, 0, thread_id, 0, 3, "ggm-live", 300, b"live ggm").unwrap();
+    let ggm_shred_new = seal_owner_ggm_item(
+        &table,
+        0,
+        thread_id,
+        0,
+        4,
+        "ggm-shred-new",
+        400,
+        b"shredded new",
+    )
+    .unwrap();
+
+    let ggm_batch = OwnerBatch::from_messages(
+        &[ggm_shred_old, ggm_shred_deleted, ggm_live, ggm_shred_new],
+        "2026-01-01T00:00:00Z".into(),
+    )
+    .unwrap();
+    block_on(net.mailbox(A).append_owner_batch(&ggm_batch)).unwrap();
+
+    // Puncture slots 1, 2, 4 and perform Hard Shred compaction cut (Epoch 0 -> Epoch 1).
+    table.puncture_slot(thread_id, 0, 1).unwrap();
+    table.puncture_slot(thread_id, 0, 2).unwrap();
+    table.puncture_slot(thread_id, 0, 4).unwrap();
+    block_on(alice.hard_shred_compaction_cut(&table)).unwrap();
+
+    // Archive a live owner-only message (ts=100, in Epoch 1) and a
+    // delete-for-me tombstone hiding `ggm-shred-deleted`.
+    block_on(alice.archive_owner(thread_id, "owner-plain", 100, b"owner plain")).unwrap();
+    block_on(alice.flush_owner(thread_id)).unwrap();
+    block_on(alice.delete_for_me(thread_id, "ggm-shred-deleted", 250, None, &[])).unwrap();
+
+    // 1. Full read (`load_thread`) returns oldest-first messages and shredded markers.
+    let full = block_on(alice.load_thread(thread_id, TimeRange::ALL)).unwrap();
+    assert!(full.space_readable);
+    assert!(full.undecryptable.is_empty());
+    assert_eq!(
+        full.messages
+            .iter()
+            .map(|m| (m.message_id.as_str(), m.timestamp))
+            .collect::<Vec<_>>(),
+        vec![("owner-plain", 100), ("space-m", 200), ("ggm-live", 300)]
+    );
+    assert_eq!(
+        full.shredded
+            .iter()
+            .map(|s| (s.message_id.as_str(), s.timestamp))
+            .collect::<Vec<_>>(),
+        vec![("ggm-shred-old", 150), ("ggm-shred-new", 400)]
+    );
+
+    // 2. Full-page `load_thread_page` returns newest-first messages AND newest-first shredded markers.
+    let all_page = block_on(alice.load_thread_page(thread_id, None, 10)).unwrap();
+    assert!(all_page.history.space_readable);
+    assert!(all_page.history.undecryptable.is_empty());
+    assert_eq!(
+        all_page
+            .history
+            .messages
+            .iter()
+            .map(|m| (m.message_id.as_str(), m.timestamp))
+            .collect::<Vec<_>>(),
+        vec![("ggm-live", 300), ("space-m", 200), ("owner-plain", 100)]
+    );
+    assert_eq!(
+        all_page
+            .history
+            .shredded
+            .iter()
+            .map(|s| (s.message_id.as_str(), s.timestamp))
+            .collect::<Vec<_>>(),
+        vec![("ggm-shred-new", 400), ("ggm-shred-old", 150)]
+    );
+
+    // 3. Narrow page (`limit=2`) filters `shredded` to only markers belonging to that page.
+    let page1 = block_on(alice.load_thread_page(thread_id, None, 2)).unwrap();
+    assert_eq!(
+        page1
+            .history
+            .messages
+            .iter()
+            .map(|m| m.message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["ggm-live"]
+    );
+    assert_eq!(
+        page1
+            .history
+            .shredded
+            .iter()
+            .map(|s| s.message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["ggm-shred-new"]
+    );
+    assert!(page1.next.is_some());
+
+    // 4. `load_message` recovers owner-only messages, filters shredded markers to the requested ID,
+    //    and preserves delete-for-me tombstone precedence over shredded markers.
+    let one_owner = block_on(alice.load_message(thread_id, "owner-plain")).unwrap();
+    assert_eq!(one_owner.messages.len(), 1);
+    assert_eq!(one_owner.messages[0].message_id, "owner-plain");
+    assert!(one_owner.shredded.is_empty());
+
+    let one_shred = block_on(alice.load_message(thread_id, "ggm-shred-new")).unwrap();
+    assert!(one_shred.messages.is_empty());
+    assert_eq!(one_shred.shredded.len(), 1);
+    assert_eq!(one_shred.shredded[0].message_id, "ggm-shred-new");
+
+    let one_deleted_shred = block_on(alice.load_message(thread_id, "ggm-shred-deleted")).unwrap();
+    assert!(one_deleted_shred.messages.is_empty());
+    assert!(one_deleted_shred.shredded.is_empty());
+}
+
+#[test]
+fn space_readable_reads_recover_quarantined_peer_messages_across_all_apis() {
+    let net = MemoryBackend::new();
+    net.enable_server_order();
+    let clock = TestClock::default();
+    let seq_sk = SigningKey::from_bytes((&[0x66u8; 32]).into()).unwrap();
+    let thread_id = "thread-quarantined-peer-recovery";
+
+    net.set_sequencer_receipt_key(
+        thread_id,
+        SequencerReceiptKey {
+            did: SEQUENCER.to_owned(),
+            public_key_sec1: seq_sk
+                .verifying_key()
+                .to_sec1_point(true)
+                .as_bytes()
+                .to_vec(),
+        },
+    );
+    net.add_leaf(thread_id, A, tpub(1));
+    net.add_leaf(thread_id, B, tpub(2));
+
+    let mut alice = init(&net, &clock, A, 1);
+    let _bob = init(&net, &clock, B, 2);
+    let roster_a = block_on(alice.resolve_roster(&[A, B])).unwrap();
+
+    // Alice writes seq 1 to Space.
+    clock.advance(10);
+    let ts1 = clock.now_ms();
+    let seq1 = net.append_chat_entry(thread_id);
+    let r1 = make_receipt(
+        &seq_sk, thread_id, A, 1, "m1", seq1, ts1, &[1u8; 32], b"from-a",
+    );
+    block_on(
+        alice.archive_outgoing_committed(
+            thread_id, &roster_a, "m1", ts1, &[1u8; 32], b"from-a", &r1,
+        ),
+    )
+    .unwrap();
+    block_on(alice.flush()).unwrap();
+
+    // Bob's Space shard contains a malformed batch (out-of-range timestamp) that quarantines Bob,
+    // while Alice holds Bob's valid committed owner copy for seq 2 (`m2`).
+    let bad_bob_batch = Batch {
+        type_: nsid::BATCH.into(),
+        thread_id: thread_id.into(),
+        items: vec![SealedMessageDef {
+            message_id: "m2-bad-space".into(),
+            seq: None,
+            timestamp: u64::MAX,
+            mek_id: Bytes(vec![2; 12]),
+            sender_transport_pubkey: Bytes(tpub(2).to_vec()),
+            signed_enc_message: Bytes(vec![8; 64]),
+            sequencer_receipt: None,
+            redaction: None,
+        }],
+        created_at: "2026-01-01T00:00:00Z".into(),
+    };
+    block_on(net.threads(B).append_batch(&bad_bob_batch)).unwrap();
+
+    clock.advance(10);
+    let ts2 = clock.now_ms();
+    let seq2 = net.append_chat_entry(thread_id);
+    let r2 = make_receipt(
+        &seq_sk, thread_id, B, 2, "m2", seq2, ts2, &[2u8; 32], b"from-b",
+    );
+    block_on(alice.archive_owner_committed(thread_id, "m2", ts2, &[2u8; 32], b"from-b", &r2))
+        .unwrap();
+    block_on(alice.flush_owner(thread_id)).unwrap();
+
+    let full = block_on(alice.load_thread(thread_id, TimeRange::ALL)).unwrap();
+    assert!(full.space_readable);
+    assert!(full.quarantined.iter().any(|q| q.author == B));
+    assert_eq!(
+        full.messages
+            .iter()
+            .map(|m| m.message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["m1", "m2"]
+    );
+
+    let page = block_on(alice.load_thread_page(thread_id, None, 10)).unwrap();
+    assert!(page.history.space_readable);
+    assert_eq!(
+        page.history
+            .messages
+            .iter()
+            .map(|m| m.message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["m2", "m1"]
+    );
+
+    let one = block_on(alice.load_message(thread_id, "m2")).unwrap();
+    assert!(one.space_readable);
+    assert_eq!(one.messages.len(), 1);
+    assert_eq!(one.messages[0].message_id, "m2");
+    assert_eq!(one.messages[0].source, MessageSource::Owner);
 }
