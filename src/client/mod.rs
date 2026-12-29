@@ -70,7 +70,10 @@ pub use read::{
     ShardReadStatus, ShreddedMessage, ThreadHistory, Undecryptable,
 };
 pub use recovery::{AUTO_RECOVERY_TTL_MS, RecoveryMethod, recovery_stale_at};
-pub use send::{ArchiveOutcome, FlushedBatch, ResolvedRoster, RosterExclusion};
+pub use send::{
+    ArchiveOutcome, DEFAULT_FLUSH_CACHE_MAX_ENTRIES, DEFAULT_FLUSH_CACHE_TTL_MS,
+    DEFAULT_PEER_RESOLVE_CONCURRENCY, FlushedBatch, ResolvedRoster, RosterExclusion,
+};
 pub use state::ThreadBindings;
 
 use crate::device::{DevicePublic, DeviceSecrets};
@@ -82,8 +85,8 @@ use crate::records::datetime_from_ms;
 use crate::recovery_share::RecoveryShares;
 use crate::sign::TransportSigner;
 use crate::store::{
-    KeyPublisher, MailboxDirectory, MailboxStore, MaybeSend, MaybeSync, ThreadStore, VouchAt,
-    keys_valid_for,
+    ChatDeviceKey, KeyPublisher, MailboxDirectory, MailboxStore, MaybeSend, MaybeSync, ThreadStore,
+    VouchAt, keys_valid_for,
 };
 use crate::vault_key_table::VaultKeyTable;
 use crate::{Error, Result};
@@ -239,6 +242,7 @@ pub struct Labyrinth {
     outbox_rosters: BTreeMap<String, Vec<(String, [u8; 32])>>,
     owner_outbox: BTreeMap<String, Vec<OwnerMessage>>,
     flush_cache: send::FlushDirectoryCache,
+    peer_resolve_concurrency: usize,
     /// Authenticated [`VaultKeyTable`] (either attached locally before a cut or
     /// opened from the most recent Hard Shred Compaction Cut epoch).
     vault_key_table: Option<VaultKeyTable>,
@@ -350,6 +354,7 @@ impl Labyrinth {
             outbox_rosters: BTreeMap::new(),
             owner_outbox: BTreeMap::new(),
             flush_cache: send::FlushDirectoryCache::default(),
+            peer_resolve_concurrency: send::DEFAULT_PEER_RESOLVE_CONCURRENCY,
             vault_key_table: None,
             vault_key_table_epoch: None,
             vault_key_table_checked_up_to: None,
@@ -1352,11 +1357,32 @@ impl Labyrinth {
         }
     }
 
-    /// [`check_attested`](Self::check_attested) against the DID's
-    /// *current* chat devices, then the [CB-29] pin: the epoch a MEK is
+    /// Verifies `epoch` for `did` and checks [CB-18] against a pre-fetched
+    /// `device_transport_keys` list for [`VouchAt::Current`].
+    pub(super) fn verify_attested_current(
+        did: &str,
+        epoch: &EpochPublic,
+        keys: &[ChatDeviceKey],
+    ) -> Result<()> {
+        epoch.verify(did, None)?;
+        let valid = keys_valid_for(keys, None, VouchAt::Current);
+        if valid.contains(&epoch.attestation.transport_public_key) {
+            Ok(())
+        } else {
+            Err(Error::Unattested)
+        }
+    }
+
+    /// [`verify_attested_current`](Self::verify_attested_current) against the
+    /// DID's *current* chat devices, then the [CB-29] pin: the epoch a MEK is
     /// about to be addressed to.
-    async fn accept_for_addressing(&mut self, did: &str, epoch: &EpochPublic) -> Result<()> {
-        self.check_attested(did, epoch, VouchAt::Current).await?;
+    pub(super) async fn accept_for_addressing_with_keys(
+        &mut self,
+        did: &str,
+        epoch: &EpochPublic,
+        keys: &[ChatDeviceKey],
+    ) -> Result<()> {
+        Self::verify_attested_current(did, epoch, keys)?;
         self.pin_peer(did, epoch).await
     }
 

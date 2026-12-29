@@ -27,6 +27,7 @@
 //! needs the mailbox host and the other directory to collude.
 
 use super::pins::MAX_PIN_ADVANCE;
+use crate::async_util::{DEFAULT_CONCURRENCY, join2, join3, map_bounded};
 use crate::mailbox::EpochPublic;
 use crate::store::{ChatDeviceKey, MailboxDirectory, MemberDeviceKey, SequencerReceiptKey};
 use crate::{Error, Result};
@@ -111,8 +112,14 @@ impl CompositeDirectory {
     }
 
     async fn latest_strict(&self, did: &str) -> Result<Option<EpochPublic>> {
-        let pds_opt = self.pds.latest(did).await?;
-        if let Some((headers, floor_seq)) = self.ds.epoch_chain(did).await? {
+        let (pds_res, chain_res, ds_latest_res) = join3(
+            self.pds.latest(did),
+            self.ds.epoch_chain(did),
+            self.ds.latest(did),
+        )
+        .await;
+        let pds_opt = pds_res?;
+        if let Some((headers, floor_seq)) = chain_res? {
             if headers.is_empty() {
                 if floor_seq > 0 {
                     return Err(Error::EpochRollback {
@@ -127,10 +134,7 @@ impl CompositeDirectory {
             }
             let verified = labyrinth_protocol::verify_epoch_public_chain(did, &headers, floor_seq)
                 .map_err(map_protocol_error)?;
-            let ds_latest = self
-                .ds
-                .latest(did)
-                .await?
+            let ds_latest = ds_latest_res?
                 .ok_or(Error::Malformed("ds epoch_chain non-empty without latest"))?;
             if ds_latest.seq != verified.latest.seq || ds_latest.head != verified.latest.head {
                 return Err(Error::Malformed("ds latest diverges from ds epoch_chain"));
@@ -149,7 +153,7 @@ impl CompositeDirectory {
             };
         }
 
-        match (pds_opt, self.ds.latest(did).await?) {
+        match (pds_opt, ds_latest_res?) {
             (Some(p), Some(d)) => self.reconcile(did, p, d).await.map(Some),
             (None, None) => Ok(None),
             (p, d) => self.one_source(did, None, p, d),
@@ -363,15 +367,18 @@ impl CompositeDirectory {
             }
             endpoint.verify(did, None)?;
         }
-        let mut prev = older;
-        for seq in prev.seq + 1..newer.seq {
-            let e = self
-                .epoch(did, seq)
+        let seqs: Vec<u64> = (older.seq + 1..newer.seq).collect();
+        let fetched = map_bounded(seqs, DEFAULT_CONCURRENCY, |seq| async move {
+            self.epoch(did, seq)
                 .await?
                 .ok_or(Error::DirectoryIncomplete {
                     pds_present: false,
                     ds_present: false,
-                })?;
+                })
+        })
+        .await?;
+        let mut prev = older;
+        for (seq, e) in (prev.seq + 1..newer.seq).zip(fetched) {
             if e.seq != seq {
                 return Err(Error::Malformed("directory epoch under the wrong number"));
             }
@@ -407,10 +414,8 @@ impl MailboxDirectory for CompositeDirectory {
     }
 
     async fn epoch(&self, did: &str, seq: u64) -> Result<Option<EpochPublic>> {
-        match (
-            self.pds.epoch(did, seq).await?,
-            self.ds.epoch(did, seq).await?,
-        ) {
+        let (pds_res, ds_res) = join2(self.pds.epoch(did, seq), self.ds.epoch(did, seq)).await;
+        match (pds_res?, ds_res?) {
             (Some(p), Some(d)) => {
                 if p.seq != seq || d.seq != seq {
                     return Err(Error::Malformed("directory epoch under the wrong number"));
