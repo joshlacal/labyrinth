@@ -102,6 +102,7 @@ jobs:
               "Cargo.toml",
               "labyrinth-protocol/Cargo.toml",
               "labyrinth-service-auth/Cargo.toml",
+              "labyrinth-service-common/Cargo.toml",
               "labyrinth-witness/Cargo.toml",
               "labyrinth-recovery/Cargo.toml",
           ]
