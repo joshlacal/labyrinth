@@ -5,8 +5,9 @@
 use std::path::PathBuf;
 
 use labyrinth_recovery::{
-    DEFAULT_LOCKOUT_SECS, DEFAULT_MAX_TOMBSTONES_PER_DID, DEFAULT_MAX_TOMBSTONES_TOTAL,
-    DEFAULT_RATE_LIMITER_MAX_ENTRIES, MAX_BAD_ATTEMPTS, RecoveryConfig, RecoveryCrypto,
+    DEFAULT_BACKUP_RETENTION_SECS, DEFAULT_LOCKOUT_SECS, DEFAULT_MAX_TOMBSTONES_PER_DID,
+    DEFAULT_MAX_TOMBSTONES_TOTAL, DEFAULT_RATE_LIMITER_MAX_ENTRIES,
+    DEFAULT_TOMBSTONE_RETENTION_SECS, MAX_BAD_ATTEMPTS, RecoveryConfig, RecoveryCrypto,
     RecoveryError, RecoveryServer, RecoveryState, load_key_file, parse_trusted_proxies,
 };
 use labyrinth_service_auth::network_key_resolver;
@@ -22,6 +23,17 @@ fn parse_env_usize(name: &str, default: usize) -> Result<usize, Box<dyn std::err
         Ok(raw) => Ok(raw
             .trim()
             .parse::<usize>()
+            .map_err(|e| format!("invalid {name}='{raw}': {e}"))?),
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn parse_env_u64(name: &str, default: u64) -> Result<u64, Box<dyn std::error::Error>> {
+    match std::env::var(name) {
+        Ok(raw) => Ok(raw
+            .trim()
+            .parse::<u64>()
             .map_err(|e| format!("invalid {name}='{raw}': {e}"))?),
         Err(std::env::VarError::NotPresent) => Ok(default),
         Err(err) => Err(err.into()),
@@ -88,6 +100,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "LABYRINTH_RECOVERY_MAX_TOMBSTONES_TOTAL",
         DEFAULT_MAX_TOMBSTONES_TOTAL,
     )?;
+    let backup_retention_secs = parse_env_u64(
+        "LABYRINTH_RECOVERY_BACKUP_RETENTION_SECS",
+        DEFAULT_BACKUP_RETENTION_SECS,
+    )?;
+    let tombstone_retention_secs = parse_env_u64(
+        "LABYRINTH_RECOVERY_TOMBSTONE_RETENTION_SECS",
+        DEFAULT_TOMBSTONE_RETENTION_SECS,
+    )?;
 
     let (kek_id, kek_bytes) = RecoveryCrypto::load_env_kek()?;
     let ed_key_file = std::env::var("LABYRINTH_RECOVERY_SIGNING_KEY_FILE")
@@ -113,6 +133,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         trusted_proxies,
         max_tombstones_per_did,
         max_tombstones_total,
+        backup_retention_secs,
+        tombstone_retention_secs,
         key_resolver: network_key_resolver()?,
     })?;
 

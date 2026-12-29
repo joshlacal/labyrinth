@@ -61,11 +61,18 @@ pub const MAX_BAD_ATTEMPTS: u32 = 5;
 pub const DEFAULT_LOCKOUT_SECS: u64 = 300;
 /// Default maximum number of tracked entries in each `RateLimiter` map (`by_did`, `by_ip`).
 pub const DEFAULT_RATE_LIMITER_MAX_ENTRIES: usize = 65_536;
-/// Default maximum number of permanent tombstones permitted for a single DID.
+/// Default maximum number of tombstones permitted for a single DID.
 pub const DEFAULT_MAX_TOMBSTONES_PER_DID: usize = 256;
 /// Default global ceiling on total tombstones stored across all DIDs.
 pub const DEFAULT_MAX_TOMBSTONES_TOTAL: usize = 1_000_000;
-const MAX_SHARES_PER_DID: usize = 32;
+/// Maximum live recovery shares permitted per DID.
+pub const MAX_SHARES_PER_DID: usize = 32;
+/// Non-retryable HTTP status code returned when a live-share or tombstone quota is reached.
+pub const QUOTA_EXCEEDED_STATUS: StatusCode = StatusCode::UNPROCESSABLE_ENTITY;
+/// Default deployment SQLite backup retention window (30 days).
+pub const DEFAULT_BACKUP_RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
+/// Default tombstone retention window (90 days), strictly longer than [`DEFAULT_BACKUP_RETENTION_SECS`].
+pub const DEFAULT_TOMBSTONE_RETENTION_SECS: u64 = 90 * 24 * 60 * 60;
 
 /// An IP address or CIDR range identifying a trusted reverse proxy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -256,6 +263,9 @@ impl RecoveryError {
     }
     fn conflict(code: &'static str, message: impl Into<String>) -> Self {
         Self::api(StatusCode::CONFLICT, code, message)
+    }
+    fn quota_exceeded(code: &'static str, message: impl Into<String>) -> Self {
+        Self::api(QUOTA_EXCEEDED_STATUS, code, message)
     }
     fn rate_limited(retry_after: u64) -> Self {
         Self::Api {
@@ -731,12 +741,18 @@ impl RecoveryCrypto {
 
 /// Append-only HMAC-authenticated external tombstone journal replayed on startup
 /// so deleted shares never resurrect even if SQLite is restored from backup.
+/// Supports atomic, HMAC-verified compaction of entries older than the configured
+/// tombstone retention window.
 struct TombstoneJournal {
+    path: PathBuf,
     file: File,
     mac_key: Zeroizing<[u8; 32]>,
     entries: HashMap<(String, [u8; 16]), String>,
     counts_by_did: HashMap<String, usize>,
 }
+
+type TombstoneEntries = HashMap<(String, [u8; 16]), String>;
+type TombstoneCounts = HashMap<String, usize>;
 
 impl TombstoneJournal {
     fn compute_mac(key: &[u8; 32], body: &str) -> String {
@@ -754,6 +770,61 @@ impl TombstoneJournal {
         mac.update(TOMBSTONE_MAC_DOMAIN);
         mac.update(body.as_bytes());
         mac.verify_slice(&got).is_ok()
+    }
+
+    fn parse_and_verify_file(
+        path: &Path,
+        mac_key: &[u8; 32],
+    ) -> Result<(TombstoneEntries, TombstoneCounts)> {
+        let reader = BufReader::new(File::open(path)?);
+        let mut lines = reader.lines();
+        let header = lines
+            .next()
+            .ok_or_else(|| RecoveryError::Config("empty tombstone journal".into()))??;
+        let (hdr_body, hdr_mac) = header
+            .rsplit_once('|')
+            .ok_or_else(|| RecoveryError::Config("malformed tombstone header".into()))?;
+        if hdr_body != TOMBSTONE_HEADER_PREFIX || !Self::verify_mac(mac_key, hdr_body, hdr_mac) {
+            return Err(RecoveryError::Config(
+                "tombstone journal header MAC mismatch".into(),
+            ));
+        }
+        let mut entries = HashMap::new();
+        let mut counts_by_did = HashMap::new();
+        for line_res in lines {
+            let line = line_res?;
+            if line.is_empty() {
+                continue;
+            }
+            let (body, mac_hex) = line
+                .rsplit_once('|')
+                .ok_or_else(|| RecoveryError::Config("malformed tombstone line".into()))?;
+            if !Self::verify_mac(mac_key, body, mac_hex) {
+                return Err(RecoveryError::Config(
+                    "tombstone journal line MAC mismatch".into(),
+                ));
+            }
+            let parts: Vec<&str> = body.split('|').collect();
+            if parts.len() != 4 || parts[0] != "del" {
+                return Err(RecoveryError::Config("invalid tombstone entry".into()));
+            }
+            let did_bytes = URL_SAFE_NO_PAD
+                .decode(parts[1])
+                .map_err(|_| RecoveryError::Config("invalid tombstone DID encoding".into()))?;
+            let did = String::from_utf8(did_bytes)
+                .map_err(|_| RecoveryError::Config("invalid tombstone DID UTF-8".into()))?;
+            let vid_vec = hex::decode(parts[2])
+                .map_err(|_| RecoveryError::Config("invalid tombstone vid hex".into()))?;
+            let vid: [u8; 16] = vid_vec
+                .try_into()
+                .map_err(|_| RecoveryError::Config("invalid tombstone vid length".into()))?;
+            let deleted_at = parts[3].to_owned();
+            if let Entry::Vacant(slot) = entries.entry((did.clone(), vid)) {
+                slot.insert(deleted_at);
+                *counts_by_did.entry(did).or_insert(0) += 1;
+            }
+        }
+        Ok((entries, counts_by_did))
     }
 
     fn open(path: &Path, mac_key: Zeroizing<[u8; 32]>) -> Result<Self> {
@@ -778,63 +849,17 @@ impl TombstoneJournal {
             Err(err) => return Err(RecoveryError::Io(err)),
         };
         let len = file.metadata()?.len();
-        let mut entries = HashMap::new();
-        let mut counts_by_did = HashMap::new();
-        if len == 0 {
+        let (entries, counts_by_did) = if len == 0 {
             let mac = Self::compute_mac(&mac_key, TOMBSTONE_HEADER_PREFIX);
             writeln!(file, "{TOMBSTONE_HEADER_PREFIX}|{mac}")?;
             file.flush()?;
             file.sync_all()?;
+            (HashMap::new(), HashMap::new())
         } else {
-            let reader = BufReader::new(File::open(path)?);
-            let mut lines = reader.lines();
-            let header = lines
-                .next()
-                .ok_or_else(|| RecoveryError::Config("empty tombstone journal".into()))??;
-            let (hdr_body, hdr_mac) = header
-                .rsplit_once('|')
-                .ok_or_else(|| RecoveryError::Config("malformed tombstone header".into()))?;
-            if hdr_body != TOMBSTONE_HEADER_PREFIX || !Self::verify_mac(&mac_key, hdr_body, hdr_mac)
-            {
-                return Err(RecoveryError::Config(
-                    "tombstone journal header MAC mismatch".into(),
-                ));
-            }
-            for line_res in lines {
-                let line = line_res?;
-                if line.is_empty() {
-                    continue;
-                }
-                let (body, mac_hex) = line
-                    .rsplit_once('|')
-                    .ok_or_else(|| RecoveryError::Config("malformed tombstone line".into()))?;
-                if !Self::verify_mac(&mac_key, body, mac_hex) {
-                    return Err(RecoveryError::Config(
-                        "tombstone journal line MAC mismatch".into(),
-                    ));
-                }
-                let parts: Vec<&str> = body.split('|').collect();
-                if parts.len() != 4 || parts[0] != "del" {
-                    return Err(RecoveryError::Config("invalid tombstone entry".into()));
-                }
-                let did_bytes = URL_SAFE_NO_PAD
-                    .decode(parts[1])
-                    .map_err(|_| RecoveryError::Config("invalid tombstone DID encoding".into()))?;
-                let did = String::from_utf8(did_bytes)
-                    .map_err(|_| RecoveryError::Config("invalid tombstone DID UTF-8".into()))?;
-                let vid_vec = hex::decode(parts[2])
-                    .map_err(|_| RecoveryError::Config("invalid tombstone vid hex".into()))?;
-                let vid: [u8; 16] = vid_vec
-                    .try_into()
-                    .map_err(|_| RecoveryError::Config("invalid tombstone vid length".into()))?;
-                let deleted_at = parts[3].to_owned();
-                if let Entry::Vacant(slot) = entries.entry((did.clone(), vid)) {
-                    slot.insert(deleted_at);
-                    *counts_by_did.entry(did).or_insert(0) += 1;
-                }
-            }
-        }
+            Self::parse_and_verify_file(path, &mac_key)?
+        };
         Ok(Self {
+            path: path.to_path_buf(),
             file,
             mac_key,
             entries,
@@ -881,6 +906,118 @@ impl TombstoneJournal {
         self.entries.insert(key, deleted_at.to_owned());
         *self.counts_by_did.entry(did.to_owned()).or_insert(0) += 1;
         Ok(deleted_at.to_owned())
+    }
+
+    /// Atomically rewrite the tombstone journal, pruning entries strictly older than `cutoff`.
+    ///
+    /// Entries whose timestamp cannot be parsed as RFC 3339 are retained fail-safe.
+    /// The replacement file is written with `0600` permissions on Unix, `fsync`ed,
+    /// re-parsed with full HMAC verification, atomically renamed over the live journal,
+    /// and the parent directory is `fsync`ed so a crash never drops active tombstones.
+    fn compact_older_than(&mut self, cutoff: chrono::DateTime<Utc>) -> Result<usize> {
+        let mut retained: Vec<((String, [u8; 16]), String)> =
+            Vec::with_capacity(self.entries.len());
+        for ((did, vid), deleted_at) in &self.entries {
+            let expired = chrono::DateTime::parse_from_rfc3339(deleted_at)
+                .map(|dt| dt.with_timezone(&Utc) < cutoff)
+                .unwrap_or(false);
+            if !expired {
+                retained.push(((did.clone(), *vid), deleted_at.clone()));
+            }
+        }
+        let pruned = self.entries.len().saturating_sub(retained.len());
+        if pruned == 0 {
+            return Ok(0);
+        }
+
+        retained.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let file_name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("tombstones.log");
+        let tmp_path = self
+            .path
+            .with_file_name(format!(".{file_name}.compact.{}.tmp", std::process::id()));
+
+        let write_and_verify = || -> Result<(TombstoneEntries, TombstoneCounts)> {
+            let mut opts = OpenOptions::new();
+            opts.create(true).truncate(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut tmp_file = opts.open(&tmp_path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                tmp_file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+            let hdr_mac = Self::compute_mac(&self.mac_key, TOMBSTONE_HEADER_PREFIX);
+            writeln!(tmp_file, "{TOMBSTONE_HEADER_PREFIX}|{hdr_mac}")?;
+            for ((did, vid), deleted_at) in &retained {
+                let body = format!(
+                    "del|{}|{}|{}",
+                    URL_SAFE_NO_PAD.encode(did.as_bytes()),
+                    hex::encode(vid),
+                    deleted_at
+                );
+                let mac = Self::compute_mac(&self.mac_key, &body);
+                writeln!(tmp_file, "{body}|{mac}")?;
+            }
+            tmp_file.flush()?;
+            tmp_file.sync_all()?;
+            drop(tmp_file);
+
+            // Verify HMAC integrity and exact entry preservation before replacing the live journal.
+            let (verified_entries, verified_counts) =
+                Self::parse_and_verify_file(&tmp_path, &self.mac_key)?;
+            if verified_entries.len() != retained.len()
+                || retained
+                    .iter()
+                    .any(|(k, v)| verified_entries.get(k) != Some(v))
+            {
+                return Err(RecoveryError::Config(
+                    "compacted tombstone journal verification failed".into(),
+                ));
+            }
+            Ok((verified_entries, verified_counts))
+        };
+
+        let (new_entries, new_counts) = match write_and_verify() {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        };
+
+        if let Err(err) = std::fs::rename(&tmp_path, &self.path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(RecoveryError::Io(err));
+        }
+
+        #[cfg(unix)]
+        {
+            let parent_dir = match self.path.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            if let Ok(dir) = File::open(parent_dir) {
+                let _ = dir.sync_all();
+            }
+        }
+
+        let reopened = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(&self.path)?;
+        self.file = reopened;
+        self.entries = new_entries;
+        self.counts_by_did = new_counts;
+        Ok(pruned)
     }
 }
 
@@ -1264,10 +1401,14 @@ pub struct RecoveryConfig {
     pub rate_limiter_max_entries: usize,
     /// Trusted reverse-proxy IPs or CIDR ranges permitted to supply `X-Forwarded-For`.
     pub trusted_proxies: Vec<IpCidr>,
-    /// Maximum number of permanent tombstones permitted for a single DID.
+    /// Maximum number of tombstones permitted for a single DID.
     pub max_tombstones_per_did: usize,
     /// Global ceiling on total tombstones stored across all DIDs.
     pub max_tombstones_total: usize,
+    /// Deployment SQLite backup retention window in seconds.
+    pub backup_retention_secs: u64,
+    /// Tombstone retention window in seconds; must be strictly greater than `backup_retention_secs`.
+    pub tombstone_retention_secs: u64,
     /// Finds the signing keys that prove which account is calling.
     pub key_resolver: Arc<dyn ServiceAuthKeyResolver>,
 }
@@ -1283,6 +1424,7 @@ pub struct RecoveryState {
     tombstones: Mutex<TombstoneJournal>,
     max_tombstones_per_did: usize,
     max_tombstones_total: usize,
+    tombstone_retention: chrono::TimeDelta,
     db: db::DbPool,
     limiter: Mutex<RateLimiter>,
     trusted_proxies: Vec<IpCidr>,
@@ -1307,9 +1449,27 @@ impl RecoveryState {
             trusted_proxies,
             max_tombstones_per_did,
             max_tombstones_total,
+            backup_retention_secs,
+            tombstone_retention_secs,
             key_resolver,
         } = config;
         validate_did(&service_did, "service_did")?;
+        if backup_retention_secs == 0 {
+            return Err(RecoveryError::Config(
+                "backup_retention_secs must be greater than 0".into(),
+            ));
+        }
+        if tombstone_retention_secs <= backup_retention_secs {
+            return Err(RecoveryError::Config(format!(
+                "tombstone_retention_secs ({tombstone_retention_secs}) must be strictly greater than backup_retention_secs ({backup_retention_secs})"
+            )));
+        }
+        let tombstone_retention = i64::try_from(tombstone_retention_secs)
+            .ok()
+            .and_then(chrono::TimeDelta::try_seconds)
+            .ok_or_else(|| {
+                RecoveryError::Config("tombstone_retention_secs out of supported range".into())
+            })?;
         let resolved_endpoint =
             resolve_service_endpoint(&service_did, service_endpoint.as_deref())?;
         let crypto = RecoveryCrypto::new(kek_id, kek_bytes.to_vec())?;
@@ -1321,7 +1481,7 @@ impl RecoveryState {
             prepare_sqlite_file(path)?;
             refuse_shares_without_journal(path, &tombstone_path)?;
         }
-        let journal = TombstoneJournal::open(&tombstone_path, crypto.journal_key())?;
+        let mut journal = TombstoneJournal::open(&tombstone_path, crypto.journal_key())?;
 
         let db = db::DbPool::open(db_path.as_deref(), |conn| {
             let legacy_table_exists: bool = conn.query_row(
@@ -1417,6 +1577,10 @@ impl RecoveryState {
             Ok(())
         })?;
 
+        // After replaying all journal tombstones onto SQLite, safely compact any
+        // tombstones that have aged past the configured retention window.
+        let _ = journal.compact_older_than(Utc::now() - tombstone_retention)?;
+
         let ed_signing_key = SigningKey::from_bytes(&ed_signing_seed);
         let kem_secret = X25519StaticSecret::from(*kem_secret_bytes);
         drop(ed_signing_seed);
@@ -1437,6 +1601,7 @@ impl RecoveryState {
             tombstones: Mutex::new(journal),
             max_tombstones_per_did,
             max_tombstones_total,
+            tombstone_retention,
             db,
             limiter: Mutex::new(RateLimiter::new(
                 max_bad_attempts,
@@ -1445,6 +1610,22 @@ impl RecoveryState {
             )),
             trusted_proxies,
         }))
+    }
+
+    /// Compact expired tombstones older than the configured retention window relative to `Utc::now()`.
+    /// Returns the number of pruned tombstone entries.
+    pub fn compact_tombstones(&self) -> Result<usize> {
+        self.compact_tombstones_at(Utc::now())
+    }
+
+    /// Compact expired tombstones older than the configured retention window relative to `now`.
+    /// Returns the number of pruned tombstone entries.
+    pub fn compact_tombstones_at(&self, now: chrono::DateTime<Utc>) -> Result<usize> {
+        let mut tombstones = self
+            .tombstones
+            .lock()
+            .map_err(|_| RecoveryError::internal())?;
+        tombstones.compact_older_than(now - self.tombstone_retention)
     }
 
     pub fn service_did(&self) -> &str {
@@ -1536,6 +1717,8 @@ impl RecoveryServer {
             trusted_proxies: Vec::new(),
             max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
             max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            backup_retention_secs: DEFAULT_BACKUP_RETENTION_SECS,
+            tombstone_retention_secs: DEFAULT_TOMBSTONE_RETENTION_SECS,
             key_resolver,
         };
         let state = RecoveryState::open(config)?;
@@ -1866,15 +2049,13 @@ fn check_tombstone_quota(
     max_total: usize,
 ) -> Result<()> {
     if tombstones.count_for_did(did).saturating_add(live_for_did) >= max_per_did {
-        return Err(RecoveryError::api(
-            StatusCode::TOO_MANY_REQUESTS,
+        return Err(RecoveryError::quota_exceeded(
             "RecoveryTombstoneLimitReached",
             "maximum deleted recovery shares per account reached",
         ));
     }
     if tombstones.total_count().saturating_add(live_total) >= max_total {
-        return Err(RecoveryError::api(
-            StatusCode::TOO_MANY_REQUESTS,
+        return Err(RecoveryError::quota_exceeded(
             "RecoveryTombstoneLimitReached",
             "custodian tombstone capacity reached",
         ));
@@ -1963,8 +2144,7 @@ fn store_share_with_conn(
         |row| row.get(0),
     )?;
     if count as usize >= MAX_SHARES_PER_DID {
-        return Err(RecoveryError::api(
-            StatusCode::TOO_MANY_REQUESTS,
+        return Err(RecoveryError::quota_exceeded(
             "RecoveryShareLimitReached",
             "maximum live recovery shares per account reached",
         ));
@@ -1972,18 +2152,33 @@ fn store_share_with_conn(
     let total_live: i64 =
         tx.query_row("SELECT COUNT(*) FROM recovery_shares", [], |row| row.get(0))?;
     {
-        let tombstones = state
+        let mut tombstones = state
             .tombstones
             .lock()
             .map_err(|_| RecoveryError::internal())?;
-        check_tombstone_quota(
+        if let Err(quota_err) = check_tombstone_quota(
             &tombstones,
             did,
             count as usize,
             total_live as usize,
             state.max_tombstones_per_did,
             state.max_tombstones_total,
-        )?;
+        ) {
+            // Reclaim expired tombstones older than the retention window before rejecting.
+            let pruned = tombstones.compact_older_than(Utc::now() - state.tombstone_retention)?;
+            if pruned > 0 {
+                check_tombstone_quota(
+                    &tombstones,
+                    did,
+                    count as usize,
+                    total_live as usize,
+                    state.max_tombstones_per_did,
+                    state.max_tombstones_total,
+                )?;
+            } else {
+                return Err(quota_err);
+            }
+        }
     }
 
     tx.execute(
@@ -2361,7 +2556,7 @@ async fn list_recovery_shares(
         last_verified_at: Option<String>,
     }
     let did_for_read = did.clone();
-    let rows: Vec<ListShareRow> = state
+    let (rows, live_for_did, live_total): (Vec<ListShareRow>, i64, i64) = state
         .db
         .read(move |conn| {
             let mut stmt = conn.prepare(
@@ -2388,7 +2583,14 @@ async fn list_recovery_shares(
                     },
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(rows)
+            let live_for_did: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM recovery_shares WHERE did = ?1",
+                params![&did_for_read],
+                |row| row.get(0),
+            )?;
+            let live_total: i64 =
+                conn.query_row("SELECT COUNT(*) FROM recovery_shares", [], |row| row.get(0))?;
+            Ok((rows, live_for_did, live_total))
         })
         .await?;
 
@@ -2433,7 +2635,28 @@ async fn list_recovery_shares(
         shares.push(item);
     }
 
-    let mut out = json!({ "shares": shares });
+    let live_shares = live_for_did as usize;
+    let remaining_live_shares = MAX_SHARES_PER_DID.saturating_sub(live_shares);
+    let tombstones_for_did = tombstones.count_for_did(&did);
+    let did_tombstone_headroom = state
+        .max_tombstones_per_did
+        .saturating_sub(tombstones_for_did.saturating_add(live_shares));
+    let global_tombstone_headroom = state
+        .max_tombstones_total
+        .saturating_sub(tombstones.total_count().saturating_add(live_total as usize));
+    let remaining_tombstones = did_tombstone_headroom.min(global_tombstone_headroom);
+
+    let mut out = json!({
+        "shares": shares,
+        "quota": {
+            "liveShares": live_shares,
+            "maxLiveShares": MAX_SHARES_PER_DID,
+            "remainingLiveShares": remaining_live_shares,
+            "tombstones": tombstones_for_did,
+            "maxTombstones": state.max_tombstones_per_did,
+            "remainingTombstones": remaining_tombstones,
+        },
+    });
     if let Some(c) = next_cursor {
         out["cursor"] = json!(c);
     }
@@ -3057,6 +3280,8 @@ mod tests {
             trusted_proxies: Vec::new(),
             max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
             max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            backup_retention_secs: DEFAULT_BACKUP_RETENTION_SECS,
+            tombstone_retention_secs: DEFAULT_TOMBSTONE_RETENTION_SECS,
             key_resolver: TestCaller::key_resolver(&[&alice]),
         })
         .unwrap();
@@ -3095,6 +3320,8 @@ mod tests {
             trusted_proxies: Vec::new(),
             max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
             max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            backup_retention_secs: DEFAULT_BACKUP_RETENTION_SECS,
+            tombstone_retention_secs: DEFAULT_TOMBSTONE_RETENTION_SECS,
             key_resolver: TestCaller::key_resolver(&[&alice]),
         })
         .unwrap();
@@ -3135,6 +3362,8 @@ mod tests {
             trusted_proxies: Vec::new(),
             max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
             max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            backup_retention_secs: DEFAULT_BACKUP_RETENTION_SECS,
+            tombstone_retention_secs: DEFAULT_TOMBSTONE_RETENTION_SECS,
             key_resolver: TestCaller::key_resolver(&[&alice]),
         });
         assert!(matches!(err, Err(RecoveryError::Config(_))));
@@ -3184,6 +3413,8 @@ mod tests {
             trusted_proxies: Vec::new(),
             max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
             max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            backup_retention_secs: DEFAULT_BACKUP_RETENTION_SECS,
+            tombstone_retention_secs: DEFAULT_TOMBSTONE_RETENTION_SECS,
             key_resolver: TestCaller::key_resolver(&[&alice]),
         })
         .unwrap();
@@ -3265,6 +3496,8 @@ mod tests {
             trusted_proxies: Vec::new(),
             max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
             max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            backup_retention_secs: DEFAULT_BACKUP_RETENTION_SECS,
+            tombstone_retention_secs: DEFAULT_TOMBSTONE_RETENTION_SECS,
             key_resolver: TestCaller::key_resolver(&[&alice]),
         });
         assert!(matches!(err, Err(RecoveryError::Config(_))));
@@ -3287,6 +3520,8 @@ mod tests {
             trusted_proxies: Vec::new(),
             max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
             max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            backup_retention_secs: DEFAULT_BACKUP_RETENTION_SECS,
+            tombstone_retention_secs: DEFAULT_TOMBSTONE_RETENTION_SECS,
             key_resolver: TestCaller::key_resolver(&[&alice]),
         })
         .unwrap();
@@ -3336,6 +3571,8 @@ mod tests {
             trusted_proxies: Vec::new(),
             max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
             max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            backup_retention_secs: DEFAULT_BACKUP_RETENTION_SECS,
+            tombstone_retention_secs: DEFAULT_TOMBSTONE_RETENTION_SECS,
             key_resolver: TestCaller::key_resolver(&[&alice]),
         });
         assert!(matches!(err, Err(RecoveryError::Config(_))));
@@ -3357,6 +3594,8 @@ mod tests {
             trusted_proxies: Vec::new(),
             max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
             max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            backup_retention_secs: DEFAULT_BACKUP_RETENTION_SECS,
+            tombstone_retention_secs: DEFAULT_TOMBSTONE_RETENTION_SECS,
             key_resolver: TestCaller::key_resolver(&[&alice]),
         })
         .unwrap();
@@ -3693,6 +3932,8 @@ mod tests {
             trusted_proxies: parse_trusted_proxies("127.0.0.1/32, ::1").unwrap(),
             max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
             max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            backup_retention_secs: DEFAULT_BACKUP_RETENTION_SECS,
+            tombstone_retention_secs: DEFAULT_TOMBSTONE_RETENTION_SECS,
             key_resolver: TestCaller::key_resolver(&[&alice, &bob]),
         })
         .unwrap();
@@ -3800,6 +4041,8 @@ mod tests {
             trusted_proxies: parse_trusted_proxies("127.0.0.1/32, ::1").unwrap(),
             max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
             max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            backup_retention_secs: DEFAULT_BACKUP_RETENTION_SECS,
+            tombstone_retention_secs: DEFAULT_TOMBSTONE_RETENTION_SECS,
             key_resolver: TestCaller::key_resolver(&[&alice, &bob]),
         })
         .unwrap();
@@ -3943,6 +4186,8 @@ mod tests {
             trusted_proxies: parse_trusted_proxies("10.0.0.0/8").unwrap(),
             max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
             max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            backup_retention_secs: DEFAULT_BACKUP_RETENTION_SECS,
+            tombstone_retention_secs: DEFAULT_TOMBSTONE_RETENTION_SECS,
             key_resolver: TestCaller::key_resolver(&[&alice, &bob]),
         })
         .unwrap();
@@ -4016,6 +4261,8 @@ mod tests {
                 trusted_proxies: Vec::new(),
                 max_tombstones_per_did: 2,
                 max_tombstones_total: max_total,
+                backup_retention_secs: DEFAULT_BACKUP_RETENTION_SECS,
+                tombstone_retention_secs: DEFAULT_TOMBSTONE_RETENTION_SECS,
                 key_resolver: TestCaller::key_resolver(&[&alice, &bob]),
             })
             .unwrap();
@@ -4040,7 +4287,10 @@ mod tests {
 
         // A 3rd share for Alice is rejected at admission because tombstones (0) + live (2) >= 2.
         let alice_put_3 = put_share_http(&client, &base, &alice, [3; 16], token).await;
-        assert_eq!(alice_put_3.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(alice_put_3.status(), QUOTA_EXCEEDED_STATUS);
+        assert!(alice_put_3.headers().get(RETRY_AFTER).is_none());
+        let alice_put_3_body: Value = alice_put_3.json().await.unwrap();
+        assert_eq!(alice_put_3_body["error"], "RecoveryTombstoneLimitReached");
 
         // Bob can still store 1 share, reaching max_tombstones_total = 3 (0 tombstones + 3 live).
         assert_eq!(
@@ -4049,12 +4299,9 @@ mod tests {
                 .status(),
             StatusCode::OK
         );
-        assert_eq!(
-            put_share_http(&client, &base, &bob, [11; 16], token)
-                .await
-                .status(),
-            StatusCode::TOO_MANY_REQUESTS
-        );
+        let bob_put_2 = put_share_http(&client, &base, &bob, [11; 16], token).await;
+        assert_eq!(bob_put_2.status(), QUOTA_EXCEEDED_STATUS);
+        assert!(bob_put_2.headers().get(RETRY_AFTER).is_none());
 
         // Alice deletes both live shares (reaching 2 tombstones for Alice).
         assert_eq!(
@@ -4078,28 +4325,23 @@ mod tests {
             StatusCode::OK
         );
 
-        // Storing a new share for Alice still fails with 429 once her tombstone quota is reached.
+        // Storing a new share for Alice still fails with QUOTA_EXCEEDED_STATUS once her tombstone quota is reached.
         let alice_put_4 = put_share_http(&client, &base, &alice, [4; 16], token).await;
-        assert_eq!(alice_put_4.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(alice_put_4.status(), QUOTA_EXCEEDED_STATUS);
+        assert!(alice_put_4.headers().get(RETRY_AFTER).is_none());
 
         // Restart with max_tombstones_total = 2 (already completely full of Alice's 2 tombstones!).
         server.shutdown().await;
         let restarted = open_server(2).await.unwrap();
         let rbase = restarted.base_url().to_owned();
 
-        // New puts are rejected with 429 for both Alice and Bob because max_tombstones_total is full.
-        assert_eq!(
-            put_share_http(&client, &rbase, &alice, [5; 16], token)
-                .await
-                .status(),
-            StatusCode::TOO_MANY_REQUESTS
-        );
-        assert_eq!(
-            put_share_http(&client, &rbase, &bob, [12; 16], token)
-                .await
-                .status(),
-            StatusCode::TOO_MANY_REQUESTS
-        );
+        // New puts are rejected with QUOTA_EXCEEDED_STATUS for both Alice and Bob because max_tombstones_total is full.
+        let alice_put_5 = put_share_http(&client, &rbase, &alice, [5; 16], token).await;
+        assert_eq!(alice_put_5.status(), QUOTA_EXCEEDED_STATUS);
+        assert!(alice_put_5.headers().get(RETRY_AFTER).is_none());
+        let bob_put_3 = put_share_http(&client, &rbase, &bob, [12; 16], token).await;
+        assert_eq!(bob_put_3.status(), QUOTA_EXCEEDED_STATUS);
+        assert!(bob_put_3.headers().get(RETRY_AFTER).is_none());
 
         // Even with max_tombstones_total already full, Bob can STILL delete his existing live share!
         assert_eq!(
@@ -4123,6 +4365,149 @@ mod tests {
                 .contains(bob.did(), &[10; 16])
         );
         restarted.shutdown().await;
+    }
+
+    #[test]
+    fn tombstone_retention_must_exceed_backup_retention() {
+        let alice = TestCaller::new("did:plc:aliceretentionaaaaaaaaaa");
+        let dir = tempfile::tempdir().unwrap();
+        let mk_config = |backup_secs: u64, tombstone_secs: u64| RecoveryConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: Some(dir.path().join("recovery.db")),
+            tombstone_path: dir.path().join("tombstones.log"),
+            ed_signing_seed: Zeroizing::new([0x11; 32]),
+            kem_secret: Zeroizing::new([0x22; 32]),
+            scrub_legacy_keys: false,
+            kek_id: "test-kek".to_owned(),
+            kek_bytes: Zeroizing::new(vec![0x5a; 32]),
+            max_bad_attempts: MAX_BAD_ATTEMPTS,
+            lockout_secs: DEFAULT_LOCKOUT_SECS,
+            rate_limiter_max_entries: DEFAULT_RATE_LIMITER_MAX_ENTRIES,
+            trusted_proxies: Vec::new(),
+            max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
+            max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            backup_retention_secs: backup_secs,
+            tombstone_retention_secs: tombstone_secs,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        };
+
+        assert!(matches!(
+            RecoveryState::open(mk_config(0, 60)),
+            Err(RecoveryError::Config(_))
+        ));
+        assert!(matches!(
+            RecoveryState::open(mk_config(3600, 3600)),
+            Err(RecoveryError::Config(_))
+        ));
+        assert!(matches!(
+            RecoveryState::open(mk_config(3600, 1800)),
+            Err(RecoveryError::Config(_))
+        ));
+        assert!(RecoveryState::open(mk_config(3600, 3601)).is_ok());
+    }
+
+    #[test]
+    fn tombstone_journal_compaction_prunes_expired_preserves_hmac_and_restores_admission() {
+        let alice = TestCaller::new("did:plc:alicecompactaaaaaaaaaaaa");
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("recovery.db");
+        let tombstone_path = dir.path().join("tombstones.log");
+
+        let mk_config = || RecoveryConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: Some(db_path.clone()),
+            tombstone_path: tombstone_path.clone(),
+            ed_signing_seed: Zeroizing::new([0x11; 32]),
+            kem_secret: Zeroizing::new([0x22; 32]),
+            scrub_legacy_keys: false,
+            kek_id: "test-kek".to_owned(),
+            kek_bytes: Zeroizing::new(vec![0x5a; 32]),
+            max_bad_attempts: MAX_BAD_ATTEMPTS,
+            lockout_secs: DEFAULT_LOCKOUT_SECS,
+            rate_limiter_max_entries: DEFAULT_RATE_LIMITER_MAX_ENTRIES,
+            trusted_proxies: Vec::new(),
+            max_tombstones_per_did: 2,
+            max_tombstones_total: 10,
+            backup_retention_secs: 60,
+            tombstone_retention_secs: 120,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        };
+
+        let state = RecoveryState::open(mk_config()).unwrap();
+        let now = Utc::now();
+        let old_ts =
+            (now - chrono::TimeDelta::seconds(300)).to_rfc3339_opts(SecondsFormat::Millis, true);
+        let recent_ts =
+            (now - chrono::TimeDelta::seconds(30)).to_rfc3339_opts(SecondsFormat::Millis, true);
+
+        // Record one expired tombstone and one active tombstone, filling Alice's cap of 2.
+        {
+            let mut journal = state.tombstones.lock().unwrap();
+            journal
+                .record_and_fsync(alice.did(), &[1u8; 16], &old_ts)
+                .unwrap();
+            journal
+                .record_and_fsync(alice.did(), &[2u8; 16], &recent_ts)
+                .unwrap();
+            assert_eq!(journal.count_for_did(alice.did()), 2);
+        }
+
+        // Compacting at `now` removes only the expired entry ([1; 16]) and keeps [2; 16].
+        let pruned = state.compact_tombstones_at(now).unwrap();
+        assert_eq!(pruned, 1);
+        {
+            let journal = state.tombstones.lock().unwrap();
+            assert_eq!(journal.count_for_did(alice.did()), 1);
+            assert!(!journal.contains(alice.did(), &[1u8; 16]));
+            assert!(journal.contains(alice.did(), &[2u8; 16]));
+        }
+
+        // Reloading from disk verifies full HMAC integrity and 0600 permissions.
+        drop(state);
+        let reloaded = RecoveryState::open(mk_config()).unwrap();
+        {
+            let journal = reloaded.tombstones.lock().unwrap();
+            assert_eq!(journal.count_for_did(alice.did()), 1);
+            assert!(journal.contains(alice.did(), &[2u8; 16]));
+        }
+
+        // Admission for Alice is restored because her count dropped from 2 to 1.
+        let share = [0x99u8; 32];
+        let verifier = fetch_verifier(alice.did(), &[3u8; 16], &[0x44u8; 32]);
+        assert!(
+            store_share(
+                &reloaded,
+                alice.did(),
+                &[3u8; 16],
+                &share,
+                &verifier,
+                "code"
+            )
+            .is_ok()
+        );
+
+        // A second live share now hits the cap of 2 (1 active tombstone + 1 live share).
+        let verifier_4 = fetch_verifier(alice.did(), &[4u8; 16], &[0x44u8; 32]);
+        let err = store_share(
+            &reloaded,
+            alice.did(),
+            &[4u8; 16],
+            &share,
+            &verifier_4,
+            "code",
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            RecoveryError::Api {
+                status: QUOTA_EXCEEDED_STATUS,
+                code: "RecoveryTombstoneLimitReached",
+                retry_after: None,
+                ..
+            }
+        ));
     }
 
     #[cfg(unix)]
@@ -4180,6 +4565,8 @@ mod tests {
             trusted_proxies: Vec::new(),
             max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
             max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            backup_retention_secs: DEFAULT_BACKUP_RETENTION_SECS,
+            tombstone_retention_secs: DEFAULT_TOMBSTONE_RETENTION_SECS,
             key_resolver: TestCaller::key_resolver(&[&alice]),
         };
 
@@ -4327,6 +4714,8 @@ mod tests {
             trusted_proxies: Vec::new(),
             max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
             max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            backup_retention_secs: DEFAULT_BACKUP_RETENTION_SECS,
+            tombstone_retention_secs: DEFAULT_TOMBSTONE_RETENTION_SECS,
             key_resolver: TestCaller::key_resolver(&[&alice]),
         })
         .unwrap();
@@ -4455,6 +4844,8 @@ mod tests {
             trusted_proxies: parse_trusted_proxies("127.0.0.1/32").unwrap(),
             max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
             max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            backup_retention_secs: DEFAULT_BACKUP_RETENTION_SECS,
+            tombstone_retention_secs: DEFAULT_TOMBSTONE_RETENTION_SECS,
             key_resolver: TestCaller::key_resolver(&caller_refs),
         })
         .unwrap();
@@ -4533,6 +4924,8 @@ mod tests {
             trusted_proxies: parse_trusted_proxies("127.0.0.1/32").unwrap(),
             max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
             max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            backup_retention_secs: DEFAULT_BACKUP_RETENTION_SECS,
+            tombstone_retention_secs: DEFAULT_TOMBSTONE_RETENTION_SECS,
             key_resolver: TestCaller::key_resolver(&[&alice]),
         })
         .unwrap();
@@ -4671,6 +5064,8 @@ mod tests {
             trusted_proxies: parse_trusted_proxies("127.0.0.1/32").unwrap(),
             max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
             max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            backup_retention_secs: DEFAULT_BACKUP_RETENTION_SECS,
+            tombstone_retention_secs: DEFAULT_TOMBSTONE_RETENTION_SECS,
             key_resolver: TestCaller::key_resolver(&[&alice]),
         })
         .unwrap();
@@ -4768,6 +5163,8 @@ mod tests {
             trusted_proxies: parse_trusted_proxies("127.0.0.1/32, 10.0.0.0/8").unwrap(),
             max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
             max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            backup_retention_secs: DEFAULT_BACKUP_RETENTION_SECS,
+            tombstone_retention_secs: DEFAULT_TOMBSTONE_RETENTION_SECS,
             key_resolver: TestCaller::key_resolver(&[&alice, &bob]),
         })
         .unwrap();
@@ -4845,6 +5242,8 @@ mod tests {
                 trusted_proxies: Vec::new(),
                 max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
                 max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+                backup_retention_secs: DEFAULT_BACKUP_RETENTION_SECS,
+                tombstone_retention_secs: DEFAULT_TOMBSTONE_RETENTION_SECS,
                 key_resolver: TestCaller::key_resolver(&[]),
             })
         };

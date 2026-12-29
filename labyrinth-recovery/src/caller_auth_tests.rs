@@ -74,6 +74,8 @@ impl Fixture {
             trusted_proxies: Vec::new(),
             max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
             max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            backup_retention_secs: DEFAULT_BACKUP_RETENTION_SECS,
+            tombstone_retention_secs: DEFAULT_TOMBSTONE_RETENTION_SECS,
             key_resolver: TestCaller::key_resolver(&[&victim, &attacker]),
         })
         .unwrap();

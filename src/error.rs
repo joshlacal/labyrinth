@@ -150,6 +150,14 @@ pub enum Error {
     /// Recovery share custodian rate-limited the request; retry after `retry_after_secs`.
     #[error("recovery share custodian rate limited; retry after {retry_after_secs}s")]
     RecoveryShareRateLimited { retry_after_secs: u64 },
+    /// Recovery share custodian rejected the request because the account reached
+    /// its maximum number of live recovery shares.
+    #[error("maximum live recovery shares per account reached")]
+    RecoveryShareLimitReached,
+    /// Recovery share custodian rejected the request because the account or
+    /// custodian reached its tombstone quota.
+    #[error("recovery share tombstone quota reached")]
+    RecoveryTombstoneLimitReached,
 }
 
 pub type Result<T> = core::result::Result<T, Error>;
