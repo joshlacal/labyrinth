@@ -1,10 +1,5 @@
 //! Plan 03 (W6) Task 1: Conformance and security vectors for `labyrinth-protocol`.
 
-use curve25519_dalek::{
-    edwards::EdwardsPoint,
-    montgomery::MontgomeryPoint,
-    scalar::{Scalar, clamp_integer},
-};
 use ed25519_dalek::Signer as _;
 use labyrinth_protocol::{
     ProtocolError,
@@ -18,47 +13,9 @@ use labyrinth_protocol::{
         sign_sequencer_receipt, verify_archived_item_commitment, verify_sequencer_receipt,
     },
     transcripts::{EPOCH_ATTEST_PREFIX, EPOCH_PREV_SIG_PREFIX, EPOCH_SELF_SIG_PREFIX},
+    xeddsa::{xeddsa_public_from_secret, xeddsa_sign_with_z},
 };
 use p256::ecdsa::SigningKey;
-use sha2::{Digest as _, Sha512};
-
-fn test_xeddsa_sign(secret: &[u8; 32], msg: &[u8], z: &[u8; 64]) -> ([u8; 32], [u8; 64]) {
-    let clamped = clamp_integer(*secret);
-    let mut a = Scalar::from_bytes_mod_order(clamped);
-    let e = EdwardsPoint::mul_base(&a);
-    let (a_point, a_scalar) = if (e.compress().as_bytes()[31] >> 7) == 1 {
-        a = -a;
-        (-e, a)
-    } else {
-        (e, a)
-    };
-    let a_bytes = a_point.compress().to_bytes();
-
-    let mut hash1_prefix = [0xffu8; 32];
-    hash1_prefix[0] = 0xfe;
-    let mut h1 = Sha512::new();
-    h1.update(hash1_prefix);
-    h1.update(a_scalar.as_bytes());
-    h1.update(msg);
-    h1.update(z);
-    let wide_r: [u8; 64] = h1.finalize().into();
-    let r = Scalar::from_bytes_mod_order_wide(&wide_r);
-    let r_bytes = EdwardsPoint::mul_base(&r).compress().to_bytes();
-
-    let mut hc = Sha512::new();
-    hc.update(r_bytes);
-    hc.update(a_bytes);
-    hc.update(msg);
-    let wide_h: [u8; 64] = hc.finalize().into();
-    let h = Scalar::from_bytes_mod_order_wide(&wide_h);
-    let s = r + h * a_scalar;
-
-    let mut sig = [0u8; 64];
-    sig[..32].copy_from_slice(&r_bytes);
-    sig[32..].copy_from_slice(s.as_bytes());
-    let mont_pub = MontgomeryPoint::mul_base_clamped(*secret).to_bytes();
-    (mont_pub, sig)
-}
 
 #[test]
 fn archive_commitment_is_blinded_hmac_sha256_and_detects_tampering() {
@@ -206,11 +163,11 @@ fn epoch_public_chain_verifies_members_hash_links_and_floor_seq() {
     let mh0 = compute_members_hash(&m0).expect("valid members_hash 0");
 
     let sig_sk0 = [0x10u8; 32];
-    let (sig_pk0, _) = test_xeddsa_sign(&sig_sk0, b"probe", &[0u8; 64]);
+    let sig_pk0 = xeddsa_public_from_secret(&sig_sk0);
     let auth_pk0 = [0x20u8; 32];
     let enc_pk0 = vec![0x30u8; HAWK_ENC_PUBKEY_LEN];
     let head0 = compute_epoch_head(0, &auth_pk0, &enc_pk0, &sig_pk0, &mh0, None, did);
-    let (_, self_sig0) = test_xeddsa_sign(
+    let self_sig0 = xeddsa_sign_with_z(
         &sig_sk0,
         &[EPOCH_SELF_SIG_PREFIX, head0.as_slice()].concat(),
         &[0x01u8; 64],
@@ -249,16 +206,16 @@ fn epoch_public_chain_verifies_members_hash_links_and_floor_seq() {
     assert_eq!(mh1, mh1_reversed);
 
     let sig_sk1 = [0x11u8; 32];
-    let (sig_pk1, _) = test_xeddsa_sign(&sig_sk1, b"probe", &[0u8; 64]);
+    let sig_pk1 = xeddsa_public_from_secret(&sig_sk1);
     let auth_pk1 = [0x21u8; 32];
     let enc_pk1 = vec![0x31u8; HAWK_ENC_PUBKEY_LEN];
     let head1 = compute_epoch_head(1, &auth_pk1, &enc_pk1, &sig_pk1, &mh1, Some(&head0), did);
-    let (_, self_sig1) = test_xeddsa_sign(
+    let self_sig1 = xeddsa_sign_with_z(
         &sig_sk1,
         &[EPOCH_SELF_SIG_PREFIX, head1.as_slice()].concat(),
         &[0x02u8; 64],
     );
-    let (_, prev_sig1) = test_xeddsa_sign(
+    let prev_sig1 = xeddsa_sign_with_z(
         &sig_sk0,
         &[EPOCH_PREV_SIG_PREFIX, head1.as_slice()].concat(),
         &[0x03u8; 64],
@@ -309,11 +266,11 @@ fn epoch_public_chain_verifies_members_hash_links_and_floor_seq() {
     // Post-purge restarted genesis at seq = 2 (no prev_head, no prev_sig) verifies
     // standalone and chains forward to seq = 3, while failing to link onto seq = 1.
     let sig_sk2 = [0x12u8; 32];
-    let (sig_pk2, _) = test_xeddsa_sign(&sig_sk2, b"probe", &[0u8; 64]);
+    let sig_pk2 = xeddsa_public_from_secret(&sig_sk2);
     let auth_pk2 = [0x22u8; 32];
     let enc_pk2 = vec![0x32u8; HAWK_ENC_PUBKEY_LEN];
     let head2 = compute_epoch_head(2, &auth_pk2, &enc_pk2, &sig_pk2, &mh0, None, did);
-    let (_, self_sig2) = test_xeddsa_sign(
+    let self_sig2 = xeddsa_sign_with_z(
         &sig_sk2,
         &[EPOCH_SELF_SIG_PREFIX, head2.as_slice()].concat(),
         &[0x04u8; 64],

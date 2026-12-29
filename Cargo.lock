@@ -1901,7 +1901,6 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "chrono",
- "curve25519-dalek 5.1.1",
  "ed25519-dalek 3.0.0",
  "getrandom 0.4.3",
  "hex",

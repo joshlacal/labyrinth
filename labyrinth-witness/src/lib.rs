@@ -1417,61 +1417,18 @@ mod caller_auth_tests;
 mod tests {
     use super::caller_auth_tests::{Fixture, VICTIM_DID};
     use super::*;
-    use curve25519_dalek::{
-        edwards::EdwardsPoint,
-        montgomery::MontgomeryPoint,
-        scalar::{Scalar, clamp_integer},
-    };
     use ed25519_dalek::SigningKey;
     use labyrinth_protocol::{
         MemberBinding, compute_epoch_head, compute_members_hash,
         limits::HAWK_ENC_PUBKEY_LEN,
         transcripts::{EPOCH_ATTEST_PREFIX, EPOCH_PREV_SIG_PREFIX, EPOCH_SELF_SIG_PREFIX},
+        xeddsa::{xeddsa_public_from_secret, xeddsa_sign_with_z},
     };
     use labyrinth_service_auth::test_support::TestCaller;
     use rusqlite::Connection;
-    use sha2::{Digest as _, Sha512};
 
     const SERVICE_DID: &str = "did:web:witness.catbird.blue";
     const ALICE_DID: &str = "did:plc:alicealicealicealicealic";
-
-    fn test_xeddsa_sign(secret: &[u8; 32], msg: &[u8], z: &[u8; 64]) -> ([u8; 32], [u8; 64]) {
-        let clamped = clamp_integer(*secret);
-        let mut a = Scalar::from_bytes_mod_order(clamped);
-        let e = EdwardsPoint::mul_base(&a);
-        let (a_point, a_scalar) = if (e.compress().as_bytes()[31] >> 7) == 1 {
-            a = -a;
-            (-e, a)
-        } else {
-            (e, a)
-        };
-        let a_bytes = a_point.compress().to_bytes();
-
-        let mut hash1_prefix = [0xffu8; 32];
-        hash1_prefix[0] = 0xfe;
-        let mut h1 = Sha512::new();
-        h1.update(hash1_prefix);
-        h1.update(a_scalar.as_bytes());
-        h1.update(msg);
-        h1.update(z);
-        let wide_r: [u8; 64] = h1.finalize().into();
-        let r = Scalar::from_bytes_mod_order_wide(&wide_r);
-        let r_bytes = EdwardsPoint::mul_base(&r).compress().to_bytes();
-
-        let mut hc = Sha512::new();
-        hc.update(r_bytes);
-        hc.update(a_bytes);
-        hc.update(msg);
-        let wide_h: [u8; 64] = hc.finalize().into();
-        let h = Scalar::from_bytes_mod_order_wide(&wide_h);
-        let s = r + h * a_scalar;
-
-        let mut sig = [0u8; 64];
-        sig[..32].copy_from_slice(&r_bytes);
-        sig[32..].copy_from_slice(s.as_bytes());
-        let mont_pub = MontgomeryPoint::mul_base_clamped(*secret).to_bytes();
-        (mont_pub, sig)
-    }
 
     pub(super) fn make_epoch_wire(
         did: &str,
@@ -1484,7 +1441,7 @@ mod tests {
         let auth_pub = [seed; 32];
         let enc_pub = vec![seed.wrapping_add(1); HAWK_ENC_PUBKEY_LEN];
         let sig_priv = [seed.wrapping_add(2); 32];
-        let (sig_pub, _) = test_xeddsa_sign(&sig_priv, b"probe", &[0u8; 64]);
+        let sig_pub = xeddsa_public_from_secret(&sig_priv);
         let members_hash = compute_members_hash(&[MemberBinding {
             device_key_pub: [seed.wrapping_add(3); 32],
             epoch_storage_key_pub: enc_pub.clone(),
@@ -1501,10 +1458,10 @@ mod tests {
             did,
         );
         let self_msg = [EPOCH_SELF_SIG_PREFIX, head.as_slice()].concat();
-        let (_, self_sig) = test_xeddsa_sign(&sig_priv, &self_msg, &[seed; 64]);
+        let self_sig = xeddsa_sign_with_z(&sig_priv, &self_msg, &[seed; 64]);
         let prev_sig = prev_sig_priv.map(|psk| {
             let prev_msg = [EPOCH_PREV_SIG_PREFIX, head.as_slice()].concat();
-            AtBytes(test_xeddsa_sign(psk, &prev_msg, &[seed; 64]).1.to_vec())
+            AtBytes(xeddsa_sign_with_z(psk, &prev_msg, &[seed; 64]).to_vec())
         });
         let attest_msg = [format!("{EPOCH_ATTEST_PREFIX}{did}:").as_bytes(), &head].concat();
         let attest_sig = transport_sk.sign(&attest_msg).to_bytes();
