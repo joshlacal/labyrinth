@@ -591,10 +591,16 @@ fn consecutive_immediate_flushes_validate_live_and_observe_directory_changes() {
 // 4. Error-precedence tests for concurrent directory and peer lookups
 // ---------------------------------------------------------------------------
 
+type EpochErrMap = HashMap<(String, u64), (usize, Error)>;
+type EpochOverrideMap = HashMap<(String, u64), (usize, EpochPublic)>;
+
 struct ErrorPrecedenceDir {
     inner: MemoryDirectory,
     latest_err: Mutex<HashMap<String, (usize, Error)>>,
     latest_override: Mutex<HashMap<String, (usize, EpochPublic)>>,
+    epoch_err: Arc<Mutex<EpochErrMap>>,
+    epoch_override: Arc<Mutex<EpochOverrideMap>>,
+    epoch_completed_order: Arc<Mutex<Vec<u64>>>,
     chain_err: Mutex<HashMap<String, (usize, Error)>>,
     keys_err: Mutex<HashMap<String, (usize, Error)>>,
 }
@@ -605,6 +611,9 @@ impl ErrorPrecedenceDir {
             inner,
             latest_err: Mutex::new(HashMap::new()),
             latest_override: Mutex::new(HashMap::new()),
+            epoch_err: Arc::new(Mutex::new(HashMap::new())),
+            epoch_override: Arc::new(Mutex::new(HashMap::new())),
+            epoch_completed_order: Arc::new(Mutex::new(Vec::new())),
             chain_err: Mutex::new(HashMap::new()),
             keys_err: Mutex::new(HashMap::new()),
         }
@@ -629,7 +638,31 @@ impl MailboxDirectory for ErrorPrecedenceDir {
     }
 
     async fn epoch(&self, did: &str, seq: u64) -> Result<Option<EpochPublic>> {
-        self.inner.epoch(did, seq).await
+        let err = self
+            .epoch_err
+            .lock()
+            .unwrap()
+            .get(&(did.to_owned(), seq))
+            .cloned();
+        if let Some((yields, e)) = err {
+            YieldN::new(yields).await;
+            self.epoch_completed_order.lock().unwrap().push(seq);
+            return Err(e);
+        }
+        let ov = self
+            .epoch_override
+            .lock()
+            .unwrap()
+            .get(&(did.to_owned(), seq))
+            .cloned();
+        if let Some((yields, epoch)) = ov {
+            YieldN::new(yields).await;
+            self.epoch_completed_order.lock().unwrap().push(seq);
+            return Ok(Some(epoch));
+        }
+        let res = self.inner.epoch(did, seq).await;
+        self.epoch_completed_order.lock().unwrap().push(seq);
+        res
     }
 
     async fn epoch_chain(&self, did: &str) -> Result<Option<(Vec<EpochPublicHeader>, u64)>> {
@@ -816,6 +849,88 @@ fn pin_advance_10_epoch_gap_fetches_in_parallel_and_rejects_tampered_intermediat
         assert!(
             g.saw_epoch_pair_overlap,
             "CompositeDirectory::epoch must fetch pds.epoch and ds.epoch concurrently"
+        );
+    }
+}
+
+#[test]
+fn pin_advance_preserves_earlier_sequence_error_when_later_lookup_completes_first() {
+    let net = MemoryBackend::new();
+    let clock = ManualClock::new(1_791_000_000_000);
+
+    let dir = ErrorPrecedenceDir::new(net.directory());
+    let epoch_err = dir.epoch_err.clone();
+    let epoch_override = dir.epoch_override.clone();
+    let completed_order = dir.epoch_completed_order.clone();
+
+    let mut alice = init_member_with_dir(&net, &clock, ALICE, 1, Box::new(dir), vec![]);
+    let mut bob = init_member(&net, &clock, BOB, 2);
+
+    // Pin Bob at epoch 0.
+    block_on(alice.resolve_roster(&[ALICE, BOB])).unwrap();
+    assert_eq!(alice.peer_pin(BOB).unwrap().seq, 0);
+
+    // Bob rotates 4 times (epochs 1..=4; intermediate epochs are 1, 2, 3).
+    for _ in 0..4 {
+        block_on(bob.rotate_epoch()).unwrap();
+    }
+    assert_eq!(bob.latest_epoch(), 4);
+
+    // Case 1: Two lookup errors where seq 3 fails immediately (0 yields) while
+    // seq 1 fails later (3 yields). Seq 1's error must still be reported.
+    completed_order.lock().unwrap().clear();
+    epoch_err.lock().unwrap().insert(
+        (BOB.to_owned(), 1),
+        (3, Error::Backend("seq-1-lookup-failed".into())),
+    );
+    epoch_err.lock().unwrap().insert(
+        (BOB.to_owned(), 3),
+        (0, Error::Backend("seq-3-lookup-failed-first".into())),
+    );
+    assert_eq!(
+        block_on(alice.resolve_roster(&[ALICE, BOB])).unwrap_err(),
+        Error::Backend("seq-1-lookup-failed".into()),
+        "earlier sequence lookup error must precede faster later sequence lookup error"
+    );
+    assert_eq!(alice.peer_pin(BOB).unwrap().seq, 0);
+    {
+        let order = completed_order.lock().unwrap();
+        let pos3 = order.iter().position(|&s| s == 3).expect("seq 3 completed");
+        let pos1 = order.iter().position(|&s| s == 1).expect("seq 1 completed");
+        assert!(
+            pos3 < pos1,
+            "seq 3 lookup must deterministically complete before seq 1 (order={order:?})"
+        );
+    }
+
+    // Case 2: Earlier sequence check error (wrong seq at slot 1, 3 yields) vs
+    // faster later lookup error (seq 3 fails immediately, 0 yields).
+    // The sequence-ordered loop must observe slot 1's sequence error instead of
+    // short-circuiting on slot 3's lookup error.
+    epoch_err.lock().unwrap().clear();
+    completed_order.lock().unwrap().clear();
+    let epoch0 = block_on(net.directory().epoch(BOB, 0)).unwrap().unwrap();
+    epoch_override
+        .lock()
+        .unwrap()
+        .insert((BOB.to_owned(), 1), (3, epoch0));
+    epoch_err.lock().unwrap().insert(
+        (BOB.to_owned(), 3),
+        (0, Error::Backend("seq-3-lookup-failed-first".into())),
+    );
+    assert_eq!(
+        block_on(alice.resolve_roster(&[ALICE, BOB])).unwrap_err(),
+        Error::Malformed("directory epoch under the wrong number"),
+        "earlier sequence check error must remain observable when later lookup fails first"
+    );
+    assert_eq!(alice.peer_pin(BOB).unwrap().seq, 0);
+    {
+        let order = completed_order.lock().unwrap();
+        let pos3 = order.iter().position(|&s| s == 3).expect("seq 3 completed");
+        let pos1 = order.iter().position(|&s| s == 1).expect("seq 1 completed");
+        assert!(
+            pos3 < pos1,
+            "seq 3 lookup must deterministically complete before seq 1 (order={order:?})"
         );
     }
 }

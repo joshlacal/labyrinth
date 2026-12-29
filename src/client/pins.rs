@@ -28,7 +28,7 @@
 //! pin only with the head the user confirmed.
 
 use super::Labyrinth;
-use crate::async_util::{DEFAULT_CONCURRENCY, map_bounded};
+use crate::async_util::{DEFAULT_CONCURRENCY, map_bounded_all};
 use crate::mailbox::EpochPublic;
 use crate::sign::XVerifyingKey;
 use crate::store::VouchAt;
@@ -86,14 +86,16 @@ impl Labyrinth {
         }
         let seqs: Vec<u64> = (pin.seq + 1..epoch.seq).collect();
         let dir = self.b.directory.as_ref();
-        let fetched = map_bounded(seqs, DEFAULT_CONCURRENCY, |seq| async move {
-            dir.epoch(did, seq)
-                .await?
-                .ok_or(Error::NotFound("intermediate peer epoch"))
-        })
-        .await?;
+        let fetched: Vec<Result<EpochPublic>> =
+            map_bounded_all(seqs, DEFAULT_CONCURRENCY, |seq| async move {
+                dir.epoch(did, seq)
+                    .await?
+                    .ok_or(Error::NotFound("intermediate peer epoch"))
+            })
+            .await;
         let mut prev = pin;
-        for (seq, e) in (prev.seq + 1..epoch.seq).zip(fetched) {
+        for (seq, res) in (prev.seq + 1..epoch.seq).zip(fetched) {
+            let e = res?;
             if e.seq != seq {
                 return Err(Error::Malformed("directory epoch under the wrong number"));
             }
