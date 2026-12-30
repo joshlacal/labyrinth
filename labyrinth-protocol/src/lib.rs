@@ -16,6 +16,7 @@ pub mod limits;
 pub mod receipt;
 pub mod recovery_transit;
 pub mod transcripts;
+pub mod xeddsa;
 
 pub use bindings::*;
 pub use capability::*;
@@ -25,6 +26,8 @@ pub use leaf_extension::*;
 pub use limits::*;
 pub use receipt::*;
 pub use recovery_transit::*;
+pub use transcripts::fmt_u64_stack;
+pub use xeddsa::XeddsaKeyPair;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ProtocolError {

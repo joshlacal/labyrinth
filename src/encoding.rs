@@ -37,20 +37,7 @@ pub(crate) fn push_hex(out: &mut Vec<u8>, bytes: &[u8]) {
 }
 
 /// Format `n` as ASCII decimal into a 20-byte stack buffer.
-#[inline(always)]
-pub(crate) fn fmt_u64_stack(mut n: u64, buf: &mut [u8; 20]) -> &[u8] {
-    if n == 0 {
-        buf[19] = b'0';
-        return &buf[19..];
-    }
-    let mut pos = 20;
-    while n > 0 {
-        pos -= 1;
-        buf[pos] = b'0' + (n % 10) as u8;
-        n /= 10;
-    }
-    &buf[pos..]
-}
+pub(crate) use labyrinth_protocol::fmt_u64_stack;
 
 /// HKDF-SHA256 with `L = out.len()`. `salt = None` is HKDF's default salt.
 ///
