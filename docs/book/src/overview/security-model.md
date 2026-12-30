@@ -80,7 +80,7 @@ Encryption hides content, not everything. This is what each party can observe.
 
 | Use | Primitive |
 |---|---|
-| Symmetric encryption | `AES-256-DNDK-GCM` (key-committing, 24-byte nonce, v6 MLS-bound AAD); `AES-GCM-Extended` accepted only for v1.0 owner records |
+| Symmetric encryption | `AES-256-DNDK-GCM` (key-committing, 24-byte nonce, v6 MLS-bound AAD); suite `0x01` is retired and rejected |
 | Forward per-message erasure | Puncturable GGM pseudorandom tree (`VaultKeyTable` explicit Hard Shred) |
 | Key encapsulation | Hawk HPKE: `X25519 + ML-KEM-768` (FIPS 203), with PSK mode for epoch entropy; V3 hybrid-PQ share transit |
 | Device and epoch signatures | XEdDSA over X25519 keys (`0x30` physical, `0x32` virtual, `0x31` auth) |

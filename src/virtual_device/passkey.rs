@@ -105,13 +105,8 @@ mod tests {
     #[test]
     fn wrap_refuses_the_v10_suite() {
         let code = RecoveryCode::generate().unwrap();
-        let w = aead::encrypt(
-            aead::Suite::GcmExtended,
-            &wrap_key(&[1u8; 32]).unwrap(),
-            WRAP_AAD,
-            code.as_str().as_bytes(),
-        )
-        .unwrap();
+        let mut w = wrap_code(&[1u8; 32], &code).unwrap();
+        w[0] = 0x01;
         assert_eq!(
             unwrap_code(&[1u8; 32], &w).err(),
             Some(crate::Error::Unsupported(0x01))

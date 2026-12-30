@@ -279,16 +279,13 @@ mod tests {
             0
         );
         let mut bad = n1.record.clone();
-        bad.encrypted_prev_root = Some(
-            aead::encrypt(Suite::GcmExtended, &e1.data_key(), METADATA_AAD, e0.root()).unwrap(),
-        );
+        bad.encrypted_prev_root.as_mut().unwrap()[0] = 0x01;
         assert_eq!(
             backward_chain(&e1, &bad, "000000000000").err(),
             Some(Error::Unsupported(0x01))
         );
         let mut bad = n1.record.clone();
-        bad.encrypted_prev_seq =
-            Some(aead::encrypt(Suite::GcmExtended, &e1.data_key(), METADATA_AAD, b"0").unwrap());
+        bad.encrypted_prev_seq.as_mut().unwrap()[0] = 0x01;
         assert_eq!(
             backward_chain(&e1, &bad, "000000000000").err(),
             Some(Error::Unsupported(0x01))

@@ -51,11 +51,9 @@ Whitepaper page numbers below refer to the v1.1 paper, e.g. "(p.27)". Every plac
 - **v1.1 default: AES-256-DNDK-GCM** with `KC_Choice = 1` (key commitment) and `LN = 24` (p.16).
   - The output is `nonce(24) || ct || tag(16)`, plus the commitment value that `KC_Choice=1` defines in the draft. The nonce is random.
   - We follow the latest draft revision; `tests/vectors/dndk_gcm.json` holds the draft's own vectors.
-- **v1.0 compatibility: AES-GCM-Extended** (p.15).
-  - `subkey = HChaCha20(key, nonce[0..16])` and `subnonce = nonce[16..28]`, then AES-256-GCM.
-  - The output is `nonce(28) || ct || tag`.
-- Each ciphertext starts with a one-byte **suite id** that selects the AEAD: `0x01` = AES-GCM-Extended, `0x02` = DNDK-GCM **[CB-6]**.
-- **Suite pinning.** Every object this profile seals on a v1.1 path must use `0x02`, and readers refuse anything else before using the key (`aead::decrypt_suite`): sender messages (§7.2), the encrypted epoch back-link (§5.4), every virtual-device bundle field (§6.2), the passkey wrap (§6.4) and the one-time-code payload (§6.5). Only owner messages (§7.1), which may come from a Labyrinth 1.0 writer, still dispatch on the suite byte. Without the pin, a backend could relabel a v1.1 object as the weaker v1.0 construction.
+- **v1.0 suite retired:** Suite `0x01` (Labyrinth 1.0 AES-GCM-Extended / HChaCha20) is removed from this clean-slate Labyrinth 1.1 profile and is rejected with `Error::Unsupported(0x01)` before any key is used.
+- Each ciphertext starts with a one-byte **suite id** that selects the AEAD: `0x02` = DNDK-GCM **[CB-6]** (all other values, including retired `0x01`, are rejected).
+- **Suite pinning.** Every object this profile seals uses `0x02` (`Suite::DndkGcm`), and every reader pins `0x02` via `aead::decrypt_suite` before using the key: owner messages (§7.1), sender messages (§7.2), the encrypted epoch back-link (§5.4), every virtual-device bundle field (§6.2), the passkey wrap (§6.4), and the one-time-code payload (§6.5). No unpinned `aead::decrypt` API is exposed.
 
 ### 3.2 Padding (p.15)
 
@@ -331,16 +329,15 @@ epochID            (UTF-8)
 
 Code: `src/message.rs` (§7.1–7.2), `src/mek.rs` and `src/mek/distribute.rs` (§7.3–7.4).
 
-### 7.1 Owner upload (cipher versions 3 and 5; p.37–38)
+### 7.1 Owner upload (cipher version 5; p.37–38)
 
 ```
-messageKey = kdf(root, null, "message_key_in_epoch_" || seq || "_cipher_version_3_thread_" || threadId)
-encrypted  = encrypt(messageKey, "message_thread_" || threadId, pad(messageData))
+messageKey = kdf(root, null, "message_key_in_epoch_" || seq || "_cipher_version_5_thread_" || threadId)
 ```
 
 Stored record: `(threadId, messageId, timestamp, epochSequenceID, version, encrypted)`.
 
-- **[CB-37] We write version 5**: the version-3 key derivation with `_cipher_version_5_`, and
+- **[CB-37] We write and accept only version 5** under `Suite::DndkGcm` (`0x02`):
   ```
   aad     = "catbird.labyrinth.owner_message_v5:message_id=" || messageId || ";thread_id=" || hex(threadId)
             || ";timestamp=" || timestamp
@@ -353,7 +350,7 @@ Stored record: `(threadId, messageId, timestamp, epochSequenceID, version, encry
   - `0x01` — delete-for-me tombstone (`body = author_did_utf8`, empty if unscoped, §7.5);
   - `0x02` — `I13` sequencer-receipt-committed frame (`body = frame_nonce(32) || frame`). The enclosing `OwnerMessage` carries the full `sequencerReceipt` (`ArchivedReceipt`: the signed receipt plus its generation), which the AAD above binds. On read, the receipt must name this thread, verify (`ES256`) under the exact retained `{sequencerDid}#mls-receipt-N` method it names (§7.4), and match the blinded `HMAC-SHA256` commitment; `LoadedMessage::sender` comes from `receipt.signed.payload.split_sender_device()`. Only when no receipt key resolves for the thread may the reader resolve one for the AEAD-authenticated issuer (`MailboxDirectory::sequencer_receipt_key_for_authority`), and that lookup never replaces a pinned authority. A `0x02` record without a receipt, or a `0x00`/`0x03` record with one, is undecryptable (`ReceiptCommitmentMismatch`);
   - `0x03` — sender-attributed frame (`body = u16_be(len(sender_did)) || sender_did || frame`), preserving authenticated `sender_did` when re-archiving plain sender batches before leave or rescuing locally cached/queued messages after involuntary removal ([CB-22]).
-- Readers also accept version 3 (the paper's writer) and versions 0, 2, 4 from the paper's implementation notes (p.51–52), all with the paper's AAD; version 1 and anything above 5 are rejected.
+- Readers reject any `version != 5` (including legacy versions `0`–`4` and anything above `5`) with `Error::Unsupported(version)`, and reject any AEAD suite other than `0x02` with `Error::Unsupported(suite)`.
 
 ### 7.2 Sender upload (v1.1, p.38–39)
 
@@ -512,7 +509,19 @@ All store traits (`MailboxStore`, `ThreadStore`, `MailboxDirectory`, `KeyPublish
 
 `client::Labyrinth` represents one enrolled device, holding `DeviceSecrets`, cached `EpochSecret`s, the local revoked set, per-device `[CB-29]` `PeerPin`s, receipt requirements/key history and cached MEKs.
 
-- **Persistence [CB-30] (`LBYS` version `0x05`):** `export_state()` normally serializes client state in version `0x05`, including per-device peer pins, `receipts_required`, receipt authority/key history, epoch-scoped `SequencerReceiptKeyBinding` entries, `MemberDeviceKeyBinding` entries (`[CB-44]`), and MEKs. `ThreadBindings` exports/imports per-thread bindings for encrypted mailbox metadata. `mailboxRootSalt` is absent. Versions `0x01`–`0x03` fail closed with no compatibility decoder. The two shipped `0x04` layouts differ at the end, where CB-44 added receipt and member binding tables before the MEK cache. A v4 load requires exactly one layout to consume the entire authenticated value, with all identity, epoch, and rollback checks intact. The next ordinary checkpoint writes v5. During a staged rollout a vault can opt into binding-aware v4 with `StateSink::requires_v4_with_bindings()`. This applies to both immediate checkpoints and final saves. Only use this option with readers that understand both binding tables. Only the layout with both binding tables is valid for v5. Older readers cannot open a v5 checkpoint.
+- **Persistence [CB-30] (`LBYS` version `0x05`, two-step v4 sunset):** `export_state()` normally serializes client state in version `0x05`, including per-device peer pins, `receipts_required`, receipt authority/key history, epoch-scoped `SequencerReceiptKeyBinding` entries, `MemberDeviceKeyBinding` entries (`[CB-44]`), and MEKs. `ThreadBindings` exports/imports per-thread bindings for encrypted mailbox metadata. `mailboxRootSalt` is absent. Versions `0x01`–`0x03` fail closed with no compatibility decoder.
+  - **Phase 1 (active):** Retain `LEGACY_VERSION = 0x04` read support (`StateTail::read` dual-parse across the two shipped `0x04` layouts) and opt-in binding-aware v4 writes (`StateSink::requires_v4_with_bindings()` / `state-v4-compat`) so installed iOS clients with v4 vaults upgrade seamlessly to v5 on their next ordinary checkpoint without local vault lockouts. A v4 load requires exactly one layout to consume the entire authenticated value, with all identity, epoch, and rollback checks intact. Only the layout with both binding tables is valid for v5; older readers cannot open a v5 checkpoint.
+  - **Phase 2 Retirement Checklist (tracked sunset):** Execute only after release telemetry or minimum-app-version policy confirms installed iOS clients no longer hold v4-only vaults (and external `catbird-mls-web` no longer passes `features = ["space"]`):
+    - [ ] **Exit condition (`LBYS` v4):** Confirmed v5 adoption across active iOS installs (zero v4-only clients remaining under supported minimum app version).
+      - `labyrinth/src/client/state.rs`: remove `LEGACY_VERSION = 0x04`, `export_state_v4_with_bindings`, ambiguous-v4 encode check, and dual-parse `StateTail` fallback; reject `version != STATE_VERSION` with `Error::Unsupported(version)`.
+      - `labyrinth/src/client/mod.rs`: remove `StateSink::requires_v4_with_bindings`.
+      - `labyrinth/tests/client_state_upgrade.rs`: replace v4 upgrade assertions with strict `Error::Unsupported(0x04)` rejection tests.
+      - `catbird-mls/Cargo.toml`: remove `state-v4-compat = ["labyrinth"]` feature.
+      - `catbird-mls/src/labyrinth/session.rs`: remove `#[cfg(feature = "state-v4-compat")]` `requires_v4_with_bindings` override.
+      - `catbird-mls/src/labyrinth/tests.rs`: remove `state-v4-compat` conditional header assertion.
+      - `catbird-mls/.github/workflows/ci.yml`: remove the `Run state-v4-compat test` CI step.
+    - [ ] **Exit condition (`space` feature alias):** External `catbird-mls-web` removes `features = ["space"]` from its `labyrinth` dependency.
+      - `labyrinth/Cargo.toml`: remove the deprecated `space = []` feature alias.
 - **Immediate `StateSink` checkpointing:** Every mutation of epochs, revocations, peer pins, receipt requirements/history or MEKs checkpoints before network I/O. A pending epoch-head publication is also durable and retried on session open and sync until the PDS and the configured witness exactly match. Native status reports pending epoch, stalled/error and retry count. Outgoing archive work remains queued throughout.
 
 ## 10. Security properties and residual paper limitations (p.47)

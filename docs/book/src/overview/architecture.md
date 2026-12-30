@@ -42,7 +42,7 @@ Every crate in the workspace enforces `#![forbid(unsafe_code)]`. The protocol la
 
 | Module / Crate | What it does |
 |---|---|
-| `aead`, `hpke`, `sign`, `padding`, `vault_key_table` | `AES-256-DNDK-GCM` (v6 MLS-bound AAD) & `AES-GCM-Extended`, `Hawk HPKE` (`X25519 + ML-KEM-768`), `XEdDSA` & `Ed25519`, `PADMÉ` padding, GGM `VaultKeyTable` Hard Shred |
+| `aead`, `hpke`, `sign`, `padding`, `vault_key_table` | `AES-256-DNDK-GCM` (v6 MLS-bound AAD), `Hawk HPKE` (`X25519 + ML-KEM-768`), `XEdDSA` & `Ed25519`, `PADMÉ` padding, GGM `VaultKeyTable` Hard Shred |
 | `device`, `epoch`, `mailbox` | Devices, opening and chaining epochs, `membersHash`, mailbox key pairs and epoch heads |
 | `recovery_code`, `virtual_device`, `otc` | Elliptic-quadric `GF(32)` 3-erasure recovery codes, recovery bundles, WebAuthn Passkey PRF (`rpId`-bound), `CPace + ML-KEM-768` one-time codes |
 | `mek`, `message` | MEK distribution and opening; owner-mode and sender-mode v6 MLS-bound message encryption and control-seq markers |

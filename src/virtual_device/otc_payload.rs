@@ -138,14 +138,9 @@ mod tests {
         let key_a = init.finish(&reply).unwrap();
         let epoch = EpochSecret::from_parts(7, "000000000007", [3u8; 32]);
         let p = OtcPayload::create(&epoch);
-        assert!(OtcPayload::open(&key_a, &p.seal(&key_b).unwrap()).is_ok());
-        let ct = aead::encrypt(
-            aead::Suite::GcmExtended,
-            key_b.as_bytes(),
-            PAYLOAD_AAD,
-            &p.to_bytes().unwrap(),
-        )
-        .unwrap();
+        let mut ct = p.seal(&key_b).unwrap();
+        assert!(OtcPayload::open(&key_a, &ct).is_ok());
+        ct[0] = 0x01;
         assert_eq!(
             OtcPayload::open(&key_a, &ct).err(),
             Some(Error::Unsupported(0x01))

@@ -382,7 +382,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
 dependencies = [
  "cfg-if",
- "cipher",
  "cpufeatures 0.3.1",
  "rand_core 0.10.1",
 ]
@@ -1794,7 +1793,6 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "blake3",
- "chacha20",
  "cid",
  "curve25519-dalek 5.1.1",
  "ed25519-dalek 3.0.0",

@@ -39,7 +39,7 @@ pub const VAULT_KEY_TABLE_VERSION: u8 = 1;
 
 /// Envelope tag byte prefixing `OwnerMessage.encrypted` for GGM-keyed owner
 /// items (`0x07 || bucket_id(u32_be) || slot_index(u16_be) || dndk_gcm_ct`).
-/// Distinct from `Suite::GcmExtended` (`0x01`), `Suite::DndkGcm` (`0x02`), and
+/// Distinct from retired v1.0 suite (`0x01`), `Suite::DndkGcm` (`0x02`), and
 /// `CIPHER_VERSION_SENDER_MLS_BOUND` (`0x06`), preserving 100% ATProto Space
 /// `ownerBatch` lexicon compatibility.
 pub const OWNER_GGM_ENVELOPE_TAG: u8 = 0x07;
