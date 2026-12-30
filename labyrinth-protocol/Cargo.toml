@@ -13,6 +13,10 @@ default = ["p256-013-compat"]
 # `receipt::{sign_sequencer_receipt, verify_sequencer_receipt}` alongside
 # `p256 0.14` callers.
 p256-013-compat = ["dep:p256_013"]
+# Opt-in at-rest AES-256-GCM KEK encryption (`RecoveryCrypto`) for recovery-share
+# custodians (`labyrinth-recovery`, `mls-ds`). Disabled by default so client and
+# `wasm32` targets stay zero-secrets.
+recovery-storage = []
 
 [dependencies]
 aes-gcm = { workspace = true }

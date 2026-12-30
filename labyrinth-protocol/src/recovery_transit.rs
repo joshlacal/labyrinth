@@ -28,6 +28,7 @@ use ml_kem::kem::{Decapsulate as _, KeyExport as _};
 use ml_kem::ml_kem_768::{Ciphertext, DecapsulationKey, EncapsulationKey};
 use ml_kem::{B32, Seed};
 use sha2::{Digest as _, Sha256};
+use subtle::ConstantTimeEq as _;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -35,7 +36,9 @@ use crate::limits::{
     MLKEM768_CT_LEN, MLKEM768_EK_LEN, RECOVERY_SHARE_ENC_LEN, RECOVERY_SHARE_LEN,
     RECOVERY_SHARE_RECIPIENT_PUBKEY_LEN, RECOVERY_SHARE_SEALED_LEN,
 };
-use crate::transcripts::{RECOVERY_SHARE_TRANSIT_INFO_PREFIX, RECOVERY_SHARE_TRANSIT_SALT};
+use crate::transcripts::{
+    FETCH_VERIFIER_PREFIX, RECOVERY_SHARE_TRANSIT_INFO_PREFIX, RECOVERY_SHARE_TRANSIT_SALT,
+};
 use crate::{ProtocolError, Result};
 
 /// Advertised `hpkeSuite` string in `blue.catbird.partridge.getRecoveryShareCapabilities`.
@@ -291,6 +294,29 @@ pub fn seal_recovery_share_deterministic(
         .try_into()
         .map_err(|_| ProtocolError::MalformedRecoveryTransit("sealed ciphertext length"))?;
     Ok((enc, sealed))
+}
+
+/// Compute `SHA-256("catbird.labyrinth.recovery_share.fetch.v1|" || did || "|" ||
+/// hex(vdevice_id) || "|" || fetch_token)`.
+pub fn fetch_verifier(did: &str, vdevice_id: &[u8; 16], fetch_token: &[u8; 32]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(FETCH_VERIFIER_PREFIX);
+    hash.update(did.as_bytes());
+    hash.update(b"|");
+    hash.update(hex::encode(vdevice_id).as_bytes());
+    hash.update(b"|");
+    hash.update(fetch_token);
+    hash.finalize().into()
+}
+
+/// Constant-time comparison between a stored fetch verifier byte slice and a
+/// computed 32-byte verifier.
+pub fn verifier_matches(stored: &[u8], supplied: &[u8; 32]) -> bool {
+    let expected: [u8; 32] = match stored.try_into() {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    bool::from(expected.ct_eq(supplied))
 }
 
 fn build_transit_aad(did: &str, vdevice_id: &[u8; 16]) -> Vec<u8> {

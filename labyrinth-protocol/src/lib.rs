@@ -13,6 +13,8 @@ pub mod epoch_chain;
 pub mod leaf_extension;
 pub mod limits;
 pub mod receipt;
+#[cfg(feature = "recovery-storage")]
+pub mod recovery_storage;
 pub mod recovery_transit;
 pub mod transcripts;
 
@@ -23,7 +25,14 @@ pub use epoch_chain::*;
 pub use leaf_extension::*;
 pub use limits::*;
 pub use receipt::*;
+#[cfg(feature = "recovery-storage")]
+pub use recovery_storage::*;
 pub use recovery_transit::*;
+pub use transcripts::{
+    FETCH_VERIFIER_PREFIX, TOMBSTONE_HEADER_PREFIX, TOMBSTONE_MAC_DOMAIN,
+    WITNESS_CUSTODIAN_DOMAIN_V1, WITNESS_EPOCH_DOMAIN_V1, witness_custodian_signing_bytes,
+    witness_epoch_signing_bytes,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ProtocolError {
@@ -55,6 +64,12 @@ pub enum ProtocolError {
     RecoveryTransitDecrypt,
     #[error("malformed 0xFF02 partridge epoch floor extension: {0}")]
     MalformedLeafExtension(&'static str),
+    #[error("invalid recovery storage configuration: {0}")]
+    InvalidRecoveryStorageConfig(&'static str),
+    #[error("recovery storage encryption failed")]
+    RecoveryStorageEncrypt,
+    #[error("recovery storage decryption failed")]
+    RecoveryStorageDecrypt,
 }
 
 pub type Result<T> = core::result::Result<T, ProtocolError>;

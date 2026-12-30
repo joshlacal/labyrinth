@@ -1856,7 +1856,6 @@ dependencies = [
 name = "labyrinth-recovery"
 version = "0.1.0"
 dependencies = [
- "aes-gcm",
  "async-trait",
  "axum",
  "base64 0.23.1",

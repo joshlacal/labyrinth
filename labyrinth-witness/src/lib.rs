@@ -18,7 +18,11 @@ use axum::{
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use labyrinth_protocol::{
     EpochPublicHeader, ProtocolError, RecoveryCustodianBinding, limits::MAX_EPOCH_NUMBER,
-    transcripts::push_len_prefixed, verify_epoch_public_chain,
+    verify_epoch_public_chain,
+};
+pub use labyrinth_protocol::{
+    WITNESS_CUSTODIAN_DOMAIN_V1, WITNESS_EPOCH_DOMAIN_V1, witness_custodian_signing_bytes,
+    witness_epoch_signing_bytes,
 };
 use labyrinth_service_auth::{CallerAuth, CallerAuthError, ServiceAuthKeyResolver};
 pub use labyrinth_service_common::AtBytes;
@@ -33,8 +37,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
-pub const WITNESS_EPOCH_DOMAIN_V1: &[u8] = b"CATBIRD-LABYRINTH-WITNESS-EPOCH-V1\0";
-pub const WITNESS_CUSTODIAN_DOMAIN_V1: &[u8] = b"CATBIRD-LABYRINTH-WITNESS-CUSTODIAN-V1\0";
 const MAX_CHAIN_HEADERS: usize = 1024;
 
 /// This service's id in its DID document. A token names the bare DID or `did#id`.
@@ -204,27 +206,6 @@ fn validate_did(did: &str, label: &str) -> Result<()> {
     Ok(common_validate_did(did, label)?)
 }
 
-/// Canonical domain-separated bytes co-signed by the witness for an `EpochPublicHeader`.
-pub fn witness_epoch_signing_bytes(
-    witness_did: &str,
-    account_did: &str,
-    header: &EpochPublicHeader,
-) -> Vec<u8> {
-    let canonical = header.canonical_bytes();
-    let mut out = Vec::with_capacity(
-        WITNESS_EPOCH_DOMAIN_V1.len()
-            + witness_did.len()
-            + account_did.len()
-            + canonical.len()
-            + 16,
-    );
-    out.extend_from_slice(WITNESS_EPOCH_DOMAIN_V1);
-    push_len_prefixed(&mut out, witness_did.as_bytes());
-    push_len_prefixed(&mut out, account_did.as_bytes());
-    push_len_prefixed(&mut out, &canonical);
-    out
-}
-
 /// Verify a witness co-signature over an epoch head.
 pub fn verify_witness_epoch_signature(
     verifying_key: &VerifyingKey,
@@ -245,26 +226,6 @@ pub fn verify_witness_epoch_signature(
             "bad witness signature",
         )
     })
-}
-
-/// Canonical domain-separated bytes co-signed by the witness for a `RecoveryCustodianBinding`.
-pub fn witness_custodian_signing_bytes(
-    witness_did: &str,
-    binding: &RecoveryCustodianBinding,
-) -> Vec<u8> {
-    let canonical = binding.canonical_signable_bytes();
-    let mut out = Vec::with_capacity(
-        WITNESS_CUSTODIAN_DOMAIN_V1.len()
-            + witness_did.len()
-            + canonical.len()
-            + binding.signature.len()
-            + 16,
-    );
-    out.extend_from_slice(WITNESS_CUSTODIAN_DOMAIN_V1);
-    push_len_prefixed(&mut out, witness_did.as_bytes());
-    push_len_prefixed(&mut out, &canonical);
-    push_len_prefixed(&mut out, &binding.signature);
-    out
 }
 
 /// Verify a witness co-signature over a `RecoveryCustodianBinding`.
