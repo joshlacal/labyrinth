@@ -971,7 +971,6 @@ impl Labyrinth {
         dir_cache: &mut ReadDirectoryCache,
         roster_membership: &mut HashMap<String, bool>,
     ) -> Result<()> {
-        let mut meks_dirty = false;
         let res: Result<()> = async {
             batches.sort_by_key(|b| b.order.map(|o| o.labyrinth_seq));
             let mut leaves_tracked = false;
@@ -1138,7 +1137,6 @@ impl Labyrinth {
                             dir_cache,
                             &mut mek_lookups,
                             &mut h.quarantined,
-                            &mut meks_dirty,
                         )
                         .await
                     {
@@ -1205,7 +1203,7 @@ impl Labyrinth {
             Ok(())
         }
         .await;
-        if meks_dirty {
+        if self.pending_mek_checkpoint {
             let checkpoint = self.checkpoint_state();
             res?;
             checkpoint?;
@@ -1605,7 +1603,6 @@ impl Labyrinth {
         dir_cache: &mut ReadDirectoryCache,
         mek_lookups: &mut MekLookups,
         quarantined: &mut Vec<AuthorQuarantine>,
-        meks_dirty: &mut bool,
     ) -> Result<OpenedSealed> {
         if let Some(archived) = &s.sequencer_receipt {
             self.verify_and_remember_receipt(thread_id, &archived.signed)
@@ -1638,7 +1635,6 @@ impl Labyrinth {
                     dir_cache,
                     mek_lookups,
                     quarantined,
-                    meks_dirty,
                 )
                 .await?;
             let expected_space_uri = self.b.threads.thread_space_uri(thread_id);
@@ -1709,7 +1705,6 @@ impl Labyrinth {
                     dir_cache,
                     mek_lookups,
                     quarantined,
-                    meks_dirty,
                 )
                 .await?;
             let SenderContent::ControlMarker(marker) = open_sender_content(s, thread_id, &mek)?
@@ -1751,7 +1746,6 @@ impl Labyrinth {
                 dir_cache,
                 mek_lookups,
                 quarantined,
-                meks_dirty,
             )
             .await?;
         match open_sender_content(s, thread_id, &mek)? {
@@ -1884,7 +1878,6 @@ impl Labyrinth {
         dir_cache: &mut ReadDirectoryCache,
         mek_lookups: &mut MekLookups,
         quarantined: &mut Vec<AuthorQuarantine>,
-        meks_dirty: &mut bool,
     ) -> Result<Mek> {
         if let Some(m) = self
             .meks
@@ -1932,7 +1925,7 @@ impl Labyrinth {
                             .entry(thread_id.to_owned())
                             .or_default()
                             .push(m.clone());
-                        *meks_dirty = true;
+                        self.pending_mek_checkpoint = true;
                         return Ok(m);
                     }
                     Err(e) => {
@@ -1956,7 +1949,7 @@ impl Labyrinth {
                             .entry(thread_id.to_owned())
                             .or_default()
                             .push(m.clone());
-                        *meks_dirty = true;
+                        self.pending_mek_checkpoint = true;
                         return Ok(m);
                     }
                     Err(e) => {
@@ -1981,7 +1974,7 @@ impl Labyrinth {
                             .entry(thread_id.to_owned())
                             .or_default()
                             .push(m.clone());
-                        *meks_dirty = true;
+                        self.pending_mek_checkpoint = true;
                         return Ok(m);
                     }
                     Err(e) => {
