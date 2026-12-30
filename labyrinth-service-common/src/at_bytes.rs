@@ -1,49 +1,25 @@
-use base64::Engine as _;
-use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// ATProto `$bytes` wrapper accepting padded/unpadded standard or URL-safe base64.
 ///
-/// Serializes as `{ "$bytes": "<unpadded-standard-base64>" }` to preserve wire
-/// compatibility with existing daemon callers, and decodes standard base64
-/// (padded or unpadded) via [`labyrinth_protocol::atproto_bytes::decode_base64`]
-/// with URL-safe base64 and raw-string fallbacks.
+/// Serializes as `{ "$bytes": "<unpadded-standard-base64>" }` via
+/// [`labyrinth_protocol::atproto_bytes::serialize_unpadded`] to preserve wire
+/// compatibility with existing daemon callers, and decodes via
+/// [`labyrinth_protocol::atproto_bytes::deserialize_lenient`] (delegating to
+/// [`labyrinth_protocol::atproto_bytes::decode_base64`] with URL-safe base64
+/// and raw-string fallbacks while rejecting malformed excess `=` padding).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AtBytes(pub Vec<u8>);
 
 impl Serialize for AtBytes {
     fn serialize<S: Serializer>(&self, s: S) -> core::result::Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct Repr<'a> {
-            #[serde(rename = "$bytes")]
-            bytes: &'a str,
-        }
-        let encoded = STANDARD_NO_PAD.encode(&self.0);
-        Repr { bytes: &encoded }.serialize(s)
+        labyrinth_protocol::atproto_bytes::serialize_unpadded(&self.0, s)
     }
 }
 
 impl<'de> Deserialize<'de> for AtBytes {
     fn deserialize<D: Deserializer<'de>>(d: D) -> core::result::Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Repr {
-            Obj {
-                #[serde(rename = "$bytes")]
-                bytes: String,
-            },
-            Raw(String),
-        }
-        let encoded = match Repr::deserialize(d)? {
-            Repr::Obj { bytes } => bytes,
-            Repr::Raw(s) => s,
-        };
-        let trimmed = encoded.trim();
-        let decoded = labyrinth_protocol::atproto_bytes::decode_base64(trimmed)
-            .or_else(|_| URL_SAFE_NO_PAD.decode(trimmed))
-            .or_else(|_| URL_SAFE.decode(trimmed))
-            .map_err(|_| serde::de::Error::custom("invalid base64 in $bytes"))?;
-        Ok(Self(decoded))
+        labyrinth_protocol::atproto_bytes::deserialize_lenient(d).map(Self)
     }
 }
 
@@ -90,8 +66,16 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_base64() {
-        let err = serde_json::from_value::<AtBytes>(serde_json::json!({ "$bytes": "***" }));
-        assert!(err.is_err());
+    fn rejects_invalid_base64_excess_padding_and_unknown_fields() {
+        for bad in ["***", "AA===", "AAE=="] {
+            let err = serde_json::from_value::<AtBytes>(serde_json::json!({ "$bytes": bad }));
+            assert!(err.is_err(), "{bad} must be rejected");
+            let raw_err = serde_json::from_value::<AtBytes>(serde_json::json!(bad));
+            assert!(raw_err.is_err(), "raw {bad} must be rejected");
+        }
+        assert!(
+            serde_json::from_value::<AtBytes>(serde_json::json!({ "$bytes": "AA", "extra": 1 }))
+                .is_err()
+        );
     }
 }

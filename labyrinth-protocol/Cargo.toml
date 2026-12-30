@@ -17,6 +17,7 @@ p256-013-compat = ["dep:p256_013"]
 [dependencies]
 aes-gcm = { workspace = true }
 base64 = { workspace = true }
+cid = { workspace = true }
 curve25519-dalek = { workspace = true }
 ed25519-dalek = { workspace = true }
 getrandom = { workspace = true }
@@ -29,6 +30,7 @@ multibase = { workspace = true }
 p256 = { workspace = true }
 p256_013 = { package = "p256", version = "0.13", features = ["ecdsa"], optional = true }
 serde = { workspace = true }
+serde_ipld_dagcbor = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 subtle = { workspace = true }

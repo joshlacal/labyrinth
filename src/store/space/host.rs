@@ -6,8 +6,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD_NO_PAD;
 use petrel_crypto::P256Keypair;
 use petrel_spaces::{Cid, Did, MacProfile, SpaceMacHeaders, SpaceSetHash, Tid};
 use serde::Deserialize;
@@ -178,63 +176,8 @@ impl State {
 /// Converts an ATProto JSON `Value` (`$bytes`, `$link`, maps, arrays, scalars)
 /// into canonical DAG-CBOR bytes for the record CID and Space set commitment.
 fn json_to_canonical_dagcbor(v: &Value) -> Vec<u8> {
-    struct Canonical<'a>(&'a Value);
-
-    impl serde::Serialize for Canonical<'_> {
-        fn serialize<S: serde::Serializer>(
-            &self,
-            serializer: S,
-        ) -> core::result::Result<S::Ok, S::Error> {
-            use serde::ser::{SerializeMap, SerializeSeq};
-            match self.0 {
-                Value::Null => serializer.serialize_none(),
-                Value::Bool(b) => serializer.serialize_bool(*b),
-                Value::Number(n) => {
-                    if let Some(i) = n.as_i64() {
-                        serializer.serialize_i64(i)
-                    } else if let Some(u) = n.as_u64() {
-                        serializer.serialize_u64(u)
-                    } else {
-                        Err(serde::ser::Error::custom("floats forbidden in DAG-CBOR"))
-                    }
-                }
-                Value::String(s) => serializer.serialize_str(s),
-                Value::Array(arr) => {
-                    let mut seq = serializer.serialize_seq(Some(arr.len()))?;
-                    for item in arr {
-                        seq.serialize_element(&Canonical(item))?;
-                    }
-                    seq.end()
-                }
-                Value::Object(map) => {
-                    if map.len() == 1 {
-                        if let Some(b64) = map.get("$bytes").and_then(Value::as_str)
-                            && let Ok(raw) =
-                                STANDARD_NO_PAD.decode(b64.trim_end_matches('=').as_bytes())
-                        {
-                            return serializer.serialize_bytes(&raw);
-                        }
-                        if let Some(link) = map.get("$link").and_then(Value::as_str)
-                            && let Ok(parsed_cid) = link.parse::<cid::Cid>()
-                        {
-                            return parsed_cid.serialize(serializer);
-                        }
-                    }
-                    let mut entries: Vec<(&String, &Value)> = map.iter().collect();
-                    entries.sort_by(|(a, _), (b, _)| {
-                        (a.len(), a.as_bytes()).cmp(&(b.len(), b.as_bytes()))
-                    });
-                    let mut m = serializer.serialize_map(Some(entries.len()))?;
-                    for (k, val) in entries {
-                        m.serialize_entry(k, &Canonical(val))?;
-                    }
-                    m.end()
-                }
-            }
-        }
-    }
-
-    serde_ipld_dagcbor::to_vec(&Canonical(v)).expect("canonical ATProto DAG-CBOR")
+    labyrinth_protocol::atproto_repo::atproto_json_to_canonical_dagcbor(v)
+        .expect("canonical ATProto DAG-CBOR")
 }
 
 /// Collects every `{"$type": "blob", "ref": {"$link": cid}}` CID referenced in `v`.
