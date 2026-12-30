@@ -3,10 +3,13 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use subtle::ConstantTimeEq as _;
+
 use super::Labyrinth;
 use super::read::{
     DecodedOwnerBatch, DecodedSenderBatch, OwnerReadMode, ReadDirectoryCache, ThreadHistory, finish,
 };
+use crate::attachment::verify_attachment_ciphertext;
 use crate::epoch::EpochKeys as _;
 use crate::message::{
     ArchivedReceipt, ControlSeqMarker, seal_owner, seal_owner_attributed, seal_owner_committed,
@@ -452,11 +455,14 @@ impl Labyrinth {
 
     /// `Gate 5`: before leaving a conversation Space, flush pending writes,
     /// re-archive all readable messages (preserving `I13` committed frames
-    /// and sequencer receipts) and own encrypted attachments into the
-    /// personal mailbox Space. Nothing in the conversation Space is deleted:
-    /// my batches, MEKs and attachment manifests may be the only copy the
-    /// remaining members can restore from (a witness flush may never have
-    /// run).
+    /// and sequencer receipts) and all conversation writers' encrypted
+    /// attachments into the personal mailbox Space. Already-archived owner
+    /// attachment manifests with matching `sha256` and `ciphertextSize` are
+    /// skipped so interrupted leave retries are idempotent; conflicting
+    /// existing manifests fail closed with [`Error::Conflict`]. Nothing in
+    /// the conversation Space is deleted: my batches, MEKs and attachment
+    /// manifests may be the only copy the remaining members can restore from
+    /// (a witness flush may never have run).
     pub async fn rearchive_before_leave(&mut self, thread_id: &str) -> Result<LeaveArchiveReport> {
         self.flush_thread(thread_id).await?;
         let messages_archived = self
@@ -465,18 +471,24 @@ impl Labyrinth {
 
         let mut attachments_archived = 0;
         let mut rearchived_blob_cids = Vec::new();
-        let own_manifests = self
-            .b
-            .threads
-            .list_own_attachment_manifests(thread_id)
-            .await?;
-        for (rkey, manifest) in own_manifests {
+        let manifests = self.b.threads.list_attachment_manifests(thread_id).await?;
+        for (author_did, rkey, manifest) in manifests {
             let (_, meta) = manifest.to_meta()?;
+            if let Some(existing) = self.b.mailbox.get_owner_attachment_manifest(&rkey).await? {
+                let (_, existing_meta) = existing.to_meta()?;
+                if existing_meta.ciphertext_size == meta.ciphertext_size
+                    && bool::from(existing_meta.sha256.ct_eq(&meta.sha256))
+                {
+                    continue;
+                }
+                return Err(Error::Conflict);
+            }
             let ciphertext = self
                 .b
                 .threads
-                .get_attachment_verified(thread_id, &self.did, &rkey)
+                .get_attachment_verified(thread_id, &author_did, &rkey)
                 .await?;
+            verify_attachment_ciphertext(&ciphertext, &meta)?;
             let new_cid = self
                 .b
                 .mailbox
