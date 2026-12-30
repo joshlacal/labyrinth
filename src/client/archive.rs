@@ -474,14 +474,34 @@ impl Labyrinth {
         let manifests = self.b.threads.list_attachment_manifests(thread_id).await?;
         for (author_did, rkey, manifest) in manifests {
             let (_, meta) = manifest.to_meta()?;
-            if let Some(existing) = self.b.mailbox.get_owner_attachment_manifest(&rkey).await? {
-                let (_, existing_meta) = existing.to_meta()?;
-                if existing_meta.ciphertext_size == meta.ciphertext_size
-                    && bool::from(existing_meta.sha256.ct_eq(&meta.sha256))
-                {
-                    continue;
+            match self.b.mailbox.get_owner_attachment_manifest(&rkey).await {
+                Ok(Some(existing)) => {
+                    let (_, existing_meta) = existing.to_meta()?;
+                    if existing_meta.ciphertext_size == meta.ciphertext_size
+                        && bool::from(existing_meta.sha256.ct_eq(&meta.sha256))
+                    {
+                        continue;
+                    }
+                    return Err(Error::Conflict);
                 }
-                return Err(Error::Conflict);
+                Ok(None) => {}
+                Err(Error::NotSupported(_)) => {
+                    // Preserve compatibility with older `MailboxStore` adapters (such as
+                    // forwarding wrappers) that implement `get_owner_attachment_verified`
+                    // and `upload_and_commit_owner_attachment` without overriding
+                    // `get_owner_attachment_manifest`.
+                    match self.b.mailbox.get_owner_attachment_verified(&rkey).await {
+                        Ok(existing_bytes) => {
+                            if verify_attachment_ciphertext(&existing_bytes, &meta).is_ok() {
+                                continue;
+                            }
+                            return Err(Error::Conflict);
+                        }
+                        Err(Error::NotFound(_)) | Err(Error::NotSupported(_)) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+                Err(err) => return Err(err),
             }
             let ciphertext = self
                 .b

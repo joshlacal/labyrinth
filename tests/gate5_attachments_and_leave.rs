@@ -889,3 +889,436 @@ fn owner_attachment_conflicts_fail_closed_on_space_and_memory_mailboxes() {
         Error::Conflict
     );
 }
+
+/// Models downstream forwarding adapters (such as `catbird-mls`'s `SpaceMailbox`)
+/// that forward `upload_and_commit_owner_attachment` and
+/// `get_owner_attachment_verified` without overriding
+/// `get_owner_attachment_manifest`.
+struct LegacyForwardingMailbox {
+    inner: SpaceMailboxStore,
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl labyrinth::store::MailboxStore for LegacyForwardingMailbox {
+    fn owner(&self) -> &str {
+        self.inner.owner()
+    }
+    async fn create_device(&self, device: &labyrinth::records::Device) -> labyrinth::Result<()> {
+        self.inner.create_device(device).await
+    }
+    async fn set_device_revoked(
+        &self,
+        device_key: &labyrinth::sign::XVerifyingKey,
+        revoked_at: &str,
+    ) -> labyrinth::Result<()> {
+        self.inner.set_device_revoked(device_key, revoked_at).await
+    }
+    async fn get_device(
+        &self,
+        device_key: &labyrinth::sign::XVerifyingKey,
+    ) -> labyrinth::Result<Option<labyrinth::records::Device>> {
+        self.inner.get_device(device_key).await
+    }
+    async fn list_devices(&self) -> labyrinth::Result<Vec<labyrinth::records::Device>> {
+        self.inner.list_devices().await
+    }
+    async fn create_epoch(
+        &self,
+        epoch: &labyrinth::records::Epoch,
+        members: &[labyrinth::records::EpochMember],
+    ) -> labyrinth::Result<String> {
+        self.inner.create_epoch(epoch, members).await
+    }
+    async fn atomic_enroll(
+        &self,
+        bundle: &labyrinth::store::AtomicEnrollBundle,
+    ) -> labyrinth::Result<String> {
+        self.inner.atomic_enroll(bundle).await
+    }
+    async fn get_epoch(
+        &self,
+        seq: u64,
+    ) -> labyrinth::Result<Option<labyrinth::store::Stored<labyrinth::records::Epoch>>> {
+        self.inner.get_epoch(seq).await
+    }
+    async fn list_epochs(
+        &self,
+    ) -> labyrinth::Result<Vec<labyrinth::store::Stored<labyrinth::records::Epoch>>> {
+        self.inner.list_epochs().await
+    }
+    async fn create_epoch_member(
+        &self,
+        member: &labyrinth::records::EpochMember,
+    ) -> labyrinth::Result<()> {
+        self.inner.create_epoch_member(member).await
+    }
+    async fn list_epoch_members(
+        &self,
+        seq: u64,
+    ) -> labyrinth::Result<Vec<labyrinth::records::EpochMember>> {
+        self.inner.list_epoch_members(seq).await
+    }
+    async fn create_virtual_device(
+        &self,
+        vdevice: &labyrinth::records::VirtualDevice,
+    ) -> labyrinth::Result<()> {
+        self.inner.create_virtual_device(vdevice).await
+    }
+    async fn get_virtual_device(
+        &self,
+        vdevice_id: &[u8; 16],
+    ) -> labyrinth::Result<Option<labyrinth::records::VirtualDevice>> {
+        self.inner.get_virtual_device(vdevice_id).await
+    }
+    async fn list_virtual_devices(
+        &self,
+    ) -> labyrinth::Result<Vec<labyrinth::records::VirtualDevice>> {
+        self.inner.list_virtual_devices().await
+    }
+    async fn append_owner_batch(
+        &self,
+        batch: &labyrinth::records::OwnerBatch,
+    ) -> labyrinth::Result<String> {
+        self.inner.append_owner_batch(batch).await
+    }
+    async fn list_owner_batches(
+        &self,
+        thread_id: &str,
+        range: TimeRange,
+    ) -> labyrinth::Result<Vec<labyrinth::store::Stored<labyrinth::records::OwnerBatch>>> {
+        self.inner.list_owner_batches(thread_id, range).await
+    }
+    async fn upload_and_commit_owner_attachment(
+        &self,
+        rkey: &str,
+        ciphertext: &[u8],
+        meta: &AttachmentCiphertextMeta,
+        created_at: &str,
+    ) -> labyrinth::Result<String> {
+        self.inner
+            .upload_and_commit_owner_attachment(rkey, ciphertext, meta, created_at)
+            .await
+    }
+    async fn get_owner_attachment_verified(&self, rkey: &str) -> labyrinth::Result<Vec<u8>> {
+        self.inner.get_owner_attachment_verified(rkey).await
+    }
+    async fn publish_mailbox_keys(
+        &self,
+        record: &labyrinth::records::MailboxKeysRecord,
+    ) -> labyrinth::Result<()> {
+        self.inner.publish_mailbox_keys(record).await
+    }
+    // Intentionally omits `get_owner_attachment_manifest` so it inherits
+    // the default `Err(Error::NotSupported("getOwnerAttachmentManifest"))`.
+}
+
+/// Models downstream forwarding adapters (such as `catbird-mls`'s
+/// `ResolvingSpaceThreadStore`) that forward `list_own_attachment_manifests`
+/// without overriding `list_attachment_manifests`.
+struct LegacyForwardingThreadStore {
+    inner: SpaceThreadStore,
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl labyrinth::store::ThreadStore for LegacyForwardingThreadStore {
+    fn author(&self) -> &str {
+        self.inner.author()
+    }
+    async fn create_mek(&self, mek: &labyrinth::records::MekDistribution) -> labyrinth::Result<()> {
+        self.inner.create_mek(mek).await
+    }
+    async fn find_meks(
+        &self,
+        thread_id: &str,
+        mek_id: &[u8; 12],
+    ) -> labyrinth::Result<Vec<labyrinth::store::Stored<labyrinth::records::MekDistribution>>> {
+        self.inner.find_meks(thread_id, mek_id).await
+    }
+    async fn append_batch(&self, batch: &labyrinth::records::Batch) -> labyrinth::Result<String> {
+        self.inner.append_batch(batch).await
+    }
+    async fn list_batches(
+        &self,
+        thread_id: &str,
+        sender: Option<&str>,
+        range: TimeRange,
+    ) -> labyrinth::Result<Vec<labyrinth::store::Stored<labyrinth::records::Batch>>> {
+        self.inner.list_batches(thread_id, sender, range).await
+    }
+    async fn get_attachment_manifest(
+        &self,
+        thread_id: &str,
+        author_did: &str,
+        rkey: &str,
+    ) -> labyrinth::Result<Option<labyrinth::records::AttachmentManifest>> {
+        self.inner
+            .get_attachment_manifest(thread_id, author_did, rkey)
+            .await
+    }
+    async fn get_attachment_verified(
+        &self,
+        thread_id: &str,
+        author_did: &str,
+        rkey: &str,
+    ) -> labyrinth::Result<Vec<u8>> {
+        self.inner
+            .get_attachment_verified(thread_id, author_did, rkey)
+            .await
+    }
+    async fn list_own_attachment_manifests(
+        &self,
+        thread_id: &str,
+    ) -> labyrinth::Result<Vec<(String, labyrinth::records::AttachmentManifest)>> {
+        self.inner.list_own_attachment_manifests(thread_id).await
+    }
+    // Intentionally omits `list_attachment_manifests` so it inherits the
+    // backward-compatible default delegating to `list_own_attachment_manifests`.
+}
+
+#[test]
+fn legacy_forwarding_adapters_preserve_leave_compatibility_idempotency_and_conflicts() {
+    // --- 1. Legacy forwarding MailboxStore + Legacy forwarding ThreadStore ---
+    let net = MemoryBackend::new();
+    let host = MemorySpaceHost::new();
+    let convo_space = SpaceRef::parse(&format!(
+        "at:space/{SEQUENCER_DID}/blue.catbird.partridge.conversation/{CONVO_ID}"
+    ))
+    .unwrap();
+    host.grant_space_member(&convo_space, ALICE_DID);
+    host.grant_space_member(&convo_space, BOB_DID);
+
+    let t_alice = transport(5);
+    net.set_chat_devices(ALICE_DID, vec![t_alice.transport_public_key()]);
+    net.set_member_device_keys(
+        CONVO_ID,
+        ALICE_DID,
+        vec![MemberDeviceKey {
+            key: t_alice.transport_public_key(),
+            joined_chat_seq: 1,
+            removed_chat_seq: None,
+            device_id: None,
+        }],
+    );
+    let alice_mb_space = SpaceRef::parse(&format!(
+        "at:space/{ALICE_DID}/blue.catbird.partridge.mailbox/self"
+    ))
+    .unwrap();
+    let mb_rpc = CountingFlakySpaceRpc::new(host.client(ALICE_DID));
+    let thread_rpc = CountingFlakySpaceRpc::new(host.client(ALICE_DID));
+    let alice_mb_store = SpaceMailboxStore::new(
+        std::sync::Arc::new(mb_rpc.clone())
+            as std::sync::Arc<dyn labyrinth::store::space::SpaceRpc>,
+        alice_mb_space.clone(),
+        ALICE_DID.to_owned(),
+    )
+    .with_key_publisher(Box::new(net.pds_publisher(ALICE_DID)));
+    let mut alice_threads_store = SpaceThreadStore::new(
+        std::sync::Arc::new(thread_rpc.clone())
+            as std::sync::Arc<dyn labyrinth::store::space::SpaceRpc>,
+        ALICE_DID.to_owned(),
+    );
+    alice_threads_store.register_thread_space(CONVO_ID, convo_space.clone());
+    let alice_dir =
+        CompositeDirectory::new(Box::new(net.directory()), Box::new(net.ds_directory()));
+    let mut alice = block_on(Labyrinth::initialize(
+        ALICE_DID,
+        Box::new(t_alice),
+        Backends {
+            mailbox: Box::new(LegacyForwardingMailbox {
+                inner: alice_mb_store,
+            }),
+            threads: Box::new(LegacyForwardingThreadStore {
+                inner: alice_threads_store,
+            }),
+            directory: Box::new(alice_dir),
+            publishers: vec![Box::new(net.ds_publisher(ALICE_DID))],
+            clock: Box::new(SystemClock),
+        },
+    ))
+    .expect("init alice with legacy forwarding adapters");
+    let _bob = make_client(BOB_DID, 6, &net, &host, &convo_space);
+
+    let mut alice_threads = SpaceThreadStore::new(host.client(ALICE_DID), ALICE_DID.to_owned());
+    alice_threads.register_thread_space(CONVO_ID, convo_space.clone());
+    let mut bob_threads = SpaceThreadStore::new(host.client(BOB_DID), BOB_DID.to_owned());
+    bob_threads.register_thread_space(CONVO_ID, convo_space.clone());
+
+    let own_blob_1 = b"legacy-adapter-own-blob-1";
+    let own_meta_1 = AttachmentCiphertextMeta::from_ciphertext(own_blob_1, None).unwrap();
+    let own_rkey_1 = block_on(alice_threads.upload_and_commit_attachment(
+        CONVO_ID,
+        own_blob_1,
+        &own_meta_1,
+        "2026-10-31T12:00:00.000Z",
+    ))
+    .unwrap();
+
+    let own_blob_2 = b"legacy-adapter-own-blob-2-second";
+    let own_meta_2 = AttachmentCiphertextMeta::from_ciphertext(own_blob_2, None).unwrap();
+    let own_rkey_2 = block_on(alice_threads.upload_and_commit_attachment(
+        CONVO_ID,
+        own_blob_2,
+        &own_meta_2,
+        "2026-10-31T12:01:00.000Z",
+    ))
+    .unwrap();
+
+    let bob_blob = b"legacy-adapter-peer-blob";
+    let bob_meta = AttachmentCiphertextMeta::from_ciphertext(bob_blob, None).unwrap();
+    let bob_rkey = block_on(bob_threads.upload_and_commit_attachment(
+        CONVO_ID,
+        bob_blob,
+        &bob_meta,
+        "2026-10-31T12:02:00.000Z",
+    ))
+    .unwrap();
+
+    // Interrupted mid-loop upload under legacy forwarding adapters must NOT fail with NotSupported.
+    mb_rpc.fail_upload_number(2);
+    let err = block_on(alice.rearchive_before_leave(CONVO_ID)).unwrap_err();
+    assert!(
+        matches!(err, Error::Backend(_)),
+        "expected transient backend error, not NotSupported; got {err:?}"
+    );
+    assert_eq!(mb_rpc.upload_count(), 2);
+
+    // Retry skips the already-committed 1st blob via get_owner_attachment_verified fallback.
+    mb_rpc.fail_upload_number(0);
+    let downloads_before_retry = thread_rpc.get_blob_count();
+    let retry = block_on(alice.rearchive_before_leave(CONVO_ID))
+        .expect("retry under legacy forwarding adapters");
+    assert_eq!(retry.attachments_archived, 1);
+    assert_eq!(retry.rearchived_blob_cids.len(), 1);
+    assert_eq!(mb_rpc.upload_count(), 3);
+    assert_eq!(thread_rpc.get_blob_count() - downloads_before_retry, 1);
+
+    // Second full call is idempotent with zero additional mailbox uploads or thread downloads.
+    let uploads_before_noop = mb_rpc.upload_count();
+    let downloads_before_noop = thread_rpc.get_blob_count();
+    let noop = block_on(alice.rearchive_before_leave(CONVO_ID))
+        .expect("idempotent second call under legacy forwarding adapters");
+    assert_eq!(noop.attachments_archived, 0);
+    assert!(noop.rearchived_blob_cids.is_empty());
+    assert_eq!(mb_rpc.upload_count(), uploads_before_noop);
+    assert_eq!(thread_rpc.get_blob_count(), downloads_before_noop);
+
+    let alice_mb = SpaceMailboxStore::new(
+        host.client(ALICE_DID),
+        alice_mb_space.clone(),
+        ALICE_DID.to_owned(),
+    );
+    assert_eq!(
+        block_on(alice_mb.get_owner_attachment_verified(&own_rkey_1)).unwrap(),
+        own_blob_1
+    );
+    assert_eq!(
+        block_on(alice_mb.get_owner_attachment_verified(&own_rkey_2)).unwrap(),
+        own_blob_2
+    );
+    // Legacy forwarding ThreadStore only delegates to list_own_attachment_manifests,
+    // so Bob's attachment was not listed by the legacy ThreadStore wrapper.
+    assert_eq!(
+        block_on(alice_mb.get_owner_attachment_manifest(&bob_rkey)).unwrap(),
+        None
+    );
+
+    // Conflicting pre-existing owner attachment fails closed with Error::Conflict via fallback.
+    let own_blob_3 = b"legacy-adapter-conflict-blob";
+    let own_meta_3 = AttachmentCiphertextMeta::from_ciphertext(own_blob_3, None).unwrap();
+    let own_rkey_3 = block_on(alice_threads.upload_and_commit_attachment(
+        CONVO_ID,
+        own_blob_3,
+        &own_meta_3,
+        "2026-10-31T12:03:00.000Z",
+    ))
+    .unwrap();
+    let conflicting = b"legacy-adapter-DIFF-payload!";
+    assert_eq!(conflicting.len(), own_blob_3.len());
+    let conflicting_meta = AttachmentCiphertextMeta::from_ciphertext(conflicting, None).unwrap();
+    block_on(alice_mb.upload_and_commit_owner_attachment(
+        &own_rkey_3,
+        conflicting,
+        &conflicting_meta,
+        "2026-10-31T12:03:00.000Z",
+    ))
+    .unwrap();
+    assert_eq!(
+        block_on(alice.rearchive_before_leave(CONVO_ID)).unwrap_err(),
+        Error::Conflict
+    );
+
+    // --- 2. Legacy forwarding MailboxStore + native multi-writer SpaceThreadStore ---
+    let net2 = MemoryBackend::new();
+    let host2 = MemorySpaceHost::new();
+    host2.grant_space_member(&convo_space, ALICE_DID);
+    host2.grant_space_member(&convo_space, BOB_DID);
+    let t_alice2 = transport(7);
+    net2.set_chat_devices(ALICE_DID, vec![t_alice2.transport_public_key()]);
+    let alice_mb2_store = SpaceMailboxStore::new(
+        host2.client(ALICE_DID),
+        alice_mb_space.clone(),
+        ALICE_DID.to_owned(),
+    )
+    .with_key_publisher(Box::new(net2.pds_publisher(ALICE_DID)));
+    let mut alice_threads2_store =
+        SpaceThreadStore::new(host2.client(ALICE_DID), ALICE_DID.to_owned());
+    alice_threads2_store.register_thread_space(CONVO_ID, convo_space.clone());
+    let mut alice2 = block_on(Labyrinth::initialize(
+        ALICE_DID,
+        Box::new(t_alice2),
+        Backends {
+            mailbox: Box::new(LegacyForwardingMailbox {
+                inner: alice_mb2_store,
+            }),
+            threads: Box::new(alice_threads2_store),
+            directory: Box::new(CompositeDirectory::new(
+                Box::new(net2.directory()),
+                Box::new(net2.ds_directory()),
+            )),
+            publishers: vec![Box::new(net2.ds_publisher(ALICE_DID))],
+            clock: Box::new(SystemClock),
+        },
+    ))
+    .expect("init alice2 with legacy mailbox + native thread store");
+
+    let mut alice2_threads = SpaceThreadStore::new(host2.client(ALICE_DID), ALICE_DID.to_owned());
+    alice2_threads.register_thread_space(CONVO_ID, convo_space.clone());
+    let mut bob2_threads = SpaceThreadStore::new(host2.client(BOB_DID), BOB_DID.to_owned());
+    bob2_threads.register_thread_space(CONVO_ID, convo_space.clone());
+
+    let own2_rkey = block_on(alice2_threads.upload_and_commit_attachment(
+        CONVO_ID,
+        own_blob_1,
+        &own_meta_1,
+        "2026-10-31T12:00:00.000Z",
+    ))
+    .unwrap();
+    let bob2_rkey = block_on(bob2_threads.upload_and_commit_attachment(
+        CONVO_ID,
+        bob_blob,
+        &bob_meta,
+        "2026-10-31T12:01:00.000Z",
+    ))
+    .unwrap();
+
+    let report2 = block_on(alice2.rearchive_before_leave(CONVO_ID))
+        .expect("legacy mailbox + native multi-writer thread store");
+    assert_eq!(report2.attachments_archived, 2);
+    let alice2_mb = SpaceMailboxStore::new(
+        host2.client(ALICE_DID),
+        alice_mb_space,
+        ALICE_DID.to_owned(),
+    );
+    assert_eq!(
+        block_on(alice2_mb.get_owner_attachment_verified(&own2_rkey)).unwrap(),
+        own_blob_1
+    );
+    assert_eq!(
+        block_on(alice2_mb.get_owner_attachment_verified(&bob2_rkey)).unwrap(),
+        bob_blob
+    );
+    let noop2 = block_on(alice2.rearchive_before_leave(CONVO_ID)).unwrap();
+    assert_eq!(noop2.attachments_archived, 0);
+}

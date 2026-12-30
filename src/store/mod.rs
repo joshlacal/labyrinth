@@ -526,6 +526,13 @@ pub trait MailboxStore: MaybeSend + MaybeSync {
     }
 
     /// Read an `attachmentManifest` record from the personal mailbox Space (`Gate 5`).
+    ///
+    /// Forwarding adapters should override this alongside
+    /// [`Self::upload_and_commit_owner_attachment`] and
+    /// [`Self::get_owner_attachment_verified`] so leave retries can skip
+    /// already-archived attachments via manifest metadata without downloading
+    /// the stored ciphertext. If left unimplemented (`Error::NotSupported`),
+    /// `rearchive_before_leave` falls back to [`Self::get_owner_attachment_verified`].
     async fn get_owner_attachment_manifest(
         &self,
         rkey: &str,
@@ -923,6 +930,11 @@ pub trait ThreadStore: MaybeSend + MaybeSync {
 
     /// List `attachmentManifest` records across all writers in `thread_id`
     /// (`(author_did, rkey, manifest)`).
+    ///
+    /// The default implementation delegates to
+    /// [`Self::list_own_attachment_manifests`] for backward compatibility;
+    /// forwarding adapters and multi-writer stores should override this to
+    /// expose peer-authored attachment manifests.
     async fn list_attachment_manifests(
         &self,
         thread_id: &str,
