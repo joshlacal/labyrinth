@@ -130,9 +130,8 @@ impl Labyrinth {
                 next = prev;
             }
         }
-        let pin_seq = pin.seq;
         let mut prev = pin;
-        for (seq, res) in (pin_seq + 1..epoch.seq).zip(fetched) {
+        for (seq, res) in (prev.seq + 1..epoch.seq).zip(fetched) {
             let e = res?;
             if e.seq != seq {
                 return Err(Error::Malformed("directory epoch under the wrong number"));
@@ -141,25 +140,10 @@ impl Labyrinth {
             if e.is_genesis() {
                 return Err(rollback);
             }
-            if seq == pin_seq + 1 {
-                if e.verify_link(prev.seq, &prev.head, &prev.sig_key).is_err() {
-                    return Err(rollback);
-                }
-            } else {
-                e.verify_link(prev.seq, &prev.head, &prev.sig_key)?;
-            }
+            e.verify_link(prev.seq, &prev.head, &prev.sig_key)?;
             prev = PeerPin::of(&e);
         }
-        if epoch.seq == pin_seq + 1 {
-            if epoch
-                .verify_link(prev.seq, &prev.head, &prev.sig_key)
-                .is_err()
-            {
-                return Err(rollback);
-            }
-        } else {
-            epoch.verify_link(prev.seq, &prev.head, &prev.sig_key)?;
-        }
+        epoch.verify_link(prev.seq, &prev.head, &prev.sig_key)?;
         self.pins.insert(did.to_owned(), PeerPin::of(epoch));
         Ok(())
     }
