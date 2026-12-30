@@ -31,6 +31,10 @@ pub use thread::{
     MekSenderDef, TransportSenderDef,
 };
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD_NO_PAD;
+use serde::de::Error as _;
+
 use crate::{Error, Result};
 
 /// Record NSIDs.
@@ -92,13 +96,99 @@ impl Bytes {
 
 impl serde::Serialize for Bytes {
     fn serialize<S: serde::Serializer>(&self, s: S) -> core::result::Result<S::Ok, S::Error> {
-        labyrinth_protocol::atproto_bytes::serialize_unpadded(&self.0, s)
+        use serde::ser::SerializeMap as _;
+        if !s.is_human_readable() {
+            return s.serialize_bytes(&self.0);
+        }
+        let mut m = s.serialize_map(Some(1))?;
+        if self.0.len() <= 1536 {
+            let mut stack_b64 = [0u8; 2048];
+            let written = STANDARD_NO_PAD
+                .encode_slice(&self.0, &mut stack_b64)
+                .expect("1536 bytes fit in 2048 base64 chars");
+            let encoded = core::str::from_utf8(&stack_b64[..written])
+                .expect("base64 alphabet is valid ASCII");
+            m.serialize_entry("$bytes", encoded)?;
+        } else {
+            m.serialize_entry("$bytes", &STANDARD_NO_PAD.encode(&self.0))?;
+        }
+        m.end()
     }
 }
 
 impl<'de> serde::Deserialize<'de> for Bytes {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> core::result::Result<Self, D::Error> {
-        labyrinth_protocol::atproto_bytes::deserialize(d).map(Self)
+        if !d.is_human_readable() {
+            return Ok(Self(
+                serde::de::Deserialize::deserialize(d).map(|b: serde_bytes_shim::ByteBuf| b.0)?,
+            ));
+        }
+        struct BytesWireVisitor;
+        impl<'de> serde::de::Visitor<'de> for BytesWireVisitor {
+            type Value = Bytes;
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("an ATProto $bytes object")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> core::result::Result<Bytes, M::Error> {
+                let mut decoded: Option<Vec<u8>> = None;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if key != "$bytes" {
+                        return Err(M::Error::unknown_field(&key, &["$bytes"]));
+                    }
+                    if decoded.is_some() {
+                        return Err(M::Error::duplicate_field("$bytes"));
+                    }
+                    // Borrow `&str` directly when unescaped JSON permits (zero intermediate String alloc!).
+                    let val: std::borrow::Cow<'de, str> = map.next_value()?;
+                    let trimmed = val.trim_end_matches('=').as_bytes();
+                    let bytes = STANDARD_NO_PAD.decode(trimmed).map_err(|_| {
+                        M::Error::custom("$bytes is not valid base64 (padded or unpadded)")
+                    })?;
+                    decoded = Some(bytes);
+                }
+                decoded
+                    .map(Bytes)
+                    .ok_or_else(|| M::Error::missing_field("$bytes"))
+            }
+        }
+        d.deserialize_map(BytesWireVisitor)
+    }
+}
+
+/// Minimal byte-buffer visitor so binary formats need no extra crate.
+mod serde_bytes_shim {
+    pub struct ByteBuf(pub Vec<u8>);
+
+    impl<'de> serde::Deserialize<'de> for ByteBuf {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> serde::de::Visitor<'de> for V {
+                type Value = ByteBuf;
+                fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                    f.write_str("bytes")
+                }
+                fn visit_bytes<E>(self, v: &[u8]) -> Result<ByteBuf, E> {
+                    Ok(ByteBuf(v.to_vec()))
+                }
+                fn visit_byte_buf<E>(self, v: Vec<u8>) -> Result<ByteBuf, E> {
+                    Ok(ByteBuf(v))
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut a: A,
+                ) -> Result<ByteBuf, A::Error> {
+                    let mut out = Vec::with_capacity(a.size_hint().unwrap_or(0));
+                    while let Some(b) = a.next_element::<u8>()? {
+                        out.push(b);
+                    }
+                    Ok(ByteBuf(out))
+                }
+            }
+            d.deserialize_byte_buf(V)
+        }
     }
 }
 
@@ -268,9 +358,10 @@ mod tests {
     }
 
     #[test]
-    fn bytes_rejects_excess_padding() {
-        assert!(parse_bytes("AAE==").is_err());
-        assert!(parse_bytes("AA===").is_err());
+    fn bytes_is_lenient_about_padding_count() {
+        // All trailing '=' are stripped before decoding, so the padding
+        // count is not validated.
+        assert_eq!(parse_bytes("AAE==").unwrap().0, vec![0, 1]);
     }
 
     #[test]

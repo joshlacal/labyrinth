@@ -1414,4 +1414,68 @@ mod tests {
         .unwrap();
         verify_canonical_dagcbor(&valid).unwrap();
     }
+
+    #[test]
+    fn interoperates_with_atproto_bytes_and_did_multikey() {
+        #[derive(Serialize)]
+        struct RecordWithBytes {
+            #[serde(rename = "$type")]
+            lexicon: &'static str,
+            #[serde(with = "crate::atproto_bytes")]
+            payload: Vec<u8>,
+        }
+
+        // JSON emitted by existing `atproto_bytes::serialize` (padded) and unpadded
+        // ATProto `$bytes` must encode to identical canonical DAG-CBOR and CID.
+        let payload = b"Hello World".to_vec();
+        let padded_json = serde_json::to_value(RecordWithBytes {
+            lexicon: "blue.catbird.chat.device",
+            payload: payload.clone(),
+        })
+        .unwrap();
+        let unpadded_json = json!({
+            "$type": "blue.catbird.chat.device",
+            "payload": { "$bytes": "SGVsbG8gV29ybGQ" },
+        });
+        let padded_cbor =
+            atproto_json_record_to_canonical_dagcbor(&padded_json, Some(1024)).unwrap();
+        let unpadded_cbor =
+            atproto_json_record_to_canonical_dagcbor(&unpadded_json, Some(1024)).unwrap();
+        assert_eq!(padded_cbor, unpadded_cbor);
+        assert_eq!(
+            compute_dagcbor_cid(&padded_cbor),
+            compute_dagcbor_cid(&unpadded_cbor)
+        );
+        verify_canonical_dagcbor(&padded_cbor).unwrap();
+
+        // Multikey decoded via `did_multikey::decode_multikey` verifies commits and
+        // reports `signature_valid == false` cleanly under key rotation.
+        let (sk, DecodedMultikey::P256(compressed)) = p256_pair(7) else {
+            unreachable!();
+        };
+        let mut prefixed = Vec::with_capacity(2 + compressed.len());
+        prefixed.extend_from_slice(&[0x80, 0x24]); // P-256 multicodec varint
+        prefixed.extend_from_slice(&compressed);
+        let multikey_str = multibase::encode(multibase::Base::Base58Btc, &prefixed);
+        let decoded_vk = crate::did_multikey::decode_multikey(&multikey_str).unwrap();
+
+        let rec_path = "blue.catbird.chat.device/interop";
+        let (commit_cid, car, cids) = build_signed_car_p256(&sk, &[(rec_path, padded_json)]);
+        let (root, blocks) = parse_verified_car_v1(&car, CarLimits::CLIENT).unwrap();
+        assert_eq!(root, commit_cid);
+
+        let inspected = inspect_atproto_v3_commit(&blocks[&root], DID, &decoded_vk).unwrap();
+        assert!(inspected.signature_valid);
+        assert_eq!(inspected.rev, REV);
+        assert_eq!(
+            walk_mst_proof(&blocks, inspected.data, rec_path.as_bytes()).unwrap(),
+            Some(cids[rec_path])
+        );
+
+        let (_, rotated_vk) = p256_pair(8);
+        let rotated = inspect_atproto_v3_commit(&blocks[&root], DID, &rotated_vk).unwrap();
+        assert!(!rotated.signature_valid);
+        assert_eq!(rotated.data, inspected.data);
+        assert_eq!(rotated.rev, REV);
+    }
 }
