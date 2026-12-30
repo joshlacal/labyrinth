@@ -464,3 +464,139 @@ fn flush_report_isolates_stale_owner_epoch_verification_error_from_healthy_sende
     assert_eq!(bob_h.messages.len(), 1);
     assert_eq!(bob_h.messages[0].frame, b"healthy");
 }
+
+struct PerThreadErrorStore {
+    inner: MemoryThreads,
+    errors: BTreeMap<String, Error>,
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl ThreadStore for PerThreadErrorStore {
+    fn author(&self) -> &str {
+        self.inner.author()
+    }
+
+    async fn create_mek(&self, mek: &labyrinth::records::MekDistribution) -> Result<()> {
+        self.inner.create_mek(mek).await
+    }
+
+    async fn find_meks(
+        &self,
+        t: &str,
+        id: &[u8; 12],
+    ) -> Result<Vec<Stored<labyrinth::records::MekDistribution>>> {
+        self.inner.find_meks(t, id).await
+    }
+
+    async fn append_batch(&self, b: &Batch) -> Result<String> {
+        if let Some(err) = self.errors.get(&b.thread_id) {
+            return Err(err.clone());
+        }
+        self.inner.append_batch(b).await
+    }
+
+    async fn list_batches(
+        &self,
+        t: &str,
+        s: Option<&str>,
+        r: TimeRange,
+    ) -> Result<Vec<Stored<Batch>>> {
+        self.inner.list_batches(t, s, r).await
+    }
+}
+
+#[test]
+fn flush_report_classifies_persistent_recovery_quota_errors_as_non_retryable() {
+    let net = MemoryBackend::new();
+    let clock = TestClock::default();
+    let mut bob = init_device(&net, &clock, B, 2);
+
+    let mut errors = BTreeMap::new();
+    errors.insert(
+        "t-1-retryable".to_owned(),
+        Error::Backend("transient outage".into()),
+    );
+    errors.insert(
+        "t-2-share-limit".to_owned(),
+        Error::RecoveryShareLimitReached,
+    );
+    errors.insert(
+        "t-3-tombstone-limit".to_owned(),
+        Error::RecoveryTombstoneLimitReached,
+    );
+
+    net.register_chat_device(A, tpub(1));
+    let mut alice = block_on(Labyrinth::initialize(
+        A,
+        Box::new(signer(1)),
+        Backends {
+            threads: Box::new(PerThreadErrorStore {
+                inner: net.threads(A),
+                errors,
+            }),
+            ..backends(&net, &clock, A)
+        },
+    ))
+    .unwrap();
+
+    let roster_ab = block_on(alice.resolve_roster(&[A, B])).unwrap();
+    block_on(alice.archive_outgoing("t-1-retryable", &roster_ab, "m1", 1, b"retry")).unwrap();
+    block_on(alice.archive_outgoing("t-2-share-limit", &roster_ab, "m2", 2, b"share")).unwrap();
+    block_on(alice.archive_outgoing("t-3-tombstone-limit", &roster_ab, "m3", 3, b"tomb")).unwrap();
+    block_on(alice.archive_outgoing("t-4-healthy", &roster_ab, "m4", 4, b"healthy")).unwrap();
+
+    let report = block_on(alice.flush_report());
+    assert!(!report.is_ok());
+    assert!(!report.has_verification_errors());
+    assert!(report.has_non_retryable_errors());
+    assert!(report.has_retryable_errors());
+
+    assert_eq!(report.flushed.len(), 1);
+    assert_eq!(report.flushed[0].thread_id, "t-4-healthy");
+    assert!(!report.flushed[0].owner);
+    assert_eq!(report.flushed[0].count, 1);
+
+    assert_eq!(
+        report.non_retryable_errors,
+        vec![
+            ThreadFlushFailure {
+                thread_id: "t-2-share-limit".to_owned(),
+                lane: OutboxLane::Sender,
+                kind: FlushFailureKind::NonRetryable,
+                error: Error::RecoveryShareLimitReached,
+            },
+            ThreadFlushFailure {
+                thread_id: "t-3-tombstone-limit".to_owned(),
+                lane: OutboxLane::Sender,
+                kind: FlushFailureKind::NonRetryable,
+                error: Error::RecoveryTombstoneLimitReached,
+            },
+        ]
+    );
+    assert_eq!(
+        report.retryable_errors,
+        vec![ThreadFlushFailure {
+            thread_id: "t-1-retryable".to_owned(),
+            lane: OutboxLane::Sender,
+            kind: FlushFailureKind::Retryable,
+            error: Error::Backend("transient outage".into()),
+        }]
+    );
+
+    // Persistent quota failure takes deterministic precedence over retryable backend error.
+    assert_eq!(report.into_result(), Err(Error::RecoveryShareLimitReached));
+
+    assert_eq!(
+        alice.pending_threads(),
+        vec![
+            "t-1-retryable".to_owned(),
+            "t-2-share-limit".to_owned(),
+            "t-3-tombstone-limit".to_owned(),
+        ]
+    );
+
+    let bob_healthy = block_on(bob.load_thread("t-4-healthy", TimeRange::ALL)).unwrap();
+    assert_eq!(bob_healthy.messages.len(), 1);
+    assert_eq!(bob_healthy.messages[0].frame, b"healthy");
+}

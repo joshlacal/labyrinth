@@ -127,9 +127,18 @@ pub enum FlushFailureKind {
     /// [`Error::RosterMismatch`]). Callers must surface or quarantine these
     /// rather than blindly retrying them as transient transport errors.
     Verification,
+    /// Persistent operational, quota, or policy failure (such as
+    /// [`Error::RecoveryShareLimitReached`],
+    /// [`Error::RecoveryTombstoneLimitReached`],
+    /// [`Error::StorageLimitExceeded`], [`Error::HostStorageFull`],
+    /// [`Error::Forbidden`], or [`Error::NotSupported`]) that will not
+    /// self-heal on an automatic timed retry and requires caller or operator
+    /// intervention.
+    NonRetryable,
     /// Transient or operational failure (such as [`Error::Backend`],
-    /// [`Error::Conflict`], or [`Error::DirectoryIncomplete`]) that may
-    /// succeed on a subsequent flush attempt.
+    /// [`Error::Conflict`], [`Error::DirectoryIncomplete`], or
+    /// [`Error::RecoveryShareRateLimited`]) that may succeed on a subsequent
+    /// timed flush attempt.
     Retryable,
 }
 
@@ -148,8 +157,8 @@ pub struct ThreadFlushFailure {
 /// Preserves every [`FlushedBatch`] receipt that succeeded even when other
 /// threads fail, records results in deterministic sorted `(lane, thread_id)`
 /// order (sender batches in sorted `thread_id` order, then owner batches in
-/// sorted `thread_id` order), and separates [`Self::verification_errors`] from
-/// [`Self::retryable_errors`].
+/// sorted `thread_id` order), and separates [`Self::verification_errors`],
+/// [`Self::non_retryable_errors`], and [`Self::retryable_errors`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FlushReport {
     /// Every batch that was durably written, in deterministic sorted
@@ -158,7 +167,11 @@ pub struct FlushReport {
     /// Verification/trust failures, in deterministic sorted
     /// `(lane, thread_id)` order.
     pub verification_errors: Vec<ThreadFlushFailure>,
-    /// Retryable/operational failures, in deterministic sorted
+    /// Persistent non-retryable operational, quota, or policy failures, in
+    /// deterministic sorted `(lane, thread_id)` order. Callers must not treat
+    /// these as automatic timed retries.
+    pub non_retryable_errors: Vec<ThreadFlushFailure>,
+    /// Transient retryable failures, in deterministic sorted
     /// `(lane, thread_id)` order.
     pub retryable_errors: Vec<ThreadFlushFailure>,
 }
@@ -166,7 +179,9 @@ pub struct FlushReport {
 impl FlushReport {
     /// True if every attempted thread/lane flushed without error.
     pub fn is_ok(&self) -> bool {
-        self.verification_errors.is_empty() && self.retryable_errors.is_empty()
+        self.verification_errors.is_empty()
+            && self.non_retryable_errors.is_empty()
+            && self.retryable_errors.is_empty()
     }
 
     /// True if at least one verification/trust failure occurred.
@@ -174,20 +189,29 @@ impl FlushReport {
         !self.verification_errors.is_empty()
     }
 
-    /// True if at least one retryable/operational failure occurred.
+    /// True if at least one persistent non-retryable failure occurred.
+    pub fn has_non_retryable_errors(&self) -> bool {
+        !self.non_retryable_errors.is_empty()
+    }
+
+    /// True if at least one transient retryable failure occurred.
     pub fn has_retryable_errors(&self) -> bool {
         !self.retryable_errors.is_empty()
     }
 
     /// Collapses this report into a single [`Result`], deterministically
-    /// preferring the first verification error over any retryable error
-    /// regardless of thread ordering.
+    /// preferring the first verification error, then the first persistent
+    /// non-retryable error, then the first retryable error regardless of
+    /// thread ordering.
     ///
     /// Callers that need the completed [`FlushedBatch`] receipts alongside
     /// per-thread failures should inspect [`FlushReport`] directly via
     /// [`Labyrinth::flush_report`] or [`Labyrinth::flush_thread_report`].
     pub fn into_result(self) -> Result<Vec<FlushedBatch>> {
         if let Some(failure) = self.verification_errors.into_iter().next() {
+            return Err(failure.error);
+        }
+        if let Some(failure) = self.non_retryable_errors.into_iter().next() {
             return Err(failure.error);
         }
         if let Some(failure) = self.retryable_errors.into_iter().next() {
@@ -206,6 +230,7 @@ impl FlushReport {
         };
         match kind {
             FlushFailureKind::Verification => self.verification_errors.push(failure),
+            FlushFailureKind::NonRetryable => self.non_retryable_errors.push(failure),
             FlushFailureKind::Retryable => self.retryable_errors.push(failure),
         }
     }
@@ -244,20 +269,22 @@ fn classify_flush_error(error: &Error) -> FlushFailureKind {
         | Error::OtcInvalidFormat
         | Error::OtcCodeMismatch
         | Error::OtcAttemptsExhausted => FlushFailureKind::Verification,
-        Error::Conflict
-        | Error::PendingWrites
+        Error::PendingWrites
         | Error::Forbidden
+        | Error::RecoveryRekeyRequired
+        | Error::NotSupported(_)
+        | Error::RecoveryShareLimitReached
+        | Error::RecoveryTombstoneLimitReached
+        | Error::StorageLimitExceeded(_)
+        | Error::HostStorageFull(_) => FlushFailureKind::NonRetryable,
+        Error::Conflict
         | Error::Backend(_)
         | Error::DirectoryIncomplete { .. }
         | Error::NotFound(_)
         | Error::Rng
         | Error::EpochUnanchored { .. }
-        | Error::RecoveryRekeyRequired
-        | Error::NotSupported(_)
         | Error::RecoveryShareUnavailable
-        | Error::RecoveryShareRateLimited { .. }
-        | Error::StorageLimitExceeded(_)
-        | Error::HostStorageFull(_) => FlushFailureKind::Retryable,
+        | Error::RecoveryShareRateLimited { .. } => FlushFailureKind::Retryable,
     }
 }
 
@@ -1271,5 +1298,85 @@ impl Labyrinth {
             count,
             owner: true,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_flush_error_treats_persistent_quota_failures_as_non_retryable() {
+        for err in [
+            Error::RecoveryShareLimitReached,
+            Error::RecoveryTombstoneLimitReached,
+            Error::StorageLimitExceeded("account quota".into()),
+            Error::HostStorageFull("host full".into()),
+        ] {
+            assert_eq!(
+                classify_flush_error(&err),
+                FlushFailureKind::NonRetryable,
+                "expected {err:?} to be NonRetryable"
+            );
+        }
+        assert_eq!(
+            classify_flush_error(&Error::RecoveryShareRateLimited {
+                retry_after_secs: 30,
+            }),
+            FlushFailureKind::Retryable
+        );
+        assert_eq!(
+            classify_flush_error(&Error::Backend("transient".into())),
+            FlushFailureKind::Retryable
+        );
+        assert_eq!(
+            classify_flush_error(&Error::Unattested),
+            FlushFailureKind::Verification
+        );
+    }
+
+    #[test]
+    fn flush_report_separates_non_retryable_quota_errors_from_retryable_and_verification() {
+        let mut report = FlushReport::default();
+        report.record_failure(
+            "t-1-retry",
+            OutboxLane::Sender,
+            Error::Backend("outage".into()),
+        );
+        report.record_failure(
+            "t-2-share-quota",
+            OutboxLane::Sender,
+            Error::RecoveryShareLimitReached,
+        );
+        report.record_failure(
+            "t-3-tombstone-quota",
+            OutboxLane::Owner,
+            Error::RecoveryTombstoneLimitReached,
+        );
+
+        assert!(!report.is_ok());
+        assert!(!report.has_verification_errors());
+        assert!(report.has_non_retryable_errors());
+        assert!(report.has_retryable_errors());
+        assert_eq!(report.retryable_errors.len(), 1);
+        assert_eq!(report.non_retryable_errors.len(), 2);
+        assert_eq!(
+            report.non_retryable_errors[0].error,
+            Error::RecoveryShareLimitReached
+        );
+        assert_eq!(
+            report.non_retryable_errors[1].error,
+            Error::RecoveryTombstoneLimitReached
+        );
+        // Non-retryable quota error takes precedence over retryable error.
+        assert_eq!(
+            report.clone().into_result(),
+            Err(Error::RecoveryShareLimitReached)
+        );
+
+        // Verification error takes precedence over both non-retryable and retryable errors.
+        report.record_failure("t-4-trust", OutboxLane::Sender, Error::Unattested);
+        assert!(report.has_verification_errors());
+        assert_eq!(report.into_result(), Err(Error::Unattested));
     }
 }
