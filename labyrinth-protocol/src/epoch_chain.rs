@@ -3,13 +3,8 @@
 
 use std::cell::RefCell;
 
-use curve25519_dalek::{
-    edwards::EdwardsPoint,
-    montgomery::MontgomeryPoint,
-    scalar::{Scalar, clamp_integer},
-};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256, Sha512};
+use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq as _;
 use zeroize::Zeroize as _;
 
@@ -21,51 +16,15 @@ use crate::{
     },
     transcripts::{
         EPOCH_ATTEST_PREFIX, EPOCH_PREV_SIG_PREFIX, EPOCH_PROMOTE_SIG_PREFIX,
-        EPOCH_SELF_SIG_PREFIX, MEMBERS_HASH_DOMAIN, push_len_prefixed,
+        EPOCH_SELF_SIG_PREFIX, MEMBERS_HASH_DOMAIN, fmt_u64_stack, push_len_prefixed,
     },
 };
 
-/// Signal XEdDSA `hash_1` prefix: `2^256 - 1 - 1` little-endian = `0xFE || 0xFF^31`.
-const XEDDSA_HASH1_PREFIX: [u8; 32] = {
-    let mut b = [0xffu8; 32];
-    b[0] = 0xfe;
-    b
+pub use crate::xeddsa::{
+    xeddsa_public_from_secret, xeddsa_sign, xeddsa_sign_with_z, xeddsa_verify,
 };
-
-/// `2^255 - 19`, little-endian.
-const P_LE: [u8; 32] = {
-    let mut p = [0xffu8; 32];
-    p[0] = 0xed;
-    p[31] = 0x7f;
-    p
-};
-
-fn is_reduced_field(x: &[u8; 32]) -> bool {
-    for i in (0..32).rev() {
-        if x[i] != P_LE[i] {
-            return x[i] < P_LE[i];
-        }
-    }
-    false
-}
 
 const PK_CACHE_LEN: usize = 16;
-
-type XeddsaCacheEntry = ([u8; 32], EdwardsPoint, [u8; 32]);
-
-struct XeddsaPubCache {
-    entries: [Option<XeddsaCacheEntry>; PK_CACHE_LEN],
-    next: usize,
-}
-
-impl XeddsaPubCache {
-    const fn new() -> Self {
-        Self {
-            entries: [None; PK_CACHE_LEN],
-            next: 0,
-        }
-    }
-}
 
 struct Ed25519PubCache {
     entries: [Option<([u8; 32], ed25519_dalek::VerifyingKey)>; PK_CACHE_LEN],
@@ -82,138 +41,7 @@ impl Ed25519PubCache {
 }
 
 std::thread_local! {
-    static XEDDSA_PUB_CACHE: RefCell<XeddsaPubCache> = const { RefCell::new(XeddsaPubCache::new()) };
     static ED25519_PUB_CACHE: RefCell<Ed25519PubCache> = const { RefCell::new(Ed25519PubCache::new()) };
-}
-
-fn decode_xeddsa_pub(u: &[u8; XEDDSA_PUBKEY_LEN]) -> Result<(EdwardsPoint, [u8; 32])> {
-    if !is_reduced_field(u) {
-        return Err(ProtocolError::BadPublicKey("XEdDSA u >= p"));
-    }
-    if let Some(hit) = XEDDSA_PUB_CACHE.with(|c| {
-        let cache = c.borrow();
-        cache
-            .entries
-            .iter()
-            .flatten()
-            .find(|(k, _, _)| k == u)
-            .map(|(_, pt, bytes)| (*pt, *bytes))
-    }) {
-        return Ok(hit);
-    }
-    let a_point = MontgomeryPoint(*u)
-        .to_edwards(0)
-        .ok_or(ProtocolError::BadPublicKey("XEdDSA point not on curve"))?;
-    if a_point.is_small_order() {
-        return Err(ProtocolError::BadPublicKey("XEdDSA small-order key"));
-    }
-    let a_bytes = a_point.compress().to_bytes();
-    XEDDSA_PUB_CACHE.with(|c| {
-        let mut cache = c.borrow_mut();
-        let idx = cache.next;
-        cache.entries[idx] = Some((*u, a_point, a_bytes));
-        cache.next = (idx + 1) % PK_CACHE_LEN;
-    });
-    Ok((a_point, a_bytes))
-}
-
-/// Verify an XEdDSA signature under a 32-byte X25519 Montgomery public key `u`.
-///
-/// Enforces canonical field element `u < p`, non-small-order Edwards point, and
-/// canonical scalar `s < q`.
-pub fn xeddsa_verify(
-    u: &[u8; XEDDSA_PUBKEY_LEN],
-    msg: &[u8],
-    sig: &[u8; XEDDSA_SIG_LEN],
-) -> Result<()> {
-    let r_bytes: &[u8; 32] = sig[..32].try_into().expect("32-byte R");
-    let s_bytes: [u8; 32] = sig[32..].try_into().expect("32-byte s");
-
-    if !is_reduced_field(u) {
-        return Err(ProtocolError::BadPublicKey("XEdDSA u >= p"));
-    }
-    if s_bytes[31] & 0xe0 != 0 {
-        return Err(ProtocolError::BadEpochSignature("XEdDSA s >= 2^253"));
-    }
-    let s = Option::<Scalar>::from(Scalar::from_canonical_bytes(s_bytes))
-        .ok_or(ProtocolError::BadEpochSignature("XEdDSA non-canonical s"))?;
-    let (a_point, a_bytes) = decode_xeddsa_pub(u)?;
-
-    let mut h_hasher = Sha512::new();
-    h_hasher.update(r_bytes);
-    h_hasher.update(a_bytes);
-    h_hasher.update(msg);
-    let wide: [u8; 64] = h_hasher.finalize().into();
-    let h = Scalar::from_bytes_mod_order_wide(&wide);
-
-    let r_check = EdwardsPoint::vartime_double_scalar_mul_basepoint(&-h, &a_point, &s);
-    if bool::from(r_check.compress().as_bytes().ct_eq(r_bytes)) {
-        Ok(())
-    } else {
-        Err(ProtocolError::BadEpochSignature(
-            "XEdDSA verification failed",
-        ))
-    }
-}
-
-/// Derive the 32-byte X25519 Montgomery public key `u` corresponding to an XEdDSA private scalar.
-pub fn xeddsa_public_from_secret(sk: &[u8; 32]) -> [u8; XEDDSA_PUBKEY_LEN] {
-    let mut clamped = clamp_integer(*sk);
-    let mut a = Scalar::from_bytes_mod_order(clamped);
-    clamped.zeroize();
-    let u = EdwardsPoint::mul_base(&a).to_montgomery().to_bytes();
-    a.zeroize();
-    u
-}
-
-/// Sign `msg` with XEdDSA (Signal XEdDSA rev. 1) using caller-supplied 64-byte randomness `z`.
-pub fn xeddsa_sign_with_z(sk: &[u8; 32], msg: &[u8], z: &[u8; 64]) -> [u8; XEDDSA_SIG_LEN] {
-    let mut clamped = clamp_integer(*sk);
-    let mut a = Scalar::from_bytes_mod_order(clamped);
-    clamped.zeroize();
-    let e = EdwardsPoint::mul_base(&a);
-    let mut a_bytes = e.compress().to_bytes();
-    if (a_bytes[31] >> 7) == 1 {
-        a = -a;
-        a_bytes[31] &= 0x7f;
-    }
-
-    let mut h1 = Sha512::new();
-    h1.update(XEDDSA_HASH1_PREFIX);
-    h1.update(a.as_bytes());
-    h1.update(msg);
-    h1.update(z);
-    let mut wide: [u8; 64] = h1.finalize().into();
-    let mut r = Scalar::from_bytes_mod_order_wide(&wide);
-    wide.zeroize();
-
-    let r_bytes = EdwardsPoint::mul_base(&r).compress().to_bytes();
-    let mut h_hasher = Sha512::new();
-    h_hasher.update(r_bytes);
-    h_hasher.update(a_bytes);
-    h_hasher.update(msg);
-    let mut h_wide: [u8; 64] = h_hasher.finalize().into();
-    let h = Scalar::from_bytes_mod_order_wide(&h_wide);
-    h_wide.zeroize();
-
-    let mut s = r + h * a;
-    r.zeroize();
-    a.zeroize();
-
-    let mut sig = [0u8; XEDDSA_SIG_LEN];
-    sig[..32].copy_from_slice(&r_bytes);
-    sig[32..].copy_from_slice(s.as_bytes());
-    s.zeroize();
-    sig
-}
-
-/// Sign `msg` with XEdDSA using 64 fresh CSPRNG bytes.
-pub fn xeddsa_sign(sk: &[u8; 32], msg: &[u8]) -> Result<[u8; XEDDSA_SIG_LEN]> {
-    let mut z = [0u8; 64];
-    getrandom::fill(&mut z).map_err(|_| ProtocolError::RngFailure)?;
-    let sig = xeddsa_sign_with_z(sk, msg, &z);
-    z.zeroize();
-    Ok(sig)
 }
 
 /// Canonical `PARTRIDGE-PROMOTE-V1:` byte transcript binding
@@ -512,21 +340,6 @@ fn hash_hex(h: &mut Sha256, bytes: &[u8]) {
         }
         h.update(&buf[..chunk.len() * 2]);
     }
-}
-
-#[inline]
-fn fmt_u64_stack(mut n: u64, buf: &mut [u8; 20]) -> &[u8] {
-    if n == 0 {
-        buf[19] = b'0';
-        return &buf[19..];
-    }
-    let mut pos = 20;
-    while n > 0 {
-        pos -= 1;
-        buf[pos] = b'0' + (n % 10) as u8;
-        n /= 10;
-    }
-    &buf[pos..]
 }
 
 /// Compute `epochHead` (`SPEC §5.3` + `Gate 2`/`Gate 3` `membersHash` binding).
