@@ -319,6 +319,8 @@ jobs:
 
   docker-validate:
     name: Validate ${{ matrix.service }} Docker image
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
