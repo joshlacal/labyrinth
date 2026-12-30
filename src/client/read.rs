@@ -237,6 +237,11 @@ pub(super) struct ReadDirectoryCache {
     /// rotated device key can fall back to live `directory` once if online.
     leaves_from_archive: HashSet<String>,
     keys_from_archive: HashSet<String>,
+    /// Tracks DIDs whose `transport_keys` entry was synthesized from `archived`
+    /// and has not yet been replaced by a live `device_transport_keys` fetch.
+    keys_archived_only: HashSet<String>,
+    /// Own `EpochPublic` records cached by epoch sequence for this read pass.
+    own_epochs: HashMap<u64, crate::mailbox::EpochPublic>,
 }
 
 impl ReadDirectoryCache {
@@ -310,6 +315,7 @@ impl ReadDirectoryCache {
             if !archived_for_did.is_empty() {
                 self.transport_keys.insert(did.to_owned(), archived_for_did);
                 self.keys_from_archive.insert(did.to_owned());
+                self.keys_archived_only.insert(did.to_owned());
             } else {
                 let fetched = directory.device_transport_keys(did).await?;
                 self.transport_keys.insert(did.to_owned(), fetched);
@@ -335,7 +341,125 @@ impl ReadDirectoryCache {
             && let Ok(live_keys) = directory.device_transport_keys(did).await
         {
             self.transport_keys.insert(did.to_owned(), live_keys);
+            self.keys_archived_only.remove(did);
         }
+    }
+
+    /// Evaluates [`keys_valid_for`] against cached `transport_keys` (and
+    /// cached `leaves` when `with_leaves` is true), preserving the exact
+    /// `[CB-18]`/`[CB-27]`/`[CB-38]` filtering rules of `Labyrinth::transport_keys`.
+    fn eval_transport_keys(&self, did: &str, with_leaves: bool, at: VouchAt) -> Vec<[u8; 32]> {
+        let keys = self.transport_keys.get(did).map_or(&[][..], Vec::as_slice);
+        let leaves = if with_leaves {
+            self.leaves.get(did).and_then(|v| v.as_deref())
+        } else {
+            None
+        };
+        match (with_leaves, at) {
+            (true, VouchAt::Server(o)) => keys_valid_for(keys, leaves, VouchAt::Server(o)),
+            (true, VouchAt::Current) => keys_valid_for(keys, leaves, VouchAt::Current),
+            (true, VouchAt::SenderClaim(claim_ms)) => {
+                let filtered: Vec<_> = match leaves {
+                    Some(l) => keys
+                        .iter()
+                        .filter(|k| {
+                            l.iter()
+                                .any(|m| m.key == k.key && m.removed_chat_seq.is_none())
+                        })
+                        .cloned()
+                        .collect(),
+                    None => keys.to_vec(),
+                };
+                keys_valid_for(&filtered, None, VouchAt::SenderClaim(claim_ms))
+            }
+            (false, VouchAt::Server(mut o)) => {
+                if self.keys_archived_only.contains(did)
+                    && let Some(seq) = o.chat_seq
+                {
+                    return keys
+                        .iter()
+                        .filter(|k| {
+                            self.archived.iter().any(|b| {
+                                b.account_did == did
+                                    && b.signing_public_key == k.key
+                                    && b.active_at(seq)
+                            })
+                        })
+                        .map(|k| k.key)
+                        .collect();
+                }
+                o.chat_seq = None;
+                keys_valid_for(keys, None, VouchAt::Server(o))
+            }
+            (false, VouchAt::Current) if self.keys_archived_only.contains(did) => keys
+                .iter()
+                .filter(|k| {
+                    self.archived.iter().any(|b| {
+                        b.account_did == did
+                            && b.signing_public_key == k.key
+                            && b.removed_seq.is_none()
+                    })
+                })
+                .map(|k| k.key)
+                .collect(),
+            (false, other) => keys_valid_for(keys, None, other),
+        }
+    }
+
+    /// Returns whether `key` is a valid transport key for `did` at `at` using
+    /// cached `device_transport_keys` (and `member_device_keys` when
+    /// `check_thread_leaves` is true), falling back to a single
+    /// [`try_refresh_live`](Self::try_refresh_live) when archived bindings miss
+    /// a newly rotated device key.
+    async fn has_valid_transport_key(
+        &mut self,
+        directory: &dyn crate::store::MailboxDirectory,
+        thread_id: &str,
+        did: &str,
+        check_thread_leaves: bool,
+        at: VouchAt,
+        key: &[u8; 32],
+    ) -> Result<bool> {
+        let _ = self.device_keys(directory, did).await?;
+        if check_thread_leaves {
+            let _ = self.member_leaves(directory, thread_id, did).await?;
+        }
+        if self
+            .eval_transport_keys(did, check_thread_leaves, at)
+            .contains(key)
+        {
+            return Ok(true);
+        }
+        if self.has_archived_for(did) {
+            let explicitly_removed = check_thread_leaves
+                && self.archived.iter().any(|b| {
+                    b.account_did == did
+                        && b.signing_public_key == *key
+                        && match at {
+                            VouchAt::Server(ServerOrder {
+                                chat_seq: Some(seq),
+                                ..
+                            }) => !b.active_at(seq),
+                            VouchAt::Current => b.removed_seq.is_some(),
+                            _ => false,
+                        }
+                });
+            if !explicitly_removed {
+                self.try_refresh_live(directory, thread_id, did).await;
+                return Ok(self
+                    .eval_transport_keys(did, check_thread_leaves, at)
+                    .contains(key));
+            }
+        }
+        Ok(false)
+    }
+
+    fn own_epoch_public(&self, seq: u64) -> Option<&crate::mailbox::EpochPublic> {
+        self.own_epochs.get(&seq)
+    }
+
+    fn insert_own_epoch_public(&mut self, seq: u64, public: crate::mailbox::EpochPublic) {
+        self.own_epochs.insert(seq, public);
     }
 }
 
@@ -847,226 +971,246 @@ impl Labyrinth {
         dir_cache: &mut ReadDirectoryCache,
         roster_membership: &mut HashMap<String, bool>,
     ) -> Result<()> {
-        batches.sort_by_key(|b| b.order.map(|o| o.labyrinth_seq));
-        let mut leaves_tracked = false;
-        if !batches.is_empty() {
-            match dir_cache
-                .member_leaves(self.b.directory.as_ref(), thread_id, &self.did)
-                .await?
-            {
-                Some(own_leaves) => {
-                    leaves_tracked = true;
-                    roster_membership.insert(self.did.clone(), !own_leaves.is_empty());
-                }
-                None if receipts_required => {
-                    return Err(Error::DirectoryIncomplete {
-                        pds_present: true,
-                        ds_present: false,
-                    });
-                }
-                None => {}
-            }
-        }
-        let mut mek_lookups = MekLookups::default();
-        for b in batches {
-            if leaves_tracked {
-                let is_member = if let Some(is_member) = roster_membership.get(&b.author) {
-                    *is_member
-                } else {
-                    let is_member = dir_cache
-                        .member_leaves(self.b.directory.as_ref(), thread_id, &b.author)
-                        .await?
-                        .is_some_and(|leaves| !leaves.is_empty());
-                    roster_membership.insert(b.author.clone(), is_member);
-                    is_member
-                };
-                if !is_member {
-                    let b_author = b.author.clone();
-                    push_quarantine(
-                        &mut h.quarantined,
-                        b_author.clone(),
-                        QuarantineReason::NonParticipant,
-                        "batch author is not a conversation participant",
-                    );
-                    if !receipts_required
-                        && b.thread_id == thread_id
-                        && let Ok(items) = b.into_entries()
-                    {
-                        for entry in items {
-                            if let BatchEntry::Sealed(s) = entry
-                                && keep(&s.message_id, s.timestamp)
-                            {
-                                h.undecryptable.push(Undecryptable {
-                                    message_id: s.message_id,
-                                    timestamp: s.timestamp,
-                                    sender: Some(b_author.clone()),
-                                    error: Error::BadPublicKey,
-                                });
-                            }
-                        }
+        let mut meks_dirty = false;
+        let res: Result<()> = async {
+            batches.sort_by_key(|b| b.order.map(|o| o.labyrinth_seq));
+            let mut leaves_tracked = false;
+            if !batches.is_empty() {
+                match dir_cache
+                    .member_leaves(self.b.directory.as_ref(), thread_id, &self.did)
+                    .await?
+                {
+                    Some(own_leaves) => {
+                        leaves_tracked = true;
+                        roster_membership.insert(self.did.clone(), !own_leaves.is_empty());
                     }
-                    continue;
+                    None if receipts_required => {
+                        return Err(Error::DirectoryIncomplete {
+                            pds_present: true,
+                            ds_present: false,
+                        });
+                    }
+                    None => {}
                 }
             }
-            let b_author = b.author.clone();
-            let b_rkey = b.rkey.clone();
-            let b_order = b.order;
-            let author = Some(b_author.clone());
-            let items = if b.thread_id == thread_id {
-                b.into_entries()
-            } else {
-                Err(Error::Malformed("batch filed under another thread"))
-            };
-            let items = match items {
-                Ok(items) => items,
-                Err(error) => {
-                    push_quarantine(
-                        &mut h.quarantined,
-                        b_author,
-                        QuarantineReason::MalformedRecord,
-                        error.to_string(),
-                    );
-                    h.undecryptable.push(Undecryptable {
-                        message_id: format!("batch:{b_rkey}"),
-                        timestamp: 0,
-                        sender: author,
-                        error,
-                    });
-                    continue;
-                }
-            };
-            for entry in items {
-                let entry_id = match &entry {
-                    BatchEntry::Sealed(s) => s.message_id.as_str(),
-                    BatchEntry::Redacted { message_id, .. } => message_id.as_str(),
-                };
-                if keep_id.is_some_and(|pred| !pred(entry_id)) {
-                    continue;
-                }
-                if matches!(&entry, BatchEntry::Sealed(s) if !keep(&s.message_id, s.timestamp)) {
-                    continue;
-                }
-                let s = match entry {
-                    BatchEntry::Sealed(s) => s,
-                    BatchEntry::Redacted {
-                        message_id,
-                        timestamp,
-                        redaction,
-                    } => {
-                        if self
-                            .verify_redaction(thread_id, &b_author, &message_id, &redaction)
-                            .await
+            let mut mek_lookups = MekLookups::default();
+            for b in batches {
+                if leaves_tracked {
+                    let is_member = if let Some(is_member) = roster_membership.get(&b.author) {
+                        *is_member
+                    } else {
+                        let is_member = dir_cache
+                            .member_leaves(self.b.directory.as_ref(), thread_id, &b.author)
+                            .await?
+                            .is_some_and(|leaves| !leaves.is_empty());
+                        roster_membership.insert(b.author.clone(), is_member);
+                        is_member
+                    };
+                    if !is_member {
+                        let b_author = b.author.clone();
+                        push_quarantine(
+                            &mut h.quarantined,
+                            b_author.clone(),
+                            QuarantineReason::NonParticipant,
+                            "batch author is not a conversation participant",
+                        );
+                        if !receipts_required
+                            && b.thread_id == thread_id
+                            && let Ok(items) = b.into_entries()
                         {
-                            h.redacted.push(RedactedMessage {
-                                message_id,
-                                timestamp,
-                                sender: b_author.clone(),
-                            });
-                        } else {
-                            push_quarantine(
-                                &mut h.quarantined,
-                                b_author.clone(),
-                                QuarantineReason::InvalidRedaction,
-                                format!("unverifiable redaction on {message_id}"),
-                            );
-                            h.undecryptable.push(Undecryptable {
-                                message_id,
-                                timestamp,
-                                sender: author.clone(),
-                                error: Error::BadSignature,
-                            });
+                            for entry in items {
+                                if let BatchEntry::Sealed(s) = entry
+                                    && keep(&s.message_id, s.timestamp)
+                                {
+                                    h.undecryptable.push(Undecryptable {
+                                        message_id: s.message_id,
+                                        timestamp: s.timestamp,
+                                        sender: Some(b_author.clone()),
+                                        error: Error::BadPublicKey,
+                                    });
+                                }
+                            }
                         }
                         continue;
                     }
-                };
-                if s.timestamp > i64::MAX as u64 {
-                    push_quarantine(
-                        &mut h.quarantined,
-                        b_author.clone(),
-                        QuarantineReason::TimestampOutOfRange,
-                        format!("timestamp {} exceeds i64::MAX", s.timestamp),
-                    );
-                    h.undecryptable.push(Undecryptable {
-                        message_id: s.message_id.clone(),
-                        timestamp: s.timestamp,
-                        sender: author.clone(),
-                        error: Error::Malformed("timestamp exceeds i64::MAX"),
-                    });
-                    continue;
                 }
-                let at = VouchAt::of(b_order, s.timestamp);
-                match self
-                    .open_sealed_bounded(
-                        thread_id,
-                        &b_author,
-                        &s,
-                        at,
-                        receipts_required,
-                        dir_cache,
-                        &mut mek_lookups,
-                        &mut h.quarantined,
-                    )
-                    .await
-                {
-                    Ok(opened) => match opened {
-                        OpenedSealed::Plain(frame) => {
-                            h.messages.push(LoadedMessage {
-                                thread_id: thread_id.to_owned(),
-                                message_id: s.message_id.clone(),
-                                timestamp: s.timestamp,
-                                sender: Some(b_author.clone()),
-                                frame,
-                                archived_receipt: None,
-                                frame_nonce: None,
-                                mls_binding: None,
-                                source: MessageSource::Sender,
-                                conflict: false,
-                            });
-                        }
-                        OpenedSealed::Committed {
-                            frame,
-                            receipt,
-                            frame_nonce,
-                            mls_binding,
-                            sender,
+                let b_author = b.author.clone();
+                let b_rkey = b.rkey.clone();
+                let b_order = b.order;
+                let author = Some(b_author.clone());
+                let items = if b.thread_id == thread_id {
+                    b.into_entries()
+                } else {
+                    Err(Error::Malformed("batch filed under another thread"))
+                };
+                let items = match items {
+                    Ok(items) => items,
+                    Err(error) => {
+                        push_quarantine(
+                            &mut h.quarantined,
+                            b_author,
+                            QuarantineReason::MalformedRecord,
+                            error.to_string(),
+                        );
+                        h.undecryptable.push(Undecryptable {
+                            message_id: format!("batch:{b_rkey}"),
+                            timestamp: 0,
+                            sender: author,
+                            error,
+                        });
+                        continue;
+                    }
+                };
+                for entry in items {
+                    let entry_id = match &entry {
+                        BatchEntry::Sealed(s) => s.message_id.as_str(),
+                        BatchEntry::Redacted { message_id, .. } => message_id.as_str(),
+                    };
+                    if keep_id.is_some_and(|pred| !pred(entry_id)) {
+                        continue;
+                    }
+                    if matches!(&entry, BatchEntry::Sealed(s) if !keep(&s.message_id, s.timestamp))
+                    {
+                        continue;
+                    }
+                    let s = match entry {
+                        BatchEntry::Sealed(s) => s,
+                        BatchEntry::Redacted {
+                            message_id,
+                            timestamp,
+                            redaction,
                         } => {
-                            let source = if sender == b_author {
-                                MessageSource::Sender
+                            if self
+                                .verify_redaction(
+                                    thread_id,
+                                    &b_author,
+                                    &message_id,
+                                    &redaction,
+                                    dir_cache,
+                                )
+                                .await
+                            {
+                                h.redacted.push(RedactedMessage {
+                                    message_id,
+                                    timestamp,
+                                    sender: b_author.clone(),
+                                });
                             } else {
-                                MessageSource::Witness
-                            };
-                            h.messages.push(LoadedMessage {
-                                thread_id: thread_id.to_owned(),
-                                message_id: s.message_id.clone(),
-                                timestamp: s.timestamp,
-                                sender: Some(sender),
+                                push_quarantine(
+                                    &mut h.quarantined,
+                                    b_author.clone(),
+                                    QuarantineReason::InvalidRedaction,
+                                    format!("unverifiable redaction on {message_id}"),
+                                );
+                                h.undecryptable.push(Undecryptable {
+                                    message_id,
+                                    timestamp,
+                                    sender: author.clone(),
+                                    error: Error::BadSignature,
+                                });
+                            }
+                            continue;
+                        }
+                    };
+                    if s.timestamp > i64::MAX as u64 {
+                        push_quarantine(
+                            &mut h.quarantined,
+                            b_author.clone(),
+                            QuarantineReason::TimestampOutOfRange,
+                            format!("timestamp {} exceeds i64::MAX", s.timestamp),
+                        );
+                        h.undecryptable.push(Undecryptable {
+                            message_id: s.message_id.clone(),
+                            timestamp: s.timestamp,
+                            sender: author.clone(),
+                            error: Error::Malformed("timestamp exceeds i64::MAX"),
+                        });
+                        continue;
+                    }
+                    let at = VouchAt::of(b_order, s.timestamp);
+                    match self
+                        .open_sealed_bounded(
+                            thread_id,
+                            &b_author,
+                            &s,
+                            at,
+                            receipts_required,
+                            dir_cache,
+                            &mut mek_lookups,
+                            &mut h.quarantined,
+                            &mut meks_dirty,
+                        )
+                        .await
+                    {
+                        Ok(opened) => match opened {
+                            OpenedSealed::Plain(frame) => {
+                                h.messages.push(LoadedMessage {
+                                    thread_id: thread_id.to_owned(),
+                                    message_id: s.message_id.clone(),
+                                    timestamp: s.timestamp,
+                                    sender: Some(b_author.clone()),
+                                    frame,
+                                    archived_receipt: None,
+                                    frame_nonce: None,
+                                    mls_binding: None,
+                                    source: MessageSource::Sender,
+                                    conflict: false,
+                                });
+                            }
+                            OpenedSealed::Committed {
                                 frame,
-                                archived_receipt: Some(receipt),
-                                frame_nonce: Some(frame_nonce),
+                                receipt,
+                                frame_nonce,
                                 mls_binding,
-                                source,
-                                conflict: false,
-                            });
-                        }
-                        OpenedSealed::ControlMarker(marker) => {
-                            h.control_markers.push(LoadedControlMarker {
-                                thread_id: thread_id.to_owned(),
-                                message_id: s.message_id.clone(),
-                                timestamp: s.timestamp,
-                                marker: *marker,
-                                archived_by: Some(b_author.clone()),
-                                source: MessageSource::Sender,
-                            });
-                        }
-                    },
-                    Err(error) => h.undecryptable.push(Undecryptable {
-                        message_id: s.message_id.clone(),
-                        timestamp: s.timestamp,
-                        sender: author.clone(),
-                        error,
-                    }),
+                                sender,
+                            } => {
+                                let source = if sender == b_author {
+                                    MessageSource::Sender
+                                } else {
+                                    MessageSource::Witness
+                                };
+                                h.messages.push(LoadedMessage {
+                                    thread_id: thread_id.to_owned(),
+                                    message_id: s.message_id.clone(),
+                                    timestamp: s.timestamp,
+                                    sender: Some(sender),
+                                    frame,
+                                    archived_receipt: Some(receipt),
+                                    frame_nonce: Some(frame_nonce),
+                                    mls_binding,
+                                    source,
+                                    conflict: false,
+                                });
+                            }
+                            OpenedSealed::ControlMarker(marker) => {
+                                h.control_markers.push(LoadedControlMarker {
+                                    thread_id: thread_id.to_owned(),
+                                    message_id: s.message_id.clone(),
+                                    timestamp: s.timestamp,
+                                    marker: *marker,
+                                    archived_by: Some(b_author.clone()),
+                                    source: MessageSource::Sender,
+                                });
+                            }
+                        },
+                        Err(error) => h.undecryptable.push(Undecryptable {
+                            message_id: s.message_id.clone(),
+                            timestamp: s.timestamp,
+                            sender: author.clone(),
+                            error,
+                        }),
+                    }
                 }
             }
+            Ok(())
+        }
+        .await;
+        if meks_dirty {
+            let checkpoint = self.checkpoint_state();
+            res?;
+            checkpoint?;
+        } else {
+            res?;
         }
         Ok(())
     }
@@ -1080,10 +1224,11 @@ impl Labyrinth {
         author: &str,
         message_id: &str,
         redaction: &StoredRedaction,
+        dir_cache: &mut ReadDirectoryCache,
     ) -> bool {
         match redaction {
             StoredRedaction::Author(r) => {
-                self.redaction_by_author(thread_id, author, message_id, r)
+                self.redaction_by_author(thread_id, author, message_id, r, dir_cache)
                     .await
             }
             StoredRedaction::Unsigned { .. } => false,
@@ -1098,6 +1243,7 @@ impl Labyrinth {
         author: &str,
         message_id: &str,
         r: &crate::deletion::Redaction,
+        dir_cache: &mut ReadDirectoryCache,
     ) -> bool {
         if r.verify(author, thread_id, message_id).is_err() {
             return false;
@@ -1110,9 +1256,17 @@ impl Labyrinth {
         if self.has_archived_member_key(Some(thread_id), author, &r.transport_public_key, at) {
             return true;
         }
-        self.transport_keys(author, None, at)
+        dir_cache
+            .has_valid_transport_key(
+                self.b.directory.as_ref(),
+                thread_id,
+                author,
+                false,
+                at,
+                &r.transport_public_key,
+            )
             .await
-            .is_ok_and(|k| k.contains(&r.transport_public_key))
+            .unwrap_or(false)
     }
 
     fn has_archived_member_key(
@@ -1451,6 +1605,7 @@ impl Labyrinth {
         dir_cache: &mut ReadDirectoryCache,
         mek_lookups: &mut MekLookups,
         quarantined: &mut Vec<AuthorQuarantine>,
+        meks_dirty: &mut bool,
     ) -> Result<OpenedSealed> {
         if let Some(archived) = &s.sequencer_receipt {
             self.verify_and_remember_receipt(thread_id, &archived.signed)
@@ -1480,8 +1635,10 @@ impl Labyrinth {
                     &s.mek_id,
                     issued_ms,
                     Some(receipt_order),
+                    dir_cache,
                     mek_lookups,
                     quarantined,
+                    meks_dirty,
                 )
                 .await?;
             let expected_space_uri = self.b.threads.thread_space_uri(thread_id);
@@ -1549,8 +1706,10 @@ impl Labyrinth {
                     &s.mek_id,
                     s.timestamp,
                     Some(receipt_order),
+                    dir_cache,
                     mek_lookups,
                     quarantined,
+                    meks_dirty,
                 )
                 .await?;
             let SenderContent::ControlMarker(marker) = open_sender_content(s, thread_id, &mek)?
@@ -1569,7 +1728,19 @@ impl Labyrinth {
             return Ok(OpenedSealed::ControlMarker(marker));
         }
 
-        verify_sender_device(s, &self.transport_keys(author, Some(thread_id), at).await?)?;
+        if !dir_cache
+            .has_valid_transport_key(
+                self.b.directory.as_ref(),
+                thread_id,
+                author,
+                true,
+                at,
+                &s.sender_transport_pub,
+            )
+            .await?
+        {
+            return Err(Error::BadPublicKey);
+        }
         let mek = self
             .mek_for_bounded(
                 thread_id,
@@ -1577,8 +1748,10 @@ impl Labyrinth {
                 &s.mek_id,
                 s.timestamp,
                 None,
+                dir_cache,
                 mek_lookups,
                 quarantined,
+                meks_dirty,
             )
             .await?;
         match open_sender_content(s, thread_id, &mek)? {
@@ -1708,8 +1881,10 @@ impl Labyrinth {
         mek_id: &[u8; 12],
         claim_ms: u64,
         receipt_order: Option<ServerOrder>,
+        dir_cache: &mut ReadDirectoryCache,
         mek_lookups: &mut MekLookups,
         quarantined: &mut Vec<AuthorQuarantine>,
+        meks_dirty: &mut bool,
     ) -> Result<Mek> {
         if let Some(m) = self
             .meks
@@ -1751,13 +1926,13 @@ impl Labyrinth {
             {
                 candidate_seen = true;
                 let at = VouchAt::of(c.order.or(receipt_order), claim_ms);
-                match self.open_mek_record(thread_id, &c, at).await {
+                match self.open_mek_record(thread_id, &c, at, dir_cache).await {
                     Ok(m) => {
                         self.meks
                             .entry(thread_id.to_owned())
                             .or_default()
                             .push(m.clone());
-                        self.checkpoint_state()?;
+                        *meks_dirty = true;
                         return Ok(m);
                     }
                     Err(e) => {
@@ -1775,13 +1950,13 @@ impl Labyrinth {
             for c in candidates {
                 candidate_seen = true;
                 let at = VouchAt::of(c.order.or(receipt_order), claim_ms);
-                match self.open_mek_record(thread_id, &c, at).await {
+                match self.open_mek_record(thread_id, &c, at, dir_cache).await {
                     Ok(m) => {
                         self.meks
                             .entry(thread_id.to_owned())
                             .or_default()
                             .push(m.clone());
-                        self.checkpoint_state()?;
+                        *meks_dirty = true;
                         return Ok(m);
                     }
                     Err(e) => {
@@ -1800,13 +1975,13 @@ impl Labyrinth {
             for c in candidates {
                 candidate_seen = true;
                 let at = VouchAt::of(c.order.or(receipt_order), claim_ms);
-                match self.open_mek_record(thread_id, &c, at).await {
+                match self.open_mek_record(thread_id, &c, at, dir_cache).await {
                     Ok(m) => {
                         self.meks
                             .entry(thread_id.to_owned())
                             .or_default()
                             .push(m.clone());
-                        self.checkpoint_state()?;
+                        *meks_dirty = true;
                         return Ok(m);
                     }
                     Err(e) => {
@@ -1852,6 +2027,7 @@ impl Labyrinth {
         thread_id: &str,
         c: &Stored<MekDistribution>,
         at: VouchAt,
+        dir_cache: &mut ReadDirectoryCache,
     ) -> Result<Mek> {
         let (rec, sender_epoch) = c.value.to_record()?;
         if rec.thread_id != thread_id {
@@ -1873,16 +2049,32 @@ impl Labyrinth {
                     did,
                     &epoch.attestation.transport_public_key,
                     at,
-                ) {
-                    self.check_attested(did, epoch, at).await?;
+                ) && !dir_cache
+                    .has_valid_transport_key(
+                        self.b.directory.as_ref(),
+                        thread_id,
+                        did,
+                        false,
+                        at,
+                        &epoch.attestation.transport_public_key,
+                    )
+                    .await?
+                {
+                    return Err(Error::Unattested);
                 }
             }
             (MekSender::Transport { transport_pub, .. }, _) => {
                 if !self.has_archived_member_key(Some(thread_id), &c.author, transport_pub, at)
-                    && !self
-                        .transport_keys(&c.author, Some(thread_id), at)
+                    && !dir_cache
+                        .has_valid_transport_key(
+                            self.b.directory.as_ref(),
+                            thread_id,
+                            &c.author,
+                            true,
+                            at,
+                            transport_pub,
+                        )
                         .await?
-                        .contains(transport_pub)
                 {
                     return Err(Error::Unattested);
                 }
@@ -1897,7 +2089,17 @@ impl Labyrinth {
             .recipient_epoch_head;
         let seq = self.seq_for_head(&head).await?;
         let (_, keys) = self.my_keys(seq).await?;
-        let my_public = self.epoch_record(seq).await?.1.public;
+        let my_public = if seq == self.latest
+            && let Some(public) = self.own_latest.as_ref().filter(|p| p.seq == seq)
+        {
+            public.clone()
+        } else if let Some(public) = dir_cache.own_epoch_public(seq) {
+            public.clone()
+        } else {
+            let public = self.epoch_record(seq).await?.1.public;
+            dir_cache.insert_own_epoch_public(seq, public.clone());
+            public
+        };
         mek::open(&rec, &self.did, &my_public, &keys, sender_epoch.as_ref())
     }
 
