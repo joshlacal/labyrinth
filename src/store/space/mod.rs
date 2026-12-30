@@ -704,6 +704,18 @@ pub fn map_space_error(e: SpaceError) -> Error {
             e.message
                 .unwrap_or_else(|| "space response exceeds limit".to_owned()),
         ),
+        Some("StorageLimitExceeded") => Error::StorageLimitExceeded(
+            e.message
+                .unwrap_or_else(|| "account storage limit exceeded".to_owned()),
+        ),
+        Some("HostStorageFull") => Error::HostStorageFull(
+            e.message
+                .unwrap_or_else(|| "space host storage full".to_owned()),
+        ),
+        _ if e.status == 507 => Error::HostStorageFull(
+            e.message
+                .unwrap_or_else(|| "space host storage full".to_owned()),
+        ),
         Some("RecordAlreadyExists" | "InvalidSwap" | "ConcurrentWrite") => Error::Conflict,
         _ if e.status == 409 => Error::Conflict,
         Some("RecordNotFound" | "BlobNotFound") if is_not_found_status => Error::NotFound("record"),
@@ -2310,6 +2322,53 @@ mod bounded_tests {
             );
             assert_eq!(map_space_error(missing()), Error::NotFound("space"));
         }
+    }
+
+    #[test]
+    fn map_space_error_maps_storage_quota_errors_to_typed_variants() {
+        let account_full = SpaceError::named(
+            400,
+            "StorageLimitExceeded",
+            "this account stores 100 bytes and may store 100; delete records to make room",
+        );
+        assert_eq!(
+            map_space_error(account_full.clone()),
+            Error::StorageLimitExceeded(
+                "this account stores 100 bytes and may store 100; delete records to make room"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            map_member_repo_space_error(account_full),
+            Error::StorageLimitExceeded(
+                "this account stores 100 bytes and may store 100; delete records to make room"
+                    .to_owned()
+            )
+        );
+
+        let host_full = SpaceError::named(
+            507,
+            "HostStorageFull",
+            "this Space host has no storage left",
+        );
+        assert_eq!(
+            map_space_error(host_full.clone()),
+            Error::HostStorageFull("this Space host has no storage left".to_owned())
+        );
+        assert_eq!(
+            map_member_repo_space_error(host_full),
+            Error::HostStorageFull("this Space host has no storage left".to_owned())
+        );
+
+        let bare_507 = SpaceError {
+            status: 507,
+            error: None,
+            message: None,
+        };
+        assert_eq!(
+            map_space_error(bare_507),
+            Error::HostStorageFull("space host storage full".to_owned())
+        );
     }
 
     #[cfg(feature = "sim")]

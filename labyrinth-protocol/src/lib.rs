@@ -8,6 +8,7 @@
 pub mod atproto_bytes;
 pub mod bindings;
 pub mod capability;
+pub mod did_multikey;
 pub mod epoch_chain;
 pub mod leaf_extension;
 pub mod limits;
@@ -17,6 +18,7 @@ pub mod transcripts;
 
 pub use bindings::*;
 pub use capability::*;
+pub use did_multikey::{DecodedMultikey, DidMultikeyError, MethodSelector};
 pub use epoch_chain::*;
 pub use leaf_extension::*;
 pub use limits::*;

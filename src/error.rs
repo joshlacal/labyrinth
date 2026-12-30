@@ -150,6 +150,12 @@ pub enum Error {
     /// Recovery share custodian rate-limited the request; retry after `retry_after_secs`.
     #[error("recovery share custodian rate limited; retry after {retry_after_secs}s")]
     RecoveryShareRateLimited { retry_after_secs: u64 },
+    /// Account storage quota on the Space host has been exceeded.
+    #[error("storage limit exceeded: {0}")]
+    StorageLimitExceeded(String),
+    /// The Space host has run out of total storage capacity.
+    #[error("host storage full: {0}")]
+    HostStorageFull(String),
 }
 
 pub type Result<T> = core::result::Result<T, Error>;

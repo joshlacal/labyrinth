@@ -32,6 +32,17 @@ Cargo resolves two sibling repositories beside `labyrinth/` (matching revisions 
 
 ## Build, Test & Deep Verification Commands
 
+### Pre-commit Hooks
+
+Install [`lefthook`](https://github.com/evilmartians/lefthook) and activate the repo hooks (`lefthook.yml`) to run merge-conflict, `cargo fmt --all -- --check`, and `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` checks locally on staged `.rs` changes:
+
+```bash
+brew install lefthook
+# or: go install github.com/evilmartians/lefthook@latest
+
+lefthook install
+```
+
 ```bash
 # Tier-1 format, clippy (all 5 workspace crates), and release tests
 cargo fmt --check

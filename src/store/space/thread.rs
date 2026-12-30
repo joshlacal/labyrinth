@@ -25,6 +25,7 @@ use super::{
     encode, endpoint, map_member_repo_space_error, map_space_error, max_record_response_bytes,
     next_tid_from, uri_rkey,
 };
+use crate::async_util::{DEFAULT_CONCURRENCY, map_bounded};
 use crate::attachment::{AttachmentCiphertextMeta, verify_attachment_ciphertext};
 use crate::deletion::Redaction;
 use crate::encoding::sha256;
@@ -38,64 +39,13 @@ use crate::{Error, Result};
 const THREAD_COLLECTIONS: [&str; 3] = [nsid::MEK, nsid::BATCH, nsid::ATTACHMENT_MANIFEST];
 
 /// Default maximum number of concurrent STAR archive / writer fetches.
-const STAR_FETCH_CONCURRENCY: usize = 8;
+const STAR_FETCH_CONCURRENCY: usize = DEFAULT_CONCURRENCY;
 
 /// Default maximum number of cached authenticated STAR snapshots per [`SpaceThreadStore`].
 const DEFAULT_STAR_CACHE_MAX_ENTRIES: usize = 256;
 
 /// Default maximum total estimated byte size of cached authenticated STAR snapshots (32 MiB).
 const DEFAULT_STAR_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
-
-/// Runs `make_future` over `items` with at most `concurrency` futures polled in flight,
-/// returning outputs in the exact input order. Works on both native and `wasm32` without
-/// requiring an async runtime dependency.
-async fn map_bounded<'a, I, O, F, Fut>(
-    items: Vec<I>,
-    concurrency: usize,
-    mut make_future: F,
-) -> Result<Vec<O>>
-where
-    F: FnMut(I) -> Fut,
-    Fut: core::future::Future<Output = Result<O>> + 'a,
-{
-    if items.is_empty() {
-        return Ok(Vec::new());
-    }
-    let limit = concurrency.max(1);
-    let len = items.len();
-    let mut results: Vec<Option<O>> = (0..len).map(|_| None).collect();
-    let mut iter = items.into_iter().enumerate();
-    let mut in_flight = Vec::with_capacity(len.min(limit));
-
-    while in_flight.len() < limit {
-        let Some((idx, item)) = iter.next() else {
-            break;
-        };
-        in_flight.push((idx, Box::pin(make_future(item))));
-    }
-
-    while !in_flight.is_empty() {
-        let (done_pos, outcome) = core::future::poll_fn(|cx| {
-            for (pos, (_, fut)) in in_flight.iter_mut().enumerate() {
-                if let core::task::Poll::Ready(res) = fut.as_mut().poll(cx) {
-                    return core::task::Poll::Ready((pos, res));
-                }
-            }
-            core::task::Poll::Pending
-        })
-        .await;
-        let (idx, _) = in_flight.swap_remove(done_pos);
-        results[idx] = Some(outcome?);
-        if let Some((new_idx, item)) = iter.next() {
-            in_flight.push((new_idx, Box::pin(make_future(item))));
-        }
-    }
-
-    Ok(results
-        .into_iter()
-        .map(|slot| slot.expect("every bounded fan-out slot completes"))
-        .collect())
-}
 
 fn star_repo_approx_bytes(repo: &ParsedStarRepo) -> usize {
     let mut total = core::mem::size_of::<ParsedStarRepo>()

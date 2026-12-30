@@ -29,6 +29,7 @@
 //! replaces the pin only with the head the user confirmed.
 
 use super::Labyrinth;
+use crate::async_util::{DEFAULT_CONCURRENCY, map_bounded_all};
 use crate::mailbox::EpochPublic;
 use crate::sign::XVerifyingKey;
 use crate::store::VouchAt;
@@ -94,29 +95,71 @@ impl Labyrinth {
         if epoch.seq - pin.seq > MAX_PIN_ADVANCE {
             return Err(Error::Malformed("peer epoch chain gap too long"));
         }
-        let mut next = epoch.clone();
-        let mut cursor = epoch.seq;
-        while cursor > pin.seq + 1 {
-            let prev_seq = cursor - 1;
-            let prev = self
-                .b
-                .directory
-                .epoch(did, prev_seq)
-                .await?
-                .ok_or(Error::NotFound("intermediate peer epoch"))?;
-            if prev.seq != prev_seq {
+        let seqs: Vec<u64> = (pin.seq + 1..epoch.seq).collect();
+        let dir = self.b.directory.as_ref();
+        let fetched: Vec<Result<EpochPublic>> =
+            map_bounded_all(seqs, DEFAULT_CONCURRENCY, |seq| async move {
+                dir.epoch(did, seq)
+                    .await?
+                    .ok_or(Error::NotFound("intermediate peer epoch"))
+            })
+            .await;
+        // If the peer reset its mailbox on a directory without `epoch_chain`,
+        // pre-reset epochs below the restarted genesis may have been purged.
+        // Detect a verified restarted genesis chain walking backward from
+        // `epoch` before surfacing operational errors on purged lower slots.
+        if fetched
+            .iter()
+            .any(|res| matches!(res, Ok(e) if e.is_genesis()))
+        {
+            let mut next = epoch;
+            for (prev_seq, res) in (pin.seq + 1..epoch.seq).rev().zip(fetched.iter().rev()) {
+                let Ok(prev) = res else {
+                    break;
+                };
+                if prev.seq != prev_seq
+                    || prev.verify(did, None).is_err()
+                    || next
+                        .verify_link(prev.seq, &prev.head, &prev.keys.sig)
+                        .is_err()
+                {
+                    break;
+                }
+                if prev.is_genesis() {
+                    return Err(rollback);
+                }
+                next = prev;
+            }
+        }
+        let pin_seq = pin.seq;
+        let mut prev = pin;
+        for (seq, res) in (pin_seq + 1..epoch.seq).zip(fetched) {
+            let e = res?;
+            if e.seq != seq {
                 return Err(Error::Malformed("directory epoch under the wrong number"));
             }
-            prev.verify(did, None)?;
-            next.verify_link(prev.seq, &prev.head, &prev.keys.sig)?;
-            if prev.is_genesis() {
+            e.verify(did, None)?;
+            if e.is_genesis() {
                 return Err(rollback);
             }
-            next = prev;
-            cursor = prev_seq;
+            if seq == pin_seq + 1 {
+                if e.verify_link(prev.seq, &prev.head, &prev.sig_key).is_err() {
+                    return Err(rollback);
+                }
+            } else {
+                e.verify_link(prev.seq, &prev.head, &prev.sig_key)?;
+            }
+            prev = PeerPin::of(&e);
         }
-        if next.verify_link(pin.seq, &pin.head, &pin.sig_key).is_err() {
-            return Err(rollback);
+        if epoch.seq == pin_seq + 1 {
+            if epoch
+                .verify_link(prev.seq, &prev.head, &prev.sig_key)
+                .is_err()
+            {
+                return Err(rollback);
+            }
+        } else {
+            epoch.verify_link(prev.seq, &prev.head, &prev.sig_key)?;
         }
         self.pins.insert(did.to_owned(), PeerPin::of(epoch));
         Ok(())

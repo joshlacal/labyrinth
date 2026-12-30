@@ -3,8 +3,6 @@
 
 #![forbid(unsafe_code)]
 
-mod db;
-
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fs::{File, OpenOptions};
@@ -28,8 +26,7 @@ use axum::{
     routing::{get, post},
 };
 use base64::Engine as _;
-use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
-use chrono::{SecondsFormat, Utc};
+use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use ed25519_dalek::SigningKey;
 use hmac::{Hmac, Mac};
 use labyrinth_protocol::{
@@ -38,12 +35,20 @@ use labyrinth_protocol::{
     validate_recovery_recipient_public_key,
 };
 use labyrinth_service_auth::{CallerAuth, CallerAuthError, ServiceAuthKeyResolver};
+pub use labyrinth_service_common::AtBytes;
+use labyrinth_service_common::{
+    DbPool, HttpServer, ServiceCommonError, fixed as common_fixed, health_check,
+    load_key_file as common_load_key_file, now_rfc3339, parse_query_params,
+    prepare_sqlite_file as common_prepare_sqlite,
+    require_own_account as common_require_own_account, resolve_service_endpoint,
+    validate_did as common_validate_did, validate_https_endpoint,
+    validate_private_file_permissions,
+};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq as _;
-use tokio::sync::oneshot;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::Zeroizing;
 
@@ -314,68 +319,27 @@ impl From<CallerAuthError> for RecoveryError {
     }
 }
 
+impl From<ServiceCommonError> for RecoveryError {
+    fn from(error: ServiceCommonError) -> Self {
+        match error {
+            ServiceCommonError::Config(msg) => Self::Config(msg),
+            ServiceCommonError::Io(err) => Self::Io(err),
+            ServiceCommonError::Sqlite(err) => Self::Sqlite(err),
+            ServiceCommonError::InvalidRequest(msg) => Self::invalid(msg),
+            ServiceCommonError::Forbidden(msg) => Self::forbidden(msg),
+            ServiceCommonError::Internal => Self::internal(),
+        }
+    }
+}
+
 pub type Result<T, E = RecoveryError> = core::result::Result<T, E>;
 
-/// ATProto `$bytes` wrapper accepting padded/unpadded standard or URL-safe base64.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct AtBytes(pub Vec<u8>);
-
-impl Serialize for AtBytes {
-    fn serialize<S: Serializer>(&self, s: S) -> core::result::Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct Repr<'a> {
-            #[serde(rename = "$bytes")]
-            bytes: &'a str,
-        }
-        let encoded = STANDARD_NO_PAD.encode(&self.0);
-        Repr { bytes: &encoded }.serialize(s)
-    }
-}
-
-impl<'de> Deserialize<'de> for AtBytes {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> core::result::Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Repr {
-            Obj {
-                #[serde(rename = "$bytes")]
-                bytes: String,
-            },
-            Raw(String),
-        }
-        let encoded = match Repr::deserialize(d)? {
-            Repr::Obj { bytes } => bytes,
-            Repr::Raw(s) => s,
-        };
-        let decoded = STANDARD_NO_PAD
-            .decode(encoded.trim())
-            .or_else(|_| STANDARD.decode(encoded.trim()))
-            .or_else(|_| URL_SAFE_NO_PAD.decode(encoded.trim()))
-            .or_else(|_| URL_SAFE.decode(encoded.trim()))
-            .map_err(|_| serde::de::Error::custom("invalid base64 in $bytes"))?;
-        Ok(Self(decoded))
-    }
-}
-
 fn fixed<const N: usize>(bytes: &[u8], field: &str) -> Result<[u8; N]> {
-    bytes
-        .try_into()
-        .map_err(|_| RecoveryError::invalid(format!("{field} must be {N} bytes")))
-}
-
-fn is_bare_did(did: &str) -> bool {
-    (did.starts_with("did:plc:") || did.starts_with("did:web:"))
-        && !did.contains('#')
-        && did.len() <= 256
+    Ok(common_fixed(bytes, field)?)
 }
 
 fn validate_did(did: &str, label: &str) -> Result<()> {
-    if !is_bare_did(did) {
-        return Err(RecoveryError::invalid(format!(
-            "{label} must be a bare DID"
-        )));
-    }
-    Ok(())
+    Ok(common_validate_did(did, label)?)
 }
 
 /// Compute `fetchVerifier = SHA-256(FETCH_PREFIX || did || "|" || hex(vid) || "|" || token)`.
@@ -430,46 +394,8 @@ impl core::fmt::Debug for RecoveryCrypto {
     }
 }
 
-fn validate_private_file_permissions(path: &Path, label: &str) -> Result<()> {
-    let metadata = std::fs::metadata(path)
-        .map_err(|e| RecoveryError::Config(format!("read {label} metadata: {e}")))?;
-    if !metadata.is_file() {
-        return Err(RecoveryError::Config(format!(
-            "{label} path is not a regular file"
-        )));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o077 != 0 {
-            return Err(RecoveryError::Config(format!(
-                "{label} permits group/other access"
-            )));
-        }
-    }
-    Ok(())
-}
-
 fn prepare_sqlite_file(path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut opts = OpenOptions::new();
-    opts.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    match opts.open(path) {
-        Ok(_) => Ok(()),
-        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-            validate_private_file_permissions(path, "SQLite database file")
-        }
-        Err(err) => Err(RecoveryError::Io(err)),
-    }
+    Ok(common_prepare_sqlite(path)?)
 }
 
 /// Refuse to start on a database that holds shares when the tombstone journal is missing or empty.
@@ -505,76 +431,7 @@ fn refuse_shares_without_journal(db_path: &Path, tombstone_path: &Path) -> Resul
 
 /// Load a 32-byte private key from an operator-managed `0600` file (raw 32 bytes or 64-char hex).
 pub fn load_key_file(path: &Path, label: &str) -> Result<Zeroizing<[u8; 32]>> {
-    validate_private_file_permissions(path, label)?;
-    let raw = Zeroizing::new(
-        std::fs::read(path).map_err(|e| RecoveryError::Config(format!("read {label}: {e}")))?,
-    );
-    if raw.len() == 32 {
-        let mut out = Zeroizing::new([0u8; 32]);
-        out.copy_from_slice(&raw);
-        return Ok(out);
-    }
-    let as_str = std::str::from_utf8(&raw).map_err(|_| {
-        RecoveryError::Config(format!("{label} must contain 32 raw bytes or 64 hex chars"))
-    })?;
-    let decoded = Zeroizing::new(hex::decode(as_str.trim()).map_err(|_| {
-        RecoveryError::Config(format!("{label} must be 32 raw bytes or valid hex"))
-    })?);
-    if decoded.len() != 32 {
-        return Err(RecoveryError::Config(format!("{label} must be 32 bytes")));
-    }
-    let mut out = Zeroizing::new([0u8; 32]);
-    out.copy_from_slice(&decoded);
-    Ok(out)
-}
-
-fn validate_https_endpoint(url: &str) -> Result<String> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(RecoveryError::Config(
-            "public service endpoint must be a valid https:// URL without whitespace".into(),
-        ));
-    }
-    let Some(rest) = trimmed.strip_prefix("https://") else {
-        return Err(RecoveryError::Config(
-            "public service endpoint must use the https:// scheme".into(),
-        ));
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
-        return Err(RecoveryError::Config(
-            "public service endpoint must include a valid host".into(),
-        ));
-    }
-    if let Some((host, port)) = authority.rsplit_once(':')
-        && !authority.ends_with(']')
-        && (host.is_empty() || port.parse::<u16>().is_err())
-    {
-        return Err(RecoveryError::Config(
-            "public service endpoint has an invalid host or port".into(),
-        ));
-    }
-    Ok(trimmed.to_owned())
-}
-
-fn resolve_service_endpoint(service_did: &str, explicit: Option<&str>) -> Result<String> {
-    if let Some(override_url) = explicit {
-        return validate_https_endpoint(override_url);
-    }
-    let derived = service_did
-        .strip_prefix("did:web:")
-        .map(|h| {
-            format!(
-                "https://{}",
-                h.replace(':', "/").replace("%3A", ":").replace("%3a", ":")
-            )
-        })
-        .ok_or_else(|| {
-            RecoveryError::Config(
-                "non-did:web service_did requires an explicit https:// service_endpoint".into(),
-            )
-        })?;
-    validate_https_endpoint(&derived)
+    Ok(common_load_key_file(path, label)?)
 }
 
 impl RecoveryCrypto {
@@ -1283,7 +1140,7 @@ pub struct RecoveryState {
     tombstones: Mutex<TombstoneJournal>,
     max_tombstones_per_did: usize,
     max_tombstones_total: usize,
-    db: db::DbPool,
+    db: DbPool<RecoveryError>,
     limiter: Mutex<RateLimiter>,
     trusted_proxies: Vec<IpCidr>,
     caller_auth: CallerAuth,
@@ -1323,7 +1180,7 @@ impl RecoveryState {
         }
         let journal = TombstoneJournal::open(&tombstone_path, crypto.journal_key())?;
 
-        let db = db::DbPool::open(db_path.as_deref(), |conn| {
+        let db = DbPool::open(db_path.as_deref(), |conn| {
             let legacy_table_exists: bool = conn.query_row(
                 "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'recovery_config')",
                 [],
@@ -1472,11 +1329,8 @@ impl RecoveryState {
 
 /// Running ephemeral or configured `labyrinth-recovery` HTTP server.
 pub struct RecoveryServer {
-    addr: SocketAddr,
-    base_url: String,
+    server: HttpServer,
     state: Arc<RecoveryState>,
-    shutdown_tx: Option<oneshot::Sender<()>>,
-    task: Option<tokio::task::JoinHandle<()>>,
 }
 
 fn ephemeral_kek_for_did(service_did: &str) -> Zeroizing<Vec<u8>> {
@@ -1559,39 +1413,22 @@ impl RecoveryServer {
         state: Arc<RecoveryState>,
         advertise_loopback_endpoint: bool,
     ) -> Result<Self> {
-        let listener = tokio::net::TcpListener::bind(bind_addr).await?;
-        let addr = listener.local_addr()?;
-        let base_url = format!("http://{addr}");
-        if advertise_loopback_endpoint {
-            state.set_ephemeral_service_endpoint(base_url.clone());
-        }
-        let app = router(Arc::clone(&state));
-        let (tx, rx) = oneshot::channel::<()>();
-        let task = tokio::spawn(async move {
-            let _ = axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .with_graceful_shutdown(async {
-                let _ = rx.await;
-            })
-            .await;
-        });
-        Ok(Self {
-            addr,
-            base_url,
-            state,
-            shutdown_tx: Some(tx),
-            task: Some(task),
+        let server = HttpServer::serve_on_with_connect_info(bind_addr, |base_url| {
+            if advertise_loopback_endpoint {
+                state.set_ephemeral_service_endpoint(base_url.to_owned());
+            }
+            router(Arc::clone(&state))
         })
+        .await?;
+        Ok(Self { server, state })
     }
 
     pub fn addr(&self) -> SocketAddr {
-        self.addr
+        self.server.addr()
     }
 
     pub fn base_url(&self) -> &str {
-        &self.base_url
+        self.server.base_url()
     }
 
     pub fn service_did(&self) -> &str {
@@ -1606,24 +1443,8 @@ impl RecoveryServer {
         &self.state
     }
 
-    pub async fn shutdown(mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
-        if let Some(task) = self.task.take() {
-            let _ = task.await;
-        }
-    }
-}
-
-impl Drop for RecoveryServer {
-    fn drop(&mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
-        if let Some(task) = self.task.take() {
-            task.abort();
-        }
+    pub async fn shutdown(self) {
+        self.server.shutdown().await;
     }
 }
 
@@ -1654,18 +1475,9 @@ pub fn router(state: Arc<RecoveryState>) -> Router {
         .with_state(state)
 }
 
-fn now_rfc3339() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
-}
-
 /// A request may repeat its account DID, but only the verified caller's own.
 fn require_own_account(caller: &str, stated: Option<&str>) -> Result<()> {
-    match stated {
-        Some(stated) if stated != caller => Err(RecoveryError::forbidden(
-            "the stated account is not the authenticated caller",
-        )),
-        _ => Ok(()),
-    }
+    Ok(common_require_own_account(caller, stated)?)
 }
 
 fn is_trusted_proxy(ip: IpAddr, trusted_proxies: &[IpCidr]) -> bool {
@@ -1728,27 +1540,7 @@ fn client_ip(
 ///
 /// The probe reads a table, because SQLite answers a bare `SELECT 1` without touching the file.
 async fn health(State(state): State<Arc<RecoveryState>>) -> Response {
-    let probe = state
-        .db
-        .read(|conn| {
-            Ok(
-                conn.query_row("SELECT EXISTS (SELECT 1 FROM recovery_shares)", [], |row| {
-                    row.get::<_, bool>(0)
-                })?,
-            )
-        })
-        .await;
-    match probe {
-        Ok(_) => Json(json!({ "status": "ok" })).into_response(),
-        Err(error) => {
-            tracing::error!(%error, "health check failed");
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "status": "unavailable" })),
-            )
-                .into_response()
-        }
-    }
+    health_check(&state.db, "SELECT EXISTS (SELECT 1 FROM recovery_shares)").await
 }
 
 async fn well_known_did(State(state): State<Arc<RecoveryState>>) -> Json<Value> {
@@ -2279,51 +2071,6 @@ async fn delete_recovery_share(
         "vdeviceId": AtBytes(vid.to_vec()),
         "deletedAt": deleted_at,
     })))
-}
-
-fn parse_query_params(raw: Option<&str>) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    let Some(q) = raw else { return map };
-    for pair in q.split('&').filter(|s| !s.is_empty()) {
-        if let Some((k, v)) = pair.split_once('=') {
-            map.insert(percent_decode(k), percent_decode(v));
-        } else {
-            map.insert(percent_decode(pair), String::new());
-        }
-    }
-    map
-}
-
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        if bytes[i] == b'+' {
-            out.push(b' ');
-        } else {
-            out.push(bytes[i]);
-        }
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 async fn list_recovery_shares(
