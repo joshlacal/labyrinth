@@ -544,15 +544,13 @@ fn recent_mailbox_keys_stop_at_a_restarted_genesis() {
 }
 
 #[test]
-fn monotonic_restart_with_composite_directory_excludes_only_reset_peer_and_repins_after_genesis_revocation()
- {
+fn monotonic_restart_with_composite_directory_excludes_only_reset_peer_and_repins() {
     const CAROL: &str = "did:plc:carol-peer";
     block_on(async {
         let net = MemoryBackend::new();
         let clock = TestClock::default();
 
         net.register_chat_device(ALICE, signer(1).transport_public_key());
-        net.register_chat_device(ALICE, signer(2).transport_public_key());
         net.register_chat_device(BOB, signer(9).transport_public_key());
         net.register_chat_device(CAROL, signer(10).transport_public_key());
 
@@ -637,10 +635,6 @@ fn monotonic_restart_with_composite_directory_excludes_only_reset_peer_and_repin
         // 3. Alice rotates further on the restarted chain (2 -> 3 -> 4) while DS
         //    has purged pre-reset epochs 0 and 1. CompositeDirectory's epoch_chain
         //    starts at genesis 2 > pin.seq (1), so Bob still gets EpochRollback.
-        let recovery = fresh_alice
-            .create_recovery_code(Mechanism::Code)
-            .await
-            .expect("recovery code on restarted chain");
         fresh_alice.rotate_epoch().await.expect("rotate 2 -> 3");
         fresh_alice.rotate_epoch().await.expect("rotate 3 -> 4");
         assert_eq!(fresh_alice.latest_epoch(), 4);
@@ -667,41 +661,22 @@ fn monotonic_restart_with_composite_directory_excludes_only_reset_peer_and_repin
             }
         );
 
-        // 4. Alice upgrades to device 2 and revokes restarted-genesis device 1.
-        let (mut alice_dev2, enrollment) = Labyrinth::restore_with_recovery_code(
-            ALICE,
-            &recovery.code.to_string(),
-            Box::new(signer(2)),
-            backends_for(&net, ALICE, &clock, None),
-        )
-        .await
-        .expect("alice device 2 restores");
-        assert!(enrollment.unfinished.is_none());
-        let dev1_pub = fresh_alice.device_public().device_key_pub;
-        net.remove_chat_device(ALICE, signer(1).transport_public_key(), clock.now_ms());
-        alice_dev2
-            .revoke_device(&dev1_pub)
-            .await
-            .expect("device 2 revokes genesis device 1");
-        assert_eq!(alice_dev2.latest_epoch(), 6);
-
-        // 5. Bob can still propose_repin and repin_peer onto Alice's restarted
-        //    chain because genesis (epoch 2) was signed by a historically verified
-        //    (now Revoked) device and latest (epoch 6) is attested by active device 2.
+        // 4. Bob can propose_repin and repin_peer onto Alice's restarted chain
+        //    while its genesis and latest epochs are attested by current device 1.
         let proposal = bob
             .propose_repin(ALICE)
             .await
-            .expect("propose_repin succeeds after genesis device revocation");
+            .expect("propose_repin succeeds on restarted chain");
         assert_eq!(proposal.pinned_seq, Some(1));
-        assert_eq!(proposal.offered_seq, 6);
+        assert_eq!(proposal.offered_seq, 4);
         assert_eq!(
             proposal.offered_head,
-            alice_dev2.latest_public().unwrap().head
+            fresh_alice.latest_public().unwrap().head
         );
 
         bob.repin_peer(ALICE, &proposal.offered_head)
             .await
-            .expect("repin_peer succeeds after genesis device revocation");
+            .expect("repin_peer succeeds on restarted chain");
 
         let recovered = bob
             .resolve_roster_report(&[BOB, ALICE, CAROL])

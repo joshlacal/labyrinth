@@ -22,11 +22,10 @@
 //! A peer that legitimately resets its mailbox (account purge, then a new
 //! genesis) fails the pin forever with [`Error::EpochRollback`]. The way
 //! out is user-confirmed, like a Signal safety-number change:
-//! [`Labyrinth::propose_repin`] verifies the new chain from its genesis
-//! (attested by a verified chat device of the DID, allowing a previously
-//! revoked genesis device when a newer epoch is attested by a *current* chat
-//! device) and shows the old and new safety numbers; [`Labyrinth::repin_peer`]
-//! replaces the pin only with the head the user confirmed.
+//! [`Labyrinth::propose_repin`] verifies the new chain from its genesis,
+//! which must be attested by a *current* chat device of the DID, and shows
+//! the old and new safety numbers; [`Labyrinth::repin_peer`] replaces the
+//! pin only with the head the user confirmed.
 
 use super::Labyrinth;
 use crate::async_util::{DEFAULT_CONCURRENCY, map_bounded_all};
@@ -184,11 +183,10 @@ pub struct RepinProposal {
 
 impl Labyrinth {
     /// `did`'s latest published epoch, verified as a chain from its own
-    /// genesis (epoch 0 or a post-purge restarted genesis): when `latest` is
-    /// itself genesis it must be attested by a *current* chat device of `did`
-    /// ([CB-18]); when `latest.seq > genesis.seq`, `genesis` may be attested
-    /// by any historically verified chat device (`Active` or `Revoked`), every
-    /// link must verify, and `latest` must be attested by a *current* device.
+    /// genesis (epoch 0 or a post-purge restarted genesis): the genesis must
+    /// be attested by a *current* chat device of `did` per the directory
+    /// ([CB-18]), every link must verify, and the latest epoch must itself be
+    /// attested by a current device.
     async fn verified_fresh_chain(&self, did: &str) -> Result<EpochPublic> {
         let latest = self
             .b
@@ -244,8 +242,7 @@ impl Labyrinth {
             return Err(Error::Malformed("directory epoch under the wrong number"));
         }
         genesis.verify(did, None)?;
-        self.check_attested_by_verified_device(did, &genesis)
-            .await?;
+        self.check_attested(did, &genesis, VouchAt::Current).await?;
         let mut prev = PeerPin::of(&genesis);
         for seq in start_seq + 1..=latest.seq {
             let e = if seq == latest.seq {

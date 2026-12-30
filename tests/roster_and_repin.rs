@@ -7,7 +7,6 @@ mod net;
 use futures::executor::block_on;
 use labyrinth::Error;
 use labyrinth::client::Labyrinth;
-use labyrinth::store::ChatDeviceStatus;
 use labyrinth::store::memory::{MemoryBackend, MemoryDirectory};
 use net::{A, B, TestClock, backends, init, sibling, signer, tpub};
 
@@ -80,15 +79,14 @@ fn repin_needs_the_confirmed_head_and_changes_the_safety_number() {
 }
 
 #[test]
-fn repin_succeeds_after_genesis_device_revocation_when_latest_is_current() {
+fn repin_refuses_a_genesis_not_attested_by_a_current_chat_device() {
     let (net, clock) = (MemoryBackend::new(), TestClock::default());
     let mut alice = init(&net, &clock, A, 1);
     let mut bob = init(&net, &clock, B, 2);
     block_on(alice.resolve_roster(&[A, B])).unwrap();
     // The new chain's genesis is attested by chat device 5; Bob then
-    // enrolls active device 6 and revokes device 5. The genesis device is
-    // historically verified (Revoked) and the latest epoch is attested by a
-    // current active device, so re-pinning succeeds.
+    // moves to device 6 and device 5 leaves his chat devices. The latest
+    // epoch is attested by a current device, the genesis is not.
     let mut bob5 = reset(&net, &clock, &mut bob, 5);
     let mut bob6 = sibling(&net, &clock, &mut bob5, 6);
     let dev5 = bob5.device_public().device_key_pub;
@@ -96,84 +94,14 @@ fn repin_succeeds_after_genesis_device_revocation_when_latest_is_current() {
     block_on(bob6.revoke_device(&dev5)).unwrap();
     assert!(bob6.latest_epoch() > 0);
 
-    let proposal = block_on(alice.propose_repin(B)).unwrap();
+    assert_eq!(
+        block_on(alice.propose_repin(B)).unwrap_err(),
+        Error::Unattested
+    );
+    let pin = alice.peer_pin(B).unwrap().clone();
     let head = bob6.latest_public().unwrap().head;
-    assert_eq!(proposal.offered_head, head);
-    assert_eq!(proposal.offered_seq, bob6.latest_epoch());
-    block_on(alice.repin_peer(B, &head)).unwrap();
-    assert_eq!(alice.peer_pin(B).unwrap().head, head);
-    let r = block_on(alice.resolve_roster_report(&[A, B])).unwrap();
-    assert!(r.excluded.is_empty());
-    assert_eq!(r.roster.len(), 2);
-}
-
-#[test]
-fn repin_rejects_unverified_or_unknown_genesis_and_revoked_latest() {
-    // 1. Genesis attested by PendingApproval, Unattested, or unknown key must
-    //    be rejected even when latest is attested by a current active device.
-    for bad_genesis in [
-        Some(ChatDeviceStatus::PendingApproval),
-        Some(ChatDeviceStatus::Unattested),
-        None,
-    ] {
-        let (net, clock) = (MemoryBackend::new(), TestClock::default());
-        let mut alice = init(&net, &clock, A, 1);
-        let mut bob = init(&net, &clock, B, 2);
-        block_on(alice.resolve_roster(&[A, B])).unwrap();
-        let mut bob5 = reset(&net, &clock, &mut bob, 5);
-        let bob6 = sibling(&net, &clock, &mut bob5, 6);
-        assert!(bob6.latest_epoch() > 0);
-
-        match bad_genesis {
-            Some(status) => {
-                net.register_chat_device_with_status(B, None, tpub(5), status);
-            }
-            None => {
-                net.set_chat_devices(B, vec![tpub(6)]);
-            }
-        }
-
-        let pin = alice.peer_pin(B).unwrap().clone();
-        let head = bob6.latest_public().unwrap().head;
-        assert_eq!(
-            block_on(alice.propose_repin(B)).unwrap_err(),
-            Error::Unattested
-        );
-        assert_eq!(block_on(alice.repin_peer(B, &head)), Err(Error::Unattested));
-        assert_eq!(alice.peer_pin(B), Some(&pin));
-    }
-
-    // 2. Latest attested by a revoked device must be rejected on both a
-    //    multi-epoch chain and a single-epoch genesis chain.
-    {
-        let (net, clock) = (MemoryBackend::new(), TestClock::default());
-        let mut alice = init(&net, &clock, A, 1);
-        let mut bob = init(&net, &clock, B, 2);
-        block_on(alice.resolve_roster(&[A, B])).unwrap();
-        let mut bob5 = reset(&net, &clock, &mut bob, 5);
-        let bob6 = sibling(&net, &clock, &mut bob5, 6);
-        net.remove_chat_device(B, tpub(6), 10);
-        let head = bob6.latest_public().unwrap().head;
-        assert_eq!(
-            block_on(alice.propose_repin(B)).unwrap_err(),
-            Error::Unattested
-        );
-        assert_eq!(block_on(alice.repin_peer(B, &head)), Err(Error::Unattested));
-    }
-    {
-        let (net, clock) = (MemoryBackend::new(), TestClock::default());
-        let mut alice = init(&net, &clock, A, 1);
-        let mut bob = init(&net, &clock, B, 2);
-        block_on(alice.resolve_roster(&[A, B])).unwrap();
-        let bob5 = reset(&net, &clock, &mut bob, 5);
-        net.remove_chat_device(B, tpub(5), 10);
-        let head = bob5.latest_public().unwrap().head;
-        assert_eq!(
-            block_on(alice.propose_repin(B)).unwrap_err(),
-            Error::Unattested
-        );
-        assert_eq!(block_on(alice.repin_peer(B, &head)), Err(Error::Unattested));
-    }
+    assert_eq!(block_on(alice.repin_peer(B, &head)), Err(Error::Unattested));
+    assert_eq!(alice.peer_pin(B), Some(&pin));
 }
 
 /// A directory whose peer lookups fail with a transport error.

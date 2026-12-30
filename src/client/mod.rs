@@ -1306,28 +1306,6 @@ impl Labyrinth {
         }
     }
 
-    /// Verifies `epoch` for `did` and checks that its attestation key belongs
-    /// to a historically verified chat device (`Active` or `Revoked`, never
-    /// `PendingApproval`, `Unattested`, or an unknown key). Used only for the
-    /// genesis of a multi-epoch chain whose latest epoch is separately
-    /// attested under [`VouchAt::Current`].
-    pub(super) async fn check_attested_by_verified_device(
-        &self,
-        did: &str,
-        epoch: &EpochPublic,
-    ) -> Result<()> {
-        epoch.verify(did, None)?;
-        let keys = self.b.directory.device_transport_keys(did).await?;
-        if keys
-            .iter()
-            .any(|k| k.is_verified_device() && k.key == epoch.attestation.transport_public_key)
-        {
-            Ok(())
-        } else {
-            Err(Error::Unattested)
-        }
-    }
-
     /// `did`'s chat transport keys that may vouch for a record written at
     /// `at` ([CB-27]). With `thread` set and a server stamp, the key must
     /// also have had a leaf in that conversation at the stamp's chat seq
