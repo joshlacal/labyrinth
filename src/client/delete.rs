@@ -306,7 +306,6 @@ impl Labyrinth {
         self.owner_outbox.clear();
         let report = self.purge_remote().await;
         self.meks.clear();
-        self.pending_mek_checkpoint = false;
         self.pins.clear();
         Ok(report)
     }

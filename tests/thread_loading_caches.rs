@@ -1329,19 +1329,112 @@ impl labyrinth::client::StateSink for CountingStateSink {
     }
 }
 
+type EventLog = Arc<Mutex<Vec<&'static str>>>;
+
+struct RecordingThreadStore {
+    inner: Box<dyn labyrinth::store::ThreadStore>,
+    events: EventLog,
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl labyrinth::store::ThreadStore for RecordingThreadStore {
+    fn author(&self) -> &str {
+        self.inner.author()
+    }
+
+    fn thread_space_uri(&self, thread_id: &str) -> Option<String> {
+        self.inner.thread_space_uri(thread_id)
+    }
+
+    async fn create_mek(&self, mek: &labyrinth::records::MekDistribution) -> labyrinth::Result<()> {
+        self.inner.create_mek(mek).await
+    }
+
+    async fn find_meks(
+        &self,
+        thread_id: &str,
+        mek_id: &[u8; 12],
+    ) -> labyrinth::Result<Vec<labyrinth::store::Stored<labyrinth::records::MekDistribution>>> {
+        self.events.lock().unwrap().push("fetch_mek");
+        self.inner.find_meks(thread_id, mek_id).await
+    }
+
+    fn supports_author_mek_fast_path(&self) -> bool {
+        self.inner.supports_author_mek_fast_path()
+    }
+
+    async fn find_mek_from_author(
+        &self,
+        thread_id: &str,
+        author_did: &str,
+        mek_id: &[u8; 12],
+    ) -> labyrinth::Result<Option<labyrinth::store::Stored<labyrinth::records::MekDistribution>>>
+    {
+        self.events.lock().unwrap().push("fetch_mek");
+        self.inner
+            .find_mek_from_author(thread_id, author_did, mek_id)
+            .await
+    }
+
+    async fn find_meks_excluding_author(
+        &self,
+        thread_id: &str,
+        excluded_author: &str,
+        mek_id: &[u8; 12],
+    ) -> labyrinth::Result<Vec<labyrinth::store::Stored<labyrinth::records::MekDistribution>>> {
+        self.events.lock().unwrap().push("fetch_mek");
+        self.inner
+            .find_meks_excluding_author(thread_id, excluded_author, mek_id)
+            .await
+    }
+
+    async fn find_meks_with_hint(
+        &self,
+        thread_id: &str,
+        mek_id: &[u8; 12],
+        preferred_author: Option<&str>,
+    ) -> labyrinth::Result<Vec<labyrinth::store::Stored<labyrinth::records::MekDistribution>>> {
+        self.events.lock().unwrap().push("fetch_mek");
+        self.inner
+            .find_meks_with_hint(thread_id, mek_id, preferred_author)
+            .await
+    }
+
+    async fn append_batch(&self, batch: &Batch) -> labyrinth::Result<String> {
+        self.inner.append_batch(batch).await
+    }
+
+    async fn list_batches(
+        &self,
+        thread_id: &str,
+        sender: Option<&str>,
+        range: TimeRange,
+    ) -> labyrinth::Result<Vec<labyrinth::store::Stored<Batch>>> {
+        self.inner.list_batches(thread_id, sender, range).await
+    }
+}
+
 struct FailOnceStateSink {
     fail_next: Arc<AtomicBool>,
     attempts: Arc<AtomicUsize>,
     saved: Arc<Mutex<Option<Vec<u8>>>>,
+    events: Option<EventLog>,
 }
 
 impl labyrinth::client::StateSink for FailOnceStateSink {
     fn save_state(&self, exported_state: &[u8]) -> labyrinth::Result<()> {
         self.attempts.fetch_add(1, Ordering::SeqCst);
         if self.fail_next.swap(false, Ordering::SeqCst) {
+            if let Some(ref events) = self.events {
+                events.lock().unwrap().push("save_state_err");
+            }
             return Err(labyrinth::Error::Backend(
                 "transient state sink failure".into(),
             ));
+        }
+        if let Some(ref events) = self.events {
+            events.lock().unwrap().push("save_state_ok");
         }
         *self.saved.lock().unwrap() = Some(exported_state.to_vec());
         Ok(())
@@ -1636,48 +1729,94 @@ fn multi_mek_load_caches_directory_and_epoch_lookups() {
 }
 
 #[test]
-fn deferred_checkpoint_saves_state_once_for_many_new_meks_and_zero_when_cached() {
+fn mek_checkpoint_persists_first_key_before_second_remote_fetch_and_zero_when_cached() {
     let net = MemoryBackend::new();
     let clock = TestClock::default();
-    let thread_id = "thread-deferred-checkpoint";
+    let thread_id = "thread-two-key-checkpoint-order";
 
-    let saves = Arc::new(AtomicUsize::new(0));
-    let mut alice = init(&net, &clock, A, 1).with_state_sink(Box::new(CountingStateSink {
-        saves: saves.clone(),
+    let events: EventLog = Arc::new(Mutex::new(Vec::new()));
+    let fail_next = Arc::new(AtomicBool::new(false));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let saved: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+
+    net.register_chat_device(A, tpub(1));
+    let mut alice = block_on(Labyrinth::initialize(
+        A,
+        Box::new(signer(1)),
+        Backends {
+            mailbox: Box::new(net.mailbox(A)),
+            threads: Box::new(RecordingThreadStore {
+                inner: Box::new(net.threads(A)),
+                events: events.clone(),
+            }),
+            directory: Box::new(net.directory()),
+            publishers: vec![],
+            clock: Box::new(clock.clone()),
+        },
+    ))
+    .unwrap()
+    .with_state_sink(Box::new(FailOnceStateSink {
+        fail_next,
+        attempts: attempts.clone(),
+        saved: saved.clone(),
+        events: Some(events.clone()),
     }));
     let bob = init(&net, &clock, B, 2);
     let bob_initial_state = bob.export_state().unwrap();
 
     net.add_leaf(thread_id, A, tpub(1));
     net.add_leaf(thread_id, B, tpub(2));
-    send_m_distinct_meks_from_bob(&net, &clock, &bob_initial_state, thread_id, 5);
+    send_m_distinct_meks_from_bob(&net, &clock, &bob_initial_state, thread_id, 2);
 
-    // First load opens 5 new MEKs -> exactly 1 save_state write.
-    saves.store(0, Ordering::SeqCst);
+    // Load 1: opening 2 new MEKs must checkpoint key 1 BEFORE fetching key 2 (§9.3).
+    events.lock().unwrap().clear();
+    attempts.store(0, Ordering::SeqCst);
+    *saved.lock().unwrap() = None;
     let first = block_on(alice.load_thread(thread_id, TimeRange::ALL)).unwrap();
     assert!(first.undecryptable.is_empty());
-    assert_eq!(first.messages.len(), 5);
-    assert_eq!(alice.cached_meks(thread_id).len(), 5);
+    assert_eq!(first.messages.len(), 2);
+    assert_eq!(alice.cached_meks(thread_id).len(), 2);
     assert_eq!(
-        saves.load(Ordering::SeqCst),
-        1,
-        "opening M new MEKs in one load_thread pass must call save_state exactly once"
+        *events.lock().unwrap(),
+        vec!["fetch_mek", "save_state_ok", "fetch_mek", "save_state_ok"],
+        "first retained MEK must be saved before the second remote MEK fetch"
     );
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    let persisted_bytes = saved
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("saved state bytes must be present");
+    let restored = block_on(Labyrinth::from_state(
+        &persisted_bytes,
+        A,
+        Box::new(signer(1)),
+        Backends {
+            mailbox: Box::new(net.mailbox(A)),
+            threads: Box::new(net.threads(A)),
+            directory: Box::new(net.directory()),
+            publishers: vec![],
+            clock: Box::new(clock.clone()),
+        },
+    ))
+    .unwrap();
+    assert_eq!(restored.cached_meks(thread_id).len(), 2);
 
-    // Second load finds all 5 MEKs already cached -> 0 save_state writes.
-    saves.store(0, Ordering::SeqCst);
+    // Load 2: both MEKs are already cached -> 0 remote MEK fetches and 0 save_state writes.
+    events.lock().unwrap().clear();
+    attempts.store(0, Ordering::SeqCst);
     let second = block_on(alice.load_thread(thread_id, TimeRange::ALL)).unwrap();
     assert!(second.undecryptable.is_empty());
-    assert_eq!(second.messages.len(), 5);
-    assert_eq!(
-        saves.load(Ordering::SeqCst),
-        0,
-        "reloading when all MEKs are already cached must call save_state zero times"
+    assert_eq!(second.messages.len(), 2);
+    assert!(
+        events.lock().unwrap().is_empty(),
+        "reloading when all MEKs are already cached must perform zero fetches and zero saves"
     );
+    assert_eq!(attempts.load(Ordering::SeqCst), 0);
 }
 
 #[test]
-fn deferred_checkpoint_saves_opened_meks_on_early_error_exit() {
+fn mek_checkpoint_persists_opened_meks_before_early_error_exit() {
     const CAROL: &str = "did:plc:carol";
     let net = MemoryBackend::new();
     net.enable_server_order();
@@ -1818,52 +1957,88 @@ fn deferred_checkpoint_saves_opened_meks_on_early_error_exit() {
     assert_eq!(alice.cached_meks(thread_id).len(), meks_before + 2);
     assert_eq!(
         saves.load(Ordering::SeqCst),
-        1,
-        "early error exit after inserting new MEKs must still checkpoint state once"
+        2,
+        "each newly retained MEK must be checkpointed before the later failing batch fetch"
     );
 }
 
 #[test]
-fn deferred_checkpoint_retries_after_fail_once_sink_and_clean_third_load_skips_write() {
+fn mek_checkpoint_rolls_back_on_fail_once_sink_and_retries_cleanly() {
     let net = MemoryBackend::new();
     let clock = TestClock::default();
     let thread_id = "thread-fail-once-sink";
 
+    let events: EventLog = Arc::new(Mutex::new(Vec::new()));
     let fail_next = Arc::new(AtomicBool::new(false));
     let attempts = Arc::new(AtomicUsize::new(0));
     let saved: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
-    let mut alice = init(&net, &clock, A, 1).with_state_sink(Box::new(FailOnceStateSink {
+    net.register_chat_device(A, tpub(1));
+    let mut alice = block_on(Labyrinth::initialize(
+        A,
+        Box::new(signer(1)),
+        Backends {
+            mailbox: Box::new(net.mailbox(A)),
+            threads: Box::new(RecordingThreadStore {
+                inner: Box::new(net.threads(A)),
+                events: events.clone(),
+            }),
+            directory: Box::new(net.directory()),
+            publishers: vec![],
+            clock: Box::new(clock.clone()),
+        },
+    ))
+    .unwrap()
+    .with_state_sink(Box::new(FailOnceStateSink {
         fail_next: fail_next.clone(),
         attempts: attempts.clone(),
         saved: saved.clone(),
+        events: Some(events.clone()),
     }));
     let bob = init(&net, &clock, B, 2);
     let bob_initial_state = bob.export_state().unwrap();
 
     net.add_leaf(thread_id, A, tpub(1));
     net.add_leaf(thread_id, B, tpub(2));
-    send_m_distinct_meks_from_bob(&net, &clock, &bob_initial_state, thread_id, 5);
+    send_m_distinct_meks_from_bob(&net, &clock, &bob_initial_state, thread_id, 2);
 
-    // Load 1: opens all 5 MEKs into `self.meks`, then fails on the deferred checkpoint.
+    // Load 1: first MEK fails checkpoint and is rolled back from `self.meks` before
+    // fetching key 2; second MEK succeeds and is durably persisted.
     fail_next.store(true, Ordering::SeqCst);
     attempts.store(0, Ordering::SeqCst);
+    events.lock().unwrap().clear();
     *saved.lock().unwrap() = None;
-    let err = block_on(alice.load_thread(thread_id, TimeRange::ALL)).unwrap_err();
-    assert!(matches!(err, labyrinth::Error::Backend(_)));
-    assert_eq!(attempts.load(Ordering::SeqCst), 1);
-    assert!(saved.lock().unwrap().is_none());
-    assert_eq!(alice.cached_meks(thread_id).len(), 5);
+    let first = block_on(alice.load_thread(thread_id, TimeRange::ALL)).unwrap();
+    assert_eq!(first.undecryptable.len(), 1);
+    assert!(matches!(
+        first.undecryptable[0].error,
+        labyrinth::Error::Backend(_)
+    ));
+    assert_eq!(first.messages.len(), 1);
+    assert_eq!(
+        alice.cached_meks(thread_id).len(),
+        1,
+        "failed checkpoint must roll back key 1 from self.meks"
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec!["fetch_mek", "save_state_err", "fetch_mek", "save_state_ok"],
+        "first checkpoint attempt must occur before the second remote MEK fetch"
+    );
 
-    // Load 2: all 5 MEKs hit the in-memory cache, yet the retained pending checkpoint
-    // must still persist them once.
+    // Load 2 (retry): key 1 was rolled back so it is fetched, opened, and durably saved;
+    // key 2 hits the in-memory cache with zero redundant writes.
+    events.lock().unwrap().clear();
     let second = block_on(alice.load_thread(thread_id, TimeRange::ALL)).unwrap();
     assert!(second.undecryptable.is_empty());
-    assert_eq!(second.messages.len(), 5);
+    assert_eq!(second.messages.len(), 2);
+    assert_eq!(alice.cached_meks(thread_id).len(), 2);
     assert_eq!(
-        attempts.load(Ordering::SeqCst),
-        2,
-        "retry after fail-once sink must persist pending cached MEKs"
+        *events.lock().unwrap(),
+        vec!["fetch_mek", "save_state_ok"],
+        "retry must fetch and checkpoint only the rolled-back key"
     );
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
     let persisted_bytes = saved
         .lock()
         .unwrap()
@@ -1884,23 +2059,25 @@ fn deferred_checkpoint_retries_after_fail_once_sink_and_clean_third_load_skips_w
     .unwrap();
     assert_eq!(
         restored.cached_meks(thread_id).len(),
-        5,
-        "persisted state from retry must contain all 5 opened MEKs"
+        2,
+        "persisted state from retry must contain both opened MEKs"
     );
 
-    // Load 3: clean third load must perform zero redundant writes.
+    // Load 3: clean third load must perform zero redundant fetches or writes.
+    events.lock().unwrap().clear();
     let third = block_on(alice.load_thread(thread_id, TimeRange::ALL)).unwrap();
     assert!(third.undecryptable.is_empty());
-    assert_eq!(third.messages.len(), 5);
+    assert_eq!(third.messages.len(), 2);
+    assert!(events.lock().unwrap().is_empty());
     assert_eq!(
         attempts.load(Ordering::SeqCst),
-        2,
+        3,
         "clean third load must perform zero redundant state writes"
     );
 }
 
 #[test]
-fn deferred_checkpoint_persists_after_cancelled_load_retry_and_clean_third_load_skips_write() {
+fn mek_checkpoint_persists_before_cancelled_load_and_clean_retry_skips_write() {
     const CAROL: &str = "did:plc:carol";
     let net = MemoryBackend::new();
     net.enable_server_order();
@@ -1945,6 +2122,7 @@ fn deferred_checkpoint_persists_after_cancelled_load_retry_and_clean_third_load_
         fail_next,
         attempts: attempts.clone(),
         saved: saved.clone(),
+        events: None,
     }));
     let bob = init(&net, &clock, B, 2);
     let bob_initial_state = bob.export_state().unwrap();
@@ -2061,28 +2239,14 @@ fn deferred_checkpoint_persists_after_cancelled_load_retry_and_clean_third_load_
     );
     assert_eq!(
         attempts.load(Ordering::SeqCst),
-        0,
-        "dropped load_thread must not have reached the deferred checkpoint"
-    );
-    assert!(saved.lock().unwrap().is_none());
-
-    // Load 2 (retry): all MEKs are already cached (Carol's batch has no MEKs),
-    // yet the retained pending checkpoint must persist them once.
-    stall.store(false, Ordering::SeqCst);
-    let second = block_on(alice.load_thread(thread_id, TimeRange::ALL)).unwrap();
-    assert!(second.undecryptable.is_empty());
-    assert_eq!(second.messages.len(), 3);
-    assert_eq!(second.redacted.len(), 1);
-    assert_eq!(
-        attempts.load(Ordering::SeqCst),
-        1,
-        "retry after cancelled load must checkpoint pending cached MEKs once"
+        2,
+        "each retained MEK must already be durably checkpointed before Carol's stalled fetch"
     );
     let persisted_bytes = saved
         .lock()
         .unwrap()
         .clone()
-        .expect("retry after cancelled load must have written state bytes");
+        .expect("Bob's 2 MEKs must already be persisted before cancellation");
     let restored = block_on(Labyrinth::from_state(
         &persisted_bytes,
         A,
@@ -2099,7 +2263,20 @@ fn deferred_checkpoint_persists_after_cancelled_load_retry_and_clean_third_load_
     assert_eq!(
         restored.cached_meks(thread_id).len(),
         meks_before + 2,
-        "persisted state from retry must contain Bob's 2 opened MEKs"
+        "persisted state before cancellation must already contain Bob's 2 opened MEKs"
+    );
+
+    // Load 2 (retry): all MEKs are already cached and durable (Carol's batch has no MEKs),
+    // so retry succeeds with zero redundant writes.
+    stall.store(false, Ordering::SeqCst);
+    let second = block_on(alice.load_thread(thread_id, TimeRange::ALL)).unwrap();
+    assert!(second.undecryptable.is_empty());
+    assert_eq!(second.messages.len(), 3);
+    assert_eq!(second.redacted.len(), 1);
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        2,
+        "retry after cancelled load must perform zero redundant writes"
     );
 
     // Load 3: clean third load must perform zero redundant writes.
@@ -2109,7 +2286,7 @@ fn deferred_checkpoint_persists_after_cancelled_load_retry_and_clean_third_load_
     assert_eq!(third.redacted.len(), 1);
     assert_eq!(
         attempts.load(Ordering::SeqCst),
-        1,
+        2,
         "clean third load must perform zero redundant state writes"
     );
 }

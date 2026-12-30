@@ -971,244 +971,232 @@ impl Labyrinth {
         dir_cache: &mut ReadDirectoryCache,
         roster_membership: &mut HashMap<String, bool>,
     ) -> Result<()> {
-        let res: Result<()> = async {
-            batches.sort_by_key(|b| b.order.map(|o| o.labyrinth_seq));
-            let mut leaves_tracked = false;
-            if !batches.is_empty() {
-                match dir_cache
-                    .member_leaves(self.b.directory.as_ref(), thread_id, &self.did)
-                    .await?
-                {
-                    Some(own_leaves) => {
-                        leaves_tracked = true;
-                        roster_membership.insert(self.did.clone(), !own_leaves.is_empty());
-                    }
-                    None if receipts_required => {
-                        return Err(Error::DirectoryIncomplete {
-                            pds_present: true,
-                            ds_present: false,
-                        });
-                    }
-                    None => {}
+        batches.sort_by_key(|b| b.order.map(|o| o.labyrinth_seq));
+        let mut leaves_tracked = false;
+        if !batches.is_empty() {
+            match dir_cache
+                .member_leaves(self.b.directory.as_ref(), thread_id, &self.did)
+                .await?
+            {
+                Some(own_leaves) => {
+                    leaves_tracked = true;
+                    roster_membership.insert(self.did.clone(), !own_leaves.is_empty());
                 }
+                None if receipts_required => {
+                    return Err(Error::DirectoryIncomplete {
+                        pds_present: true,
+                        ds_present: false,
+                    });
+                }
+                None => {}
             }
-            let mut mek_lookups = MekLookups::default();
-            for b in batches {
-                if leaves_tracked {
-                    let is_member = if let Some(is_member) = roster_membership.get(&b.author) {
-                        *is_member
-                    } else {
-                        let is_member = dir_cache
-                            .member_leaves(self.b.directory.as_ref(), thread_id, &b.author)
-                            .await?
-                            .is_some_and(|leaves| !leaves.is_empty());
-                        roster_membership.insert(b.author.clone(), is_member);
-                        is_member
-                    };
-                    if !is_member {
-                        let b_author = b.author.clone();
-                        push_quarantine(
-                            &mut h.quarantined,
-                            b_author.clone(),
-                            QuarantineReason::NonParticipant,
-                            "batch author is not a conversation participant",
-                        );
-                        if !receipts_required
-                            && b.thread_id == thread_id
-                            && let Ok(items) = b.into_entries()
-                        {
-                            for entry in items {
-                                if let BatchEntry::Sealed(s) = entry
-                                    && keep(&s.message_id, s.timestamp)
-                                {
-                                    h.undecryptable.push(Undecryptable {
-                                        message_id: s.message_id,
-                                        timestamp: s.timestamp,
-                                        sender: Some(b_author.clone()),
-                                        error: Error::BadPublicKey,
-                                    });
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                }
-                let b_author = b.author.clone();
-                let b_rkey = b.rkey.clone();
-                let b_order = b.order;
-                let author = Some(b_author.clone());
-                let items = if b.thread_id == thread_id {
-                    b.into_entries()
+        }
+        let mut mek_lookups = MekLookups::default();
+        for b in batches {
+            if leaves_tracked {
+                let is_member = if let Some(is_member) = roster_membership.get(&b.author) {
+                    *is_member
                 } else {
-                    Err(Error::Malformed("batch filed under another thread"))
+                    let is_member = dir_cache
+                        .member_leaves(self.b.directory.as_ref(), thread_id, &b.author)
+                        .await?
+                        .is_some_and(|leaves| !leaves.is_empty());
+                    roster_membership.insert(b.author.clone(), is_member);
+                    is_member
                 };
-                let items = match items {
-                    Ok(items) => items,
-                    Err(error) => {
-                        push_quarantine(
-                            &mut h.quarantined,
-                            b_author,
-                            QuarantineReason::MalformedRecord,
-                            error.to_string(),
-                        );
-                        h.undecryptable.push(Undecryptable {
-                            message_id: format!("batch:{b_rkey}"),
-                            timestamp: 0,
-                            sender: author,
-                            error,
-                        });
-                        continue;
-                    }
-                };
-                for entry in items {
-                    let entry_id = match &entry {
-                        BatchEntry::Sealed(s) => s.message_id.as_str(),
-                        BatchEntry::Redacted { message_id, .. } => message_id.as_str(),
-                    };
-                    if keep_id.is_some_and(|pred| !pred(entry_id)) {
-                        continue;
-                    }
-                    if matches!(&entry, BatchEntry::Sealed(s) if !keep(&s.message_id, s.timestamp))
+                if !is_member {
+                    let b_author = b.author.clone();
+                    push_quarantine(
+                        &mut h.quarantined,
+                        b_author.clone(),
+                        QuarantineReason::NonParticipant,
+                        "batch author is not a conversation participant",
+                    );
+                    if !receipts_required
+                        && b.thread_id == thread_id
+                        && let Ok(items) = b.into_entries()
                     {
-                        continue;
-                    }
-                    let s = match entry {
-                        BatchEntry::Sealed(s) => s,
-                        BatchEntry::Redacted {
-                            message_id,
-                            timestamp,
-                            redaction,
-                        } => {
-                            if self
-                                .verify_redaction(
-                                    thread_id,
-                                    &b_author,
-                                    &message_id,
-                                    &redaction,
-                                    dir_cache,
-                                )
-                                .await
+                        for entry in items {
+                            if let BatchEntry::Sealed(s) = entry
+                                && keep(&s.message_id, s.timestamp)
                             {
-                                h.redacted.push(RedactedMessage {
-                                    message_id,
-                                    timestamp,
-                                    sender: b_author.clone(),
-                                });
-                            } else {
-                                push_quarantine(
-                                    &mut h.quarantined,
-                                    b_author.clone(),
-                                    QuarantineReason::InvalidRedaction,
-                                    format!("unverifiable redaction on {message_id}"),
-                                );
                                 h.undecryptable.push(Undecryptable {
-                                    message_id,
-                                    timestamp,
-                                    sender: author.clone(),
-                                    error: Error::BadSignature,
-                                });
-                            }
-                            continue;
-                        }
-                    };
-                    if s.timestamp > i64::MAX as u64 {
-                        push_quarantine(
-                            &mut h.quarantined,
-                            b_author.clone(),
-                            QuarantineReason::TimestampOutOfRange,
-                            format!("timestamp {} exceeds i64::MAX", s.timestamp),
-                        );
-                        h.undecryptable.push(Undecryptable {
-                            message_id: s.message_id.clone(),
-                            timestamp: s.timestamp,
-                            sender: author.clone(),
-                            error: Error::Malformed("timestamp exceeds i64::MAX"),
-                        });
-                        continue;
-                    }
-                    let at = VouchAt::of(b_order, s.timestamp);
-                    match self
-                        .open_sealed_bounded(
-                            thread_id,
-                            &b_author,
-                            &s,
-                            at,
-                            receipts_required,
-                            dir_cache,
-                            &mut mek_lookups,
-                            &mut h.quarantined,
-                        )
-                        .await
-                    {
-                        Ok(opened) => match opened {
-                            OpenedSealed::Plain(frame) => {
-                                h.messages.push(LoadedMessage {
-                                    thread_id: thread_id.to_owned(),
-                                    message_id: s.message_id.clone(),
+                                    message_id: s.message_id,
                                     timestamp: s.timestamp,
                                     sender: Some(b_author.clone()),
-                                    frame,
-                                    archived_receipt: None,
-                                    frame_nonce: None,
-                                    mls_binding: None,
-                                    source: MessageSource::Sender,
-                                    conflict: false,
+                                    error: Error::BadPublicKey,
                                 });
                             }
-                            OpenedSealed::Committed {
-                                frame,
-                                receipt,
-                                frame_nonce,
-                                mls_binding,
-                                sender,
-                            } => {
-                                let source = if sender == b_author {
-                                    MessageSource::Sender
-                                } else {
-                                    MessageSource::Witness
-                                };
-                                h.messages.push(LoadedMessage {
-                                    thread_id: thread_id.to_owned(),
-                                    message_id: s.message_id.clone(),
-                                    timestamp: s.timestamp,
-                                    sender: Some(sender),
-                                    frame,
-                                    archived_receipt: Some(receipt),
-                                    frame_nonce: Some(frame_nonce),
-                                    mls_binding,
-                                    source,
-                                    conflict: false,
-                                });
-                            }
-                            OpenedSealed::ControlMarker(marker) => {
-                                h.control_markers.push(LoadedControlMarker {
-                                    thread_id: thread_id.to_owned(),
-                                    message_id: s.message_id.clone(),
-                                    timestamp: s.timestamp,
-                                    marker: *marker,
-                                    archived_by: Some(b_author.clone()),
-                                    source: MessageSource::Sender,
-                                });
-                            }
-                        },
-                        Err(error) => h.undecryptable.push(Undecryptable {
-                            message_id: s.message_id.clone(),
-                            timestamp: s.timestamp,
-                            sender: author.clone(),
-                            error,
-                        }),
+                        }
                     }
+                    continue;
                 }
             }
-            Ok(())
-        }
-        .await;
-        if self.pending_mek_checkpoint {
-            let checkpoint = self.checkpoint_state();
-            res?;
-            checkpoint?;
-        } else {
-            res?;
+            let b_author = b.author.clone();
+            let b_rkey = b.rkey.clone();
+            let b_order = b.order;
+            let author = Some(b_author.clone());
+            let items = if b.thread_id == thread_id {
+                b.into_entries()
+            } else {
+                Err(Error::Malformed("batch filed under another thread"))
+            };
+            let items = match items {
+                Ok(items) => items,
+                Err(error) => {
+                    push_quarantine(
+                        &mut h.quarantined,
+                        b_author,
+                        QuarantineReason::MalformedRecord,
+                        error.to_string(),
+                    );
+                    h.undecryptable.push(Undecryptable {
+                        message_id: format!("batch:{b_rkey}"),
+                        timestamp: 0,
+                        sender: author,
+                        error,
+                    });
+                    continue;
+                }
+            };
+            for entry in items {
+                let entry_id = match &entry {
+                    BatchEntry::Sealed(s) => s.message_id.as_str(),
+                    BatchEntry::Redacted { message_id, .. } => message_id.as_str(),
+                };
+                if keep_id.is_some_and(|pred| !pred(entry_id)) {
+                    continue;
+                }
+                if matches!(&entry, BatchEntry::Sealed(s) if !keep(&s.message_id, s.timestamp)) {
+                    continue;
+                }
+                let s = match entry {
+                    BatchEntry::Sealed(s) => s,
+                    BatchEntry::Redacted {
+                        message_id,
+                        timestamp,
+                        redaction,
+                    } => {
+                        if self
+                            .verify_redaction(
+                                thread_id,
+                                &b_author,
+                                &message_id,
+                                &redaction,
+                                dir_cache,
+                            )
+                            .await
+                        {
+                            h.redacted.push(RedactedMessage {
+                                message_id,
+                                timestamp,
+                                sender: b_author.clone(),
+                            });
+                        } else {
+                            push_quarantine(
+                                &mut h.quarantined,
+                                b_author.clone(),
+                                QuarantineReason::InvalidRedaction,
+                                format!("unverifiable redaction on {message_id}"),
+                            );
+                            h.undecryptable.push(Undecryptable {
+                                message_id,
+                                timestamp,
+                                sender: author.clone(),
+                                error: Error::BadSignature,
+                            });
+                        }
+                        continue;
+                    }
+                };
+                if s.timestamp > i64::MAX as u64 {
+                    push_quarantine(
+                        &mut h.quarantined,
+                        b_author.clone(),
+                        QuarantineReason::TimestampOutOfRange,
+                        format!("timestamp {} exceeds i64::MAX", s.timestamp),
+                    );
+                    h.undecryptable.push(Undecryptable {
+                        message_id: s.message_id.clone(),
+                        timestamp: s.timestamp,
+                        sender: author.clone(),
+                        error: Error::Malformed("timestamp exceeds i64::MAX"),
+                    });
+                    continue;
+                }
+                let at = VouchAt::of(b_order, s.timestamp);
+                match self
+                    .open_sealed_bounded(
+                        thread_id,
+                        &b_author,
+                        &s,
+                        at,
+                        receipts_required,
+                        dir_cache,
+                        &mut mek_lookups,
+                        &mut h.quarantined,
+                    )
+                    .await
+                {
+                    Ok(opened) => match opened {
+                        OpenedSealed::Plain(frame) => {
+                            h.messages.push(LoadedMessage {
+                                thread_id: thread_id.to_owned(),
+                                message_id: s.message_id.clone(),
+                                timestamp: s.timestamp,
+                                sender: Some(b_author.clone()),
+                                frame,
+                                archived_receipt: None,
+                                frame_nonce: None,
+                                mls_binding: None,
+                                source: MessageSource::Sender,
+                                conflict: false,
+                            });
+                        }
+                        OpenedSealed::Committed {
+                            frame,
+                            receipt,
+                            frame_nonce,
+                            mls_binding,
+                            sender,
+                        } => {
+                            let source = if sender == b_author {
+                                MessageSource::Sender
+                            } else {
+                                MessageSource::Witness
+                            };
+                            h.messages.push(LoadedMessage {
+                                thread_id: thread_id.to_owned(),
+                                message_id: s.message_id.clone(),
+                                timestamp: s.timestamp,
+                                sender: Some(sender),
+                                frame,
+                                archived_receipt: Some(receipt),
+                                frame_nonce: Some(frame_nonce),
+                                mls_binding,
+                                source,
+                                conflict: false,
+                            });
+                        }
+                        OpenedSealed::ControlMarker(marker) => {
+                            h.control_markers.push(LoadedControlMarker {
+                                thread_id: thread_id.to_owned(),
+                                message_id: s.message_id.clone(),
+                                timestamp: s.timestamp,
+                                marker: *marker,
+                                archived_by: Some(b_author.clone()),
+                                source: MessageSource::Sender,
+                            });
+                        }
+                    },
+                    Err(error) => h.undecryptable.push(Undecryptable {
+                        message_id: s.message_id.clone(),
+                        timestamp: s.timestamp,
+                        sender: author.clone(),
+                        error,
+                    }),
+                }
+            }
         }
         Ok(())
     }
@@ -1867,6 +1855,28 @@ impl Labyrinth {
         Ok(sender_did.to_owned())
     }
 
+    /// Insert a newly opened MEK into `self.meks` and durably checkpoint state
+    /// before any subsequent network I/O (§9.3). If `checkpoint_state()` fails,
+    /// roll back the in-memory insertion so a subsequent load retries opening
+    /// and persisting the key instead of serving an uncheckpointed cache hit.
+    fn retain_and_checkpoint_mek(&mut self, thread_id: &str, mek: Mek) -> Result<Mek> {
+        let had_thread = self.meks.contains_key(thread_id);
+        self.meks
+            .entry(thread_id.to_owned())
+            .or_default()
+            .push(mek.clone());
+        if let Err(err) = self.checkpoint_state() {
+            if let Some(v) = self.meks.get_mut(thread_id) {
+                v.pop();
+                if !had_thread && v.is_empty() {
+                    self.meks.remove(thread_id);
+                }
+            }
+            return Err(err);
+        }
+        Ok(mek)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn mek_for_bounded(
         &mut self,
@@ -1921,12 +1931,7 @@ impl Labyrinth {
                 let at = VouchAt::of(c.order.or(receipt_order), claim_ms);
                 match self.open_mek_record(thread_id, &c, at, dir_cache).await {
                     Ok(m) => {
-                        self.meks
-                            .entry(thread_id.to_owned())
-                            .or_default()
-                            .push(m.clone());
-                        self.pending_mek_checkpoint = true;
-                        return Ok(m);
+                        return self.retain_and_checkpoint_mek(thread_id, m);
                     }
                     Err(e) => {
                         all_unaddressed &= matches!(e, Error::NotRecipient | Error::Shredded);
@@ -1945,12 +1950,7 @@ impl Labyrinth {
                 let at = VouchAt::of(c.order.or(receipt_order), claim_ms);
                 match self.open_mek_record(thread_id, &c, at, dir_cache).await {
                     Ok(m) => {
-                        self.meks
-                            .entry(thread_id.to_owned())
-                            .or_default()
-                            .push(m.clone());
-                        self.pending_mek_checkpoint = true;
-                        return Ok(m);
+                        return self.retain_and_checkpoint_mek(thread_id, m);
                     }
                     Err(e) => {
                         all_unaddressed &= matches!(e, Error::NotRecipient | Error::Shredded);
@@ -1970,12 +1970,7 @@ impl Labyrinth {
                 let at = VouchAt::of(c.order.or(receipt_order), claim_ms);
                 match self.open_mek_record(thread_id, &c, at, dir_cache).await {
                     Ok(m) => {
-                        self.meks
-                            .entry(thread_id.to_owned())
-                            .or_default()
-                            .push(m.clone());
-                        self.pending_mek_checkpoint = true;
-                        return Ok(m);
+                        return self.retain_and_checkpoint_mek(thread_id, m);
                     }
                     Err(e) => {
                         all_unaddressed &= matches!(e, Error::NotRecipient | Error::Shredded);

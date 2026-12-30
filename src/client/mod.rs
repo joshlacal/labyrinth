@@ -214,11 +214,6 @@ pub struct Labyrinth {
     /// [`Labyrinth::export_state`] bytes are canonical: the same logical
     /// state always exports identically, across reloads and processes.
     meks: BTreeMap<String, Vec<Mek>>,
-    /// Whether `self.meks` has in-memory entries inserted during a deferred
-    /// read-path checkpoint that have not yet been durably persisted to
-    /// `self.state_sink`. Retained across sink failures and dropped read
-    /// futures until a subsequent [`Self::checkpoint_state`] succeeds.
-    pending_mek_checkpoint: bool,
     /// Per-conversation receipt enforcement latch and immutable historical
     /// verification methods. A non-empty entry permanently disables
     /// receiptless fallback for that conversation.
@@ -345,7 +340,6 @@ impl Labyrinth {
             verified: (latest, BTreeSet::new()),
             pins: BTreeMap::new(),
             meks: BTreeMap::new(),
-            pending_mek_checkpoint: false,
             receipt_trust: BTreeMap::new(),
             receipt_key_bindings: BTreeMap::new(),
             member_device_bindings: BTreeMap::new(),
@@ -374,12 +368,11 @@ impl Labyrinth {
         self
     }
 
-    pub(super) fn checkpoint_state(&mut self) -> Result<()> {
+    pub(super) fn checkpoint_state(&self) -> Result<()> {
         if let Some(ref sink) = self.state_sink {
             let exported = self.export_state()?;
             sink.save_state(&exported)?;
         }
-        self.pending_mek_checkpoint = false;
         Ok(())
     }
 
