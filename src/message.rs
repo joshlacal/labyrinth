@@ -383,49 +383,82 @@ pub struct OwnerMessage {
     pub sequencer_receipt: Option<ArchivedReceipt>,
 }
 
-/// Owner message key for cipher `version`. Only [`OWNER_VERSION`] (`5`) is
-/// supported; all other versions are rejected with [`Error::Unsupported`].
+/// Owner message key for cipher `version` (p.37–38, p.51–52). Version 1 and
+/// anything above 5 are rejected.
 pub fn owner_message_key_versioned(
     version: u8,
     root: &[u8; 32],
     seq: u64,
     thread_id: &str,
 ) -> Result<Zeroizing<[u8; 32]>> {
-    if version != OWNER_VERSION {
-        return Err(Error::Unsupported(version));
-    }
     let thread = thread_id.as_bytes();
     let mut seq_buf = [0u8; 20];
     let seq_bytes = fmt_u64_stack(seq, &mut seq_buf);
-    const P: &[u8] = b"message_key_in_epoch_";
-    const M: &[u8] = b"_cipher_version_5_thread_";
-    let total = P.len() + seq_bytes.len() + M.len() + thread.len();
-    let key = if total <= 256 {
-        let mut info = [0u8; 256];
-        let mut off = 0;
-        info[off..off + P.len()].copy_from_slice(P);
-        off += P.len();
-        info[off..off + seq_bytes.len()].copy_from_slice(seq_bytes);
-        off += seq_bytes.len();
-        info[off..off + M.len()].copy_from_slice(M);
-        off += M.len();
-        info[off..off + thread.len()].copy_from_slice(thread);
-        kdf32(root, None, &info[..total])
-    } else {
-        kdf32(
-            root,
-            None,
-            format!("message_key_in_epoch_{seq}_cipher_version_5_thread_{thread_id}").as_bytes(),
-        )
+    let key = match version {
+        0 => {
+            const P: &[u8] = b"message_key_in_epoch_";
+            let mut info = [0u8; P.len() + 20];
+            info[..P.len()].copy_from_slice(P);
+            info[P.len()..P.len() + seq_bytes.len()].copy_from_slice(seq_bytes);
+            kdf32(root, Some(thread), &info[..P.len() + seq_bytes.len()])
+        }
+        2 => {
+            const P: &[u8] = b"message_key_in_epoch_";
+            const S: &[u8] = b"cipher_version_2";
+            let mut info = [0u8; P.len() + 20 + S.len()];
+            let mut off = 0;
+            info[off..off + P.len()].copy_from_slice(P);
+            off += P.len();
+            info[off..off + seq_bytes.len()].copy_from_slice(seq_bytes);
+            off += seq_bytes.len();
+            info[off..off + S.len()].copy_from_slice(S);
+            off += S.len();
+            kdf32(root, Some(thread), &info[..off])
+        }
+        3..=5 => {
+            const P: &[u8] = b"message_key_in_epoch_";
+            const M: &[u8] = b"_cipher_version_";
+            const T: &[u8] = b"_thread_";
+            let total = P.len() + seq_bytes.len() + M.len() + 1 + T.len() + thread.len();
+            if total <= 256 {
+                let mut info = [0u8; 256];
+                let mut off = 0;
+                info[off..off + P.len()].copy_from_slice(P);
+                off += P.len();
+                info[off..off + seq_bytes.len()].copy_from_slice(seq_bytes);
+                off += seq_bytes.len();
+                info[off..off + M.len()].copy_from_slice(M);
+                off += M.len();
+                info[off] = b'0' + version;
+                off += 1;
+                info[off..off + T.len()].copy_from_slice(T);
+                off += T.len();
+                info[off..off + thread.len()].copy_from_slice(thread);
+                kdf32(root, None, &info[..total])
+            } else {
+                kdf32(
+                    root,
+                    None,
+                    format!(
+                        "message_key_in_epoch_{seq}_cipher_version_{version}_thread_{thread_id}"
+                    )
+                    .as_bytes(),
+                )
+            }
+        }
+        other => return Err(Error::Unsupported(other)),
     };
     Ok(Zeroizing::new(key))
 }
 
-/// Owner-message AAD for [`OWNER_VERSION`] (`5`), binding message id, thread
-/// id, and timestamp; committed owner records additionally bind the complete
-/// retained receipt. Successful owner decryption therefore authenticates its
-/// sequencer authority. Any version other than `5` is rejected with
-/// [`Error::Unsupported`].
+/// Cipher version 3 owner message key (the paper's v1.0 writer).
+pub fn owner_message_key(root: &[u8; 32], seq: u64, thread_id: &str) -> Zeroizing<[u8; 32]> {
+    owner_message_key_versioned(3, root, seq, thread_id).expect("version 3 is supported")
+}
+
+/// Owner-message AAD: version 5 binds message id and timestamp; committed
+/// owner records additionally bind the complete retained receipt. Successful
+/// owner decryption therefore authenticates its sequencer authority.
 pub(crate) fn owner_aad(
     version: u8,
     thread_id: &str,
@@ -433,30 +466,36 @@ pub(crate) fn owner_aad(
     timestamp: u64,
     receipt: Option<&ArchivedReceipt>,
 ) -> Result<Vec<u8>> {
-    if version != OWNER_VERSION {
-        return Err(Error::Unsupported(version));
-    }
     let extra = if receipt.is_some() { 640 } else { 0 };
-    let mut ts_buf = [0u8; 20];
-    let ts_bytes = fmt_u64_stack(timestamp, &mut ts_buf);
-    const P: &[u8] = b"catbird.labyrinth.owner_message_v5:message_id=";
-    const M: &[u8] = b";thread_id=";
-    const S: &[u8] = b";timestamp=";
-    let mut aad = Vec::with_capacity(
-        P.len()
-            + message_id.len()
-            + M.len()
-            + thread_id.len() * 2
-            + S.len()
-            + ts_bytes.len()
-            + extra,
-    );
-    aad.extend_from_slice(P);
-    aad.extend_from_slice(message_id.as_bytes());
-    aad.extend_from_slice(M);
-    push_hex(&mut aad, thread_id.as_bytes());
-    aad.extend_from_slice(S);
-    aad.extend_from_slice(ts_bytes);
+    let mut aad = if version >= 5 {
+        let mut ts_buf = [0u8; 20];
+        let ts_bytes = fmt_u64_stack(timestamp, &mut ts_buf);
+        const P: &[u8] = b"catbird.labyrinth.owner_message_v5:message_id=";
+        const M: &[u8] = b";thread_id=";
+        const S: &[u8] = b";timestamp=";
+        let mut out = Vec::with_capacity(
+            P.len()
+                + message_id.len()
+                + M.len()
+                + thread_id.len() * 2
+                + S.len()
+                + ts_bytes.len()
+                + extra,
+        );
+        out.extend_from_slice(P);
+        out.extend_from_slice(message_id.as_bytes());
+        out.extend_from_slice(M);
+        push_hex(&mut out, thread_id.as_bytes());
+        out.extend_from_slice(S);
+        out.extend_from_slice(ts_bytes);
+        out
+    } else {
+        const P: &[u8] = b"message_thread_";
+        let mut out = Vec::with_capacity(P.len() + thread_id.len() + extra);
+        out.extend_from_slice(P);
+        out.extend_from_slice(thread_id.as_bytes());
+        out
+    };
     if let Some(receipt) = receipt {
         aad.extend_from_slice(b"\0catbird.labyrinth.owner_receipt_v1\0");
         serde_ipld_dagcbor::to_writer(
@@ -669,12 +708,7 @@ pub fn seal_owner_control_marker_unchecked_for_test(
 }
 
 /// Decrypt an owner record; `epoch_root` is the root of `msg.epoch_seq`.
-///
-/// Only [`OWNER_VERSION`] (`5`) under [`Suite::DndkGcm`] is accepted.
 pub fn open_owner_content(epoch_root: &[u8; 32], msg: &OwnerMessage) -> Result<OwnerContent> {
-    if msg.version != OWNER_VERSION {
-        return Err(Error::Unsupported(msg.version));
-    }
     let key = owner_message_key_versioned(msg.version, epoch_root, msg.epoch_seq, &msg.thread_id)?;
     let aad = owner_aad(
         msg.version,
@@ -683,8 +717,15 @@ pub fn open_owner_content(epoch_root: &[u8; 32], msg: &OwnerMessage) -> Result<O
         msg.timestamp,
         msg.sequencer_receipt.as_ref(),
     )?;
-    let decrypted = aead::decrypt_suite(Suite::DndkGcm, &key, &aad, &msg.encrypted)?;
+    let decrypted = if msg.version >= 5 {
+        aead::decrypt_suite(Suite::DndkGcm, &key, &aad, &msg.encrypted)?
+    } else {
+        aead::decrypt(&key, &aad, &msg.encrypted)?
+    };
     let content = unpad_vec(decrypted)?;
+    if msg.version < 5 {
+        return Ok(OwnerContent::Frame(content));
+    }
     decode_owner_v5_content(content, msg.sequencer_receipt.is_some())
 }
 
@@ -1437,11 +1478,44 @@ pub fn verify_sender_device(sealed: &SealedMessage, allowed: &[[u8; 32]]) -> Res
 mod tests {
     use super::*;
     use crate::encoding::minos_salt;
+    use crate::padding::pad;
+
+    fn sender_aad(
+        mek_id: &[u8; 12],
+        message_id: &str,
+        sender_pk: &[u8; 32],
+        thread_id: &str,
+        ts: u64,
+    ) -> Vec<u8> {
+        with_sender_aad(mek_id, message_id, sender_pk, thread_id, ts, |a| a.to_vec())
+    }
 
     #[test]
-    fn owner_key_accepts_only_v5() {
+    fn owner_key_versions_follow_the_paper() {
         let root = [5u8; 32];
-        let v5 = owner_message_key_versioned(OWNER_VERSION, &root, 7, "t").unwrap();
+        let v3 = owner_message_key(&root, 7, "t");
+        assert_eq!(
+            *v3,
+            kdf32(
+                &root,
+                None,
+                b"message_key_in_epoch_7_cipher_version_3_thread_t"
+            )
+        );
+        let v0 = owner_message_key_versioned(0, &root, 7, "t").unwrap();
+        assert_eq!(*v0, kdf32(&root, Some(b"t"), b"message_key_in_epoch_7"));
+        let v2 = owner_message_key_versioned(2, &root, 7, "t").unwrap();
+        assert_eq!(
+            *v2,
+            kdf32(&root, Some(b"t"), b"message_key_in_epoch_7cipher_version_2")
+        );
+        let v4 = owner_message_key_versioned(4, &root, 7, "t").unwrap();
+        assert_ne!(*v4, *v3);
+        assert_eq!(
+            owner_message_key_versioned(1, &root, 7, "t").unwrap_err(),
+            Error::Unsupported(1)
+        );
+        let v5 = owner_message_key_versioned(5, &root, 7, "t").unwrap();
         assert_eq!(
             *v5,
             kdf32(
@@ -1450,29 +1524,28 @@ mod tests {
                 b"message_key_in_epoch_7_cipher_version_5_thread_t"
             )
         );
-        for v in [0u8, 1, 2, 3, 4, 6, 255] {
-            assert_eq!(
-                owner_message_key_versioned(v, &root, 7, "t").unwrap_err(),
-                Error::Unsupported(v),
-                "version {v}"
-            );
-            assert_eq!(
-                owner_aad(v, "t", "m", 1, None).unwrap_err(),
-                Error::Unsupported(v),
-                "aad version {v}"
-            );
-        }
+        assert!(owner_message_key_versioned(6, &root, 7, "t").is_err());
     }
 
     #[test]
-    fn non_v5_owner_messages_are_rejected() {
+    fn older_versions_decrypt() {
         let root = [6u8; 32];
-        let valid = seal_owner(&root, 2, "th", "m", 1, b"hello").unwrap();
-        for v in [0u8, 1, 2, 3, 4, 6, 255] {
-            let mut msg = valid.clone();
-            msg.version = v;
-            assert_eq!(open_owner(&root, &msg), Err(Error::Unsupported(v)));
-            assert_eq!(open_owner_content(&root, &msg), Err(Error::Unsupported(v)));
+        for v in [0u8, 2, 4] {
+            let key = owner_message_key_versioned(v, &root, 2, "th").unwrap();
+            let msg = OwnerMessage {
+                thread_id: "th".into(),
+                message_id: "m".into(),
+                seq: None,
+                timestamp: 1,
+                epoch_seq: 2,
+                version: v,
+                encrypted: aead::seal(&key, b"message_thread_th", &pad(b"old")).unwrap(),
+                sequencer_receipt: None,
+            };
+            assert_eq!(open_owner(&root, &msg).unwrap(), b"old");
+            let mut v1 = msg.clone();
+            v1.version = 1;
+            assert_eq!(open_owner(&root, &v1), Err(Error::Unsupported(1)));
         }
     }
 
@@ -1504,10 +1577,10 @@ mod tests {
             open_owner_content(&root, &any).unwrap(),
             OwnerContent::Tombstone { author: None }
         );
-        // Downgrading the version byte is refused with Error::Unsupported.
+        // Downgrading the version byte changes key and AAD: refused.
         let mut v3 = m.clone();
         v3.version = 3;
-        assert_eq!(open_owner(&root, &v3), Err(Error::Unsupported(3)));
+        assert_eq!(open_owner(&root, &v3), Err(Error::Decrypt));
     }
 
     #[test]
@@ -1524,9 +1597,10 @@ mod tests {
         let mek = Mek::generate(&[[1; 32]]).unwrap();
         let sealed = seal_sender(&mek, "t", "m", 5, b"hi", &t).unwrap();
         assert_eq!(open_sender(&sealed, "t", &mek).unwrap(), b"hi");
-        // Valid signature over a ciphertext labelled with the retired v1.0 suite byte 0x01.
-        let mut ct = sealed.signed_enc_message[64..].to_vec();
-        ct[0] = 0x01;
+        // Same key, AAD and a valid signature, but sealed under suite 0x01.
+        let key = sender_message_key(&mek, "t", "m", 5);
+        let aad = sender_aad(mek.id(), "m", &sealed.sender_transport_pub, "t", 5);
+        let ct = aead::encrypt(Suite::GcmExtended, &key, &aad, &pad(b"hi")).unwrap();
         let sig = t.sign_transport(&[MESSAGE_SIG_PREFIX, &ct].concat());
         let mut down = sealed.clone();
         down.signed_enc_message = [sig.as_slice(), &ct].concat();
@@ -1534,10 +1608,46 @@ mod tests {
     }
 
     #[test]
+    fn legacy_owner_messages_still_accept_the_v10_suite() {
+        let root = [5u8; 32];
+        for version in [0u8, 2, 3, 4] {
+            let key = owner_message_key_versioned(version, &root, 2, "th").unwrap();
+            let m = OwnerMessage {
+                thread_id: "th".into(),
+                message_id: "m".into(),
+                seq: None,
+                timestamp: 1,
+                epoch_seq: 2,
+                version,
+                encrypted: aead::encrypt(
+                    Suite::GcmExtended,
+                    &key,
+                    &owner_aad(version, "th", "m", 1, None).unwrap(),
+                    &pad(b"old"),
+                )
+                .unwrap(),
+                sequencer_receipt: None,
+            };
+            assert_eq!(open_owner(&root, &m).unwrap(), b"old");
+        }
+    }
+
+    #[test]
     fn v5_owner_messages_refuse_the_v10_suite() {
         let root = [5u8; 32];
-        let mut m = seal_owner(&root, 2, "th", "m", 1, b"tampered").unwrap();
-        m.encrypted[0] = 0x01;
+        let key = owner_message_key_versioned(OWNER_VERSION, &root, 2, "th").unwrap();
+        let aad = owner_aad(OWNER_VERSION, "th", "m", 1, None).unwrap();
+        let plaintext = pad_slices(&[&[KIND_FRAME], b"tampered"]);
+        let m = OwnerMessage {
+            thread_id: "th".into(),
+            message_id: "m".into(),
+            seq: None,
+            timestamp: 1,
+            epoch_seq: 2,
+            version: OWNER_VERSION,
+            encrypted: aead::encrypt(Suite::GcmExtended, &key, &aad, &plaintext).unwrap(),
+            sequencer_receipt: None,
+        };
         assert_eq!(open_owner(&root, &m), Err(Error::Unsupported(0x01)));
         assert_eq!(open_owner_content(&root, &m), Err(Error::Unsupported(0x01)));
     }

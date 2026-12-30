@@ -180,7 +180,7 @@ fn envelope_wraps_draft_blob() {
     env.extend(hx(&a1["nonce"]));
     env.extend(hx(&a1["sealed"]));
     assert_eq!(
-        aead::decrypt_suite(Suite::DndkGcm, &key, &hx(&a1["aad"]), &env).unwrap(),
+        aead::decrypt(&key, &hx(&a1["aad"]), &env).unwrap(),
         hx(&a1["plaintext"])
     );
 }

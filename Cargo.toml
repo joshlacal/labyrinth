@@ -68,6 +68,7 @@ web-time = "1.1"
 aes = "0.9"
 aes-gcm = { workspace = true }
 blake3 = "1.8"
+chacha20 = { version = "0.10", features = ["xchacha"] }
 hkdf = { workspace = true }
 hmac = { workspace = true }
 sha2 = { workspace = true }
@@ -93,10 +94,10 @@ getrandom = { workspace = true, features = ["wasm_js"] }
 petrel-spaces = { workspace = true, features = ["wasm"] }
 
 [features]
-default = []
-# Deprecated compatibility alias retained until external `catbird-mls-web`
-# drops `features = ["space"]`; Spaces-only storage is always enabled in
-# clean-slate Labyrinth. Scheduled for removal in phase two (see docs/SPEC.md).
+default = ["space"]
+# Retained as an unconditional no-op alias for downstream feature flags
+# (catbird-mls-web still declares `features = ["space"]`);
+# Spaces-only storage is always enabled in clean-slate Labyrinth.
 space = []
 sim = []
 

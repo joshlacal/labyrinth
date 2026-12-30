@@ -8,24 +8,21 @@ use labyrinth::padding;
 use labyrinth::sign::{Ed25519Transport, TransportSigner, XSigningKey, verify_transport};
 
 #[test]
-fn padded_message_round_trip_dndk_gcm() {
+fn padded_message_round_trip_under_both_suites() {
     let key = [0x24u8; 32];
-    for len in [0usize, 9, 10, 11, 255, 256, 1 << 16] {
-        let msg: Vec<u8> = (0..len).map(|i| i as u8).collect();
-        let ct = aead::encrypt(
-            Suite::DndkGcm,
-            &key,
-            b"message_thread_t",
-            &padding::pad(&msg),
-        )
-        .unwrap();
-        let overhead = 1 + 24 + 16 + 32;
-        assert_eq!(ct.len(), overhead + 4 + padding::padme_len(len));
-        let pt = padding::unpad(
-            &aead::decrypt_suite(Suite::DndkGcm, &key, b"message_thread_t", &ct).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(pt, msg);
+    for suite in [Suite::GcmExtended, Suite::DndkGcm] {
+        for len in [0usize, 9, 10, 11, 255, 256, 1 << 16] {
+            let msg: Vec<u8> = (0..len).map(|i| i as u8).collect();
+            let ct = aead::encrypt(suite, &key, b"message_thread_t", &padding::pad(&msg)).unwrap();
+            let overhead = match suite {
+                Suite::GcmExtended => 1 + 28 + 16,
+                Suite::DndkGcm => 1 + 24 + 16 + 32,
+            };
+            assert_eq!(ct.len(), overhead + 4 + padding::padme_len(len));
+            let pt =
+                padding::unpad(&aead::decrypt(&key, b"message_thread_t", &ct).unwrap()).unwrap();
+            assert_eq!(pt, msg);
+        }
     }
 }
 
@@ -38,24 +35,18 @@ fn padding_hides_small_length_differences() {
 }
 
 #[test]
-fn wrong_key_aad_and_v10_suite_fail() {
+fn wrong_key_and_aad_fail() {
     let ct = aead::seal(&[1u8; 32], b"epoch_data_metadata", b"7").unwrap();
     assert_eq!(
-        aead::decrypt_suite(Suite::DndkGcm, &[2u8; 32], b"epoch_data_metadata", &ct),
+        aead::decrypt(&[2u8; 32], b"epoch_data_metadata", &ct),
         Err(Error::Decrypt)
     );
     assert_eq!(
-        aead::decrypt_suite(Suite::DndkGcm, &[1u8; 32], b"epoch_data_metadatA", &ct),
+        aead::decrypt(&[1u8; 32], b"epoch_data_metadatA", &ct),
         Err(Error::Decrypt)
     );
-    let mut v10 = ct.clone();
-    v10[0] = 0x01;
     assert_eq!(
-        aead::decrypt_suite(Suite::DndkGcm, &[1u8; 32], b"epoch_data_metadata", &v10),
-        Err(Error::Unsupported(0x01))
-    );
-    assert_eq!(
-        aead::decrypt_suite(Suite::DndkGcm, &[1u8; 32], b"epoch_data_metadata", &ct).unwrap(),
+        aead::decrypt(&[1u8; 32], b"epoch_data_metadata", &ct).unwrap(),
         b"7"
     );
 }
