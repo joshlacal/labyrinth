@@ -139,18 +139,6 @@ pub fn vdevice_key(
     out
 }
 
-/// Remaining admission headroom reported by the recovery-share custodian
-/// (for example, from `blue.catbird.partridge.listRecoveryShares`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ShareQuota {
-    /// Additional live shares this account may store before hitting
-    /// [`crate::Error::RecoveryShareLimitReached`].
-    pub remaining_live_shares: usize,
-    /// Additional share admissions permitted before hitting
-    /// [`crate::Error::RecoveryTombstoneLimitReached`].
-    pub remaining_tombstones: usize,
-}
-
 /// Where version-3 recovery shares live: the account's home delivery
 /// service. Partridge never sends a share to the PDS.
 ///
@@ -196,14 +184,6 @@ pub trait ShareStore: MaybeSend + MaybeSync {
     ///
     /// Returns `Ok(None)` when the backend does not expose share listing.
     async fn list_shares(&self) -> Result<Option<Vec<[u8; 16]>>> {
-        Ok(None)
-    }
-
-    /// Optionally report remaining live-share and tombstone admission capacity
-    /// for this account (for example, from `listRecoveryShares`).
-    ///
-    /// Returns `Ok(None)` when the backend does not expose quota headroom.
-    async fn share_quota(&self) -> Result<Option<ShareQuota>> {
         Ok(None)
     }
 }

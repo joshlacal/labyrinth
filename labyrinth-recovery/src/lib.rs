@@ -2111,7 +2111,7 @@ async fn list_recovery_shares(
         last_verified_at: Option<String>,
     }
     let did_for_read = did.clone();
-    let (rows, live_for_did, live_total): (Vec<ListShareRow>, i64, i64) = state
+    let rows: Vec<ListShareRow> = state
         .db
         .read(move |conn| {
             let mut stmt = conn.prepare(
@@ -2138,14 +2138,7 @@ async fn list_recovery_shares(
                     },
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            let live_for_did: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM recovery_shares WHERE did = ?1",
-                params![&did_for_read],
-                |row| row.get(0),
-            )?;
-            let live_total: i64 =
-                conn.query_row("SELECT COUNT(*) FROM recovery_shares", [], |row| row.get(0))?;
-            Ok((rows, live_for_did, live_total))
+            Ok(rows)
         })
         .await?;
 
@@ -2190,28 +2183,7 @@ async fn list_recovery_shares(
         shares.push(item);
     }
 
-    let live_shares = live_for_did as usize;
-    let remaining_live_shares = MAX_SHARES_PER_DID.saturating_sub(live_shares);
-    let tombstones_for_did = tombstones.count_for_did(&did);
-    let did_tombstone_headroom = state
-        .max_tombstones_per_did
-        .saturating_sub(tombstones_for_did.saturating_add(live_shares));
-    let global_tombstone_headroom = state
-        .max_tombstones_total
-        .saturating_sub(tombstones.total_count().saturating_add(live_total as usize));
-    let remaining_tombstones = did_tombstone_headroom.min(global_tombstone_headroom);
-
-    let mut out = json!({
-        "shares": shares,
-        "quota": {
-            "liveShares": live_shares,
-            "maxLiveShares": MAX_SHARES_PER_DID,
-            "remainingLiveShares": remaining_live_shares,
-            "tombstones": tombstones_for_did,
-            "maxTombstones": state.max_tombstones_per_did,
-            "remainingTombstones": remaining_tombstones,
-        },
-    });
+    let mut out = json!({ "shares": shares });
     if let Some(c) = next_cursor {
         out["cursor"] = json!(c);
     }

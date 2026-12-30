@@ -3053,22 +3053,6 @@ impl Labyrinth {
 
         // Stage every replacement / new passkey bundle and verify each newly
         // stored V3 share with `get_share` readback BEFORE committing the epoch.
-        let shares_to_stage = staged_replacements
-            .iter()
-            .filter(|staged| staged.share.is_some())
-            .count();
-        if shares_to_stage > 0
-            && let Some(shares) = &self.shares
-            && let Some(quota) = shares.store.share_quota().await?
-        {
-            if shares_to_stage > quota.remaining_live_shares {
-                return Err(Error::RecoveryShareLimitReached);
-            }
-            if shares_to_stage > quota.remaining_tombstones {
-                return Err(Error::RecoveryTombstoneLimitReached);
-            }
-        }
-
         let mut staged_bundles: Vec<[u8; 16]> = Vec::new();
         let mut staged_shares: Vec<[u8; 16]> = Vec::new();
         let mut committed_rekeyed: Vec<RekeyedRecovery> = Vec::new();

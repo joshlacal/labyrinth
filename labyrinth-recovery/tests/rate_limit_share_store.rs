@@ -10,7 +10,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use labyrinth::Error;
 use labyrinth::recovery_share::{
-    RecoveryShare, ShareQuota, ShareStore, fetch_verifier, map_custodian_http_status,
+    RecoveryShare, ShareStore, fetch_verifier, map_custodian_http_status,
 };
 use labyrinth::virtual_device::Mechanism;
 use labyrinth_protocol::RecoveryTransitKeypair;
@@ -28,7 +28,6 @@ const ALICE_DID: &str = "did:plc:alicealicealicealicealic";
 const PUT_RECOVERY_SHARE: &str = "blue.catbird.partridge.putRecoveryShare";
 const GET_RECOVERY_SHARE: &str = "blue.catbird.partridge.getRecoveryShare";
 const DELETE_RECOVERY_SHARE: &str = "blue.catbird.partridge.deleteRecoveryShare";
-const LIST_RECOVERY_SHARES: &str = "blue.catbird.partridge.listRecoveryShares";
 
 fn at_bytes(bytes: &[u8]) -> Value {
     json!({ "$bytes": STANDARD.encode(bytes) })
@@ -170,52 +169,6 @@ impl ShareStore for HttpShareStore {
             Err(Error::Backend(format!("delete failed: {}", res.status())))
         }
     }
-
-    async fn share_quota(&self) -> labyrinth::Result<Option<ShareQuota>> {
-        let res = self
-            .client
-            .get(format!("{}/xrpc/{LIST_RECOVERY_SHARES}", self.base_url))
-            .header(
-                "authorization",
-                self.caller.bearer(SERVICE_DID, LIST_RECOVERY_SHARES),
-            )
-            .send()
-            .await
-            .map_err(|e| Error::Backend(e.to_string()))?;
-        if res.status() != StatusCode::OK {
-            let status = res.status().as_u16();
-            let retry_after = res
-                .headers()
-                .get(RETRY_AFTER)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned);
-            let body = res.text().await.unwrap_or_default();
-            return Err(map_custodian_http_status(
-                status,
-                retry_after.as_deref(),
-                &body,
-            ));
-        }
-        let body: Value = res
-            .json()
-            .await
-            .map_err(|e| Error::Backend(e.to_string()))?;
-        let Some(quota) = body.get("quota") else {
-            return Ok(None);
-        };
-        let remaining_live_shares = quota["remainingLiveShares"]
-            .as_u64()
-            .ok_or_else(|| Error::Backend("missing remainingLiveShares".into()))?
-            as usize;
-        let remaining_tombstones = quota["remainingTombstones"]
-            .as_u64()
-            .ok_or_else(|| Error::Backend("missing remainingTombstones".into()))?
-            as usize;
-        Ok(Some(ShareQuota {
-            remaining_live_shares,
-            remaining_tombstones,
-        }))
-    }
 }
 
 #[tokio::test]
@@ -322,9 +275,6 @@ async fn custodian_live_share_quota_maps_to_typed_error_without_retry_after() {
             .unwrap();
     }
 
-    let quota = store.share_quota().await.unwrap().expect("quota present");
-    assert_eq!(quota.remaining_live_shares, 0);
-
     // The 33rd share hits non-429 quota status with no Retry-After header and
     // maps to Error::RecoveryShareLimitReached (never RecoveryShareRateLimited).
     let overflow_vid = [0xffu8; 16];
@@ -359,10 +309,13 @@ async fn custodian_live_share_quota_maps_to_typed_error_without_retry_after() {
         .unwrap_err();
     assert_eq!(err, Error::RecoveryShareLimitReached);
 
-    // Deleting an existing share remains exempt from quota caps.
+    // Deleting an existing share remains exempt from quota caps and frees a
+    // live-share slot so the new share can be stored.
     store.delete_share(&[0u8; 16]).await.unwrap();
-    let quota_after_delete = store.share_quota().await.unwrap().expect("quota present");
-    assert_eq!(quota_after_delete.remaining_live_shares, 1);
+    store
+        .put_share(&overflow_vid, &share, &overflow_verifier, Mechanism::Code)
+        .await
+        .unwrap();
 
     server.shutdown().await;
 }
@@ -418,9 +371,6 @@ async fn custodian_tombstone_quota_maps_to_typed_error_without_retry_after() {
             .unwrap();
         store.delete_share(&vid).await.unwrap();
     }
-
-    let quota = store.share_quota().await.unwrap().expect("quota present");
-    assert_eq!(quota.remaining_tombstones, 0);
 
     // Put fails with non-429 quota status, no Retry-After, and maps to RecoveryTombstoneLimitReached.
     let vid_3 = [3u8; 16];
