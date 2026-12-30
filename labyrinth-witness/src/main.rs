@@ -5,41 +5,16 @@
 use std::path::PathBuf;
 
 use labyrinth_service_auth::network_key_resolver;
+use labyrinth_service_common::{init_tracing, parse_bool_env, shutdown_signal};
 use labyrinth_witness::{
     WitnessConfig, WitnessError, WitnessServer, WitnessState, load_signing_key_file,
     parse_signing_key_hex,
 };
 use zeroize::Zeroizing;
 
-fn parse_bool_env(name: &str) -> bool {
-    std::env::var(name)
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-}
-
-/// Resolve on SIGTERM, which service managers and `docker stop` send, or on Ctrl-C.
-async fn shutdown_signal() -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut terminate = signal(SignalKind::terminate())?;
-        tokio::select! {
-            _ = terminate.recv() => Ok(()),
-            interrupted = tokio::signal::ctrl_c() => interrupted,
-        }
-    }
-    #[cfg(not(unix))]
-    tokio::signal::ctrl_c().await
-}
-
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    init_tracing();
 
     let bind_addr =
         std::env::var("LABYRINTH_WITNESS_BIND").unwrap_or_else(|_| "127.0.0.1:8081".to_owned());

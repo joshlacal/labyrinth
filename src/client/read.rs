@@ -495,12 +495,10 @@ pub(super) enum OwnerReadMode<'a> {
     /// Decrypt and verify all selected owner records (`load_owner_thread`,
     /// `open_owner_record`, archive/re-archive, or unreadable conversation Space).
     Full,
-    /// Healthy conversation Space (`space_readable`, no gaps, no quarantined peers):
-    /// only delete-for-me tombstones (`seq = None`, `sequencer_receipt = None`) are needed.
-    TombstonesOnly,
-    /// Degraded conversation Space (`space_readable`, with gaps or quarantined peers):
+    /// Readable conversation Space (`space_readable == true`):
     /// skip committed messages already in `space_message_ids` and control markers
-    /// already in `space_control_seqs`, while always checking tombstone candidates.
+    /// already in `space_control_seqs`, while opening missing owner records,
+    /// shredded markers, and delete-for-me tombstones.
     FillSpaceGaps {
         space_message_ids: &'a HashSet<String>,
         space_control_seqs: &'a HashSet<u64>,
@@ -770,21 +768,19 @@ impl Labyrinth {
             &mut roster_membership,
         )
         .await?;
-        let space_gaps = detect_receipt_seq_gaps(&h.messages, &h.control_markers);
         let space_message_ids: HashSet<String> =
             h.messages.iter().map(|m| m.message_id.clone()).collect();
         let space_control_seqs: HashSet<u64> =
             h.control_markers.iter().map(|c| c.marker.seq).collect();
-        // An admitted Space is authoritative for message copies without gaps
-        // or unreachable/quarantined peer shards. When `space_readable == false`,
-        // when conversation-Space batches have missing `I13` seq gaps, OR when
-        // any peer shard failed/quarantined (which can hide edge sequences),
-        // merge verified `ownerBatch` copies for message IDs absent from the
-        // conversation Space (`CB-45`, `P2-6`).
+        // An admitted Space is authoritative for message copies it already
+        // supplies. Whenever `space_readable` is true, use set-difference gap
+        // filling so committed owner copies already in `space_message_ids` and
+        // control markers already in `space_control_seqs` skip decryption and
+        // directory verification, while missing edge/interior sequences,
+        // owner-only records, shredded markers, and tombstones are still read
+        // (`CB-45`, `P2-6`).
         let owner_mode = if !h.space_readable {
             OwnerReadMode::Full
-        } else if space_gaps.is_empty() && h.quarantined.is_empty() {
-            OwnerReadMode::TombstonesOnly
         } else {
             OwnerReadMode::FillSpaceGaps {
                 space_message_ids: &space_message_ids,
@@ -1174,13 +1170,6 @@ impl Labyrinth {
                 }
                 match mode {
                     OwnerReadMode::Full => {}
-                    OwnerReadMode::TombstonesOnly => {
-                        // Delete-for-me tombstones always set `seq = None` and
-                        // `sequencer_receipt = None` (`seal_owner_tombstone`).
-                        if m.sequencer_receipt.is_some() || m.seq.is_some() {
-                            continue;
-                        }
-                    }
                     OwnerReadMode::FillSpaceGaps {
                         space_message_ids,
                         space_control_seqs,
@@ -1199,7 +1188,7 @@ impl Labyrinth {
                 }
                 let selected = keep(&m.message_id, m.timestamp);
                 if m.timestamp > i64::MAX as u64 {
-                    if selected && !matches!(mode, OwnerReadMode::TombstonesOnly) {
+                    if selected {
                         h.undecryptable.push(Undecryptable {
                             message_id: m.message_id,
                             timestamp: m.timestamp,
@@ -1221,12 +1210,6 @@ impl Labyrinth {
                         Err(err) => Err(err),
                     }
                 };
-                if matches!(mode, OwnerReadMode::TombstonesOnly) {
-                    if let Ok(OwnerContent::Tombstone { author }) = opened {
-                        tombstones.push((m.message_id, author));
-                    }
-                    continue;
-                }
                 match opened {
                     Ok(OwnerContent::Frame(frame)) if selected => {
                         if let OwnerReadMode::FillSpaceGaps {
