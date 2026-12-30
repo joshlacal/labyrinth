@@ -34,7 +34,6 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS_DIR = REPO_ROOT / ".github" / "workflows"
 
 EXPECTED_HOSTED_ONLY_WORKFLOWS = {
-    "cache-cleanup.yml",
     "cargo-dependency-updates.yml",
     "docs-pages.yml",
     "release.yml",
