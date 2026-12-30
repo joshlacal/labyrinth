@@ -3,21 +3,17 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use zeroize::Zeroizing;
-
 use super::Labyrinth;
 use crate::async_util::{DEFAULT_CONCURRENCY, join2, map_bounded_all};
-use crate::epoch::EpochKeys as _;
 use crate::mailbox::EpochPublic;
 use crate::mek::{self, Mek, MekRecord};
 use crate::message::{
-    ArchivedReceipt, ControlSeqMarker, MlsTranscriptBinding, OwnerMessage, SealedMessage,
-    seal_sender, seal_sender_committed, seal_sender_control_marker,
-    seal_sender_control_marker_unchecked_for_test, seal_sender_mls_bound,
+    ArchivedReceipt, ControlSeqMarker, MlsTranscriptBinding, seal_sender, seal_sender_committed,
+    seal_sender_control_marker, seal_sender_control_marker_unchecked_for_test,
+    seal_sender_mls_bound,
 };
-use crate::padding::padme_len;
+use crate::records::defs::SealedMessageDef;
 use crate::records::{BATCH_BYTE_BUDGET, Batch, MAX_BATCH_ITEMS, MekDistribution, OwnerBatch};
-use crate::sign::TransportSigner;
 use crate::store::{ChatDeviceKey, MailboxDirectory};
 use crate::{Error, Result};
 
@@ -112,6 +108,159 @@ pub struct FlushedBatch {
     pub owner: bool,
 }
 
+/// Which outbox lane a flush result or failure belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum OutboxLane {
+    /// Conversation Space sender batch (`outbox`).
+    Sender,
+    /// Personal mailbox owner batch (`owner_outbox`).
+    Owner,
+}
+
+/// Classification of a per-thread flush failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlushFailureKind {
+    /// Cryptographic, attestation, pinning, or integrity verification failure
+    /// (such as [`Error::Unattested`], [`Error::BadSignature`],
+    /// [`Error::EpochRollback`], [`Error::DirectoryFork`],
+    /// [`Error::WriterRollback`], [`Error::WrongEpoch`], or
+    /// [`Error::RosterMismatch`]). Callers must surface or quarantine these
+    /// rather than blindly retrying them as transient transport errors.
+    Verification,
+    /// Transient or operational failure (such as [`Error::Backend`],
+    /// [`Error::Conflict`], or [`Error::DirectoryIncomplete`]) that may
+    /// succeed on a subsequent flush attempt.
+    Retryable,
+}
+
+/// A single per-thread, per-lane flush failure recorded in [`FlushReport`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadFlushFailure {
+    pub thread_id: String,
+    pub lane: OutboxLane,
+    pub kind: FlushFailureKind,
+    pub error: Error,
+}
+
+/// Structured, deterministic outcome of [`Labyrinth::flush_report`] or
+/// [`Labyrinth::flush_thread_report`].
+///
+/// Preserves every [`FlushedBatch`] receipt that succeeded even when other
+/// threads fail, records results in deterministic sorted `(lane, thread_id)`
+/// order (sender batches in sorted `thread_id` order, then owner batches in
+/// sorted `thread_id` order), and separates [`Self::verification_errors`] from
+/// [`Self::retryable_errors`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FlushReport {
+    /// Every batch that was durably written, in deterministic sorted
+    /// `(lane, thread_id)` order.
+    pub flushed: Vec<FlushedBatch>,
+    /// Verification/trust failures, in deterministic sorted
+    /// `(lane, thread_id)` order.
+    pub verification_errors: Vec<ThreadFlushFailure>,
+    /// Retryable/operational failures, in deterministic sorted
+    /// `(lane, thread_id)` order.
+    pub retryable_errors: Vec<ThreadFlushFailure>,
+}
+
+impl FlushReport {
+    /// True if every attempted thread/lane flushed without error.
+    pub fn is_ok(&self) -> bool {
+        self.verification_errors.is_empty() && self.retryable_errors.is_empty()
+    }
+
+    /// True if at least one verification/trust failure occurred.
+    pub fn has_verification_errors(&self) -> bool {
+        !self.verification_errors.is_empty()
+    }
+
+    /// True if at least one retryable/operational failure occurred.
+    pub fn has_retryable_errors(&self) -> bool {
+        !self.retryable_errors.is_empty()
+    }
+
+    /// Collapses this report into a single [`Result`], deterministically
+    /// preferring the first verification error over any retryable error
+    /// regardless of thread ordering.
+    ///
+    /// Callers that need the completed [`FlushedBatch`] receipts alongside
+    /// per-thread failures should inspect [`FlushReport`] directly via
+    /// [`Labyrinth::flush_report`] or [`Labyrinth::flush_thread_report`].
+    pub fn into_result(self) -> Result<Vec<FlushedBatch>> {
+        if let Some(failure) = self.verification_errors.into_iter().next() {
+            return Err(failure.error);
+        }
+        if let Some(failure) = self.retryable_errors.into_iter().next() {
+            return Err(failure.error);
+        }
+        Ok(self.flushed)
+    }
+
+    fn record_failure(&mut self, thread_id: &str, lane: OutboxLane, error: Error) {
+        let kind = classify_flush_error(&error);
+        let failure = ThreadFlushFailure {
+            thread_id: thread_id.to_owned(),
+            lane,
+            kind,
+            error,
+        };
+        match kind {
+            FlushFailureKind::Verification => self.verification_errors.push(failure),
+            FlushFailureKind::Retryable => self.retryable_errors.push(failure),
+        }
+    }
+}
+
+fn classify_flush_error(error: &Error) -> FlushFailureKind {
+    match error {
+        Error::Decrypt
+        | Error::BadSignature
+        | Error::BadPublicKey
+        | Error::Malformed(_)
+        | Error::NotEpochMember
+        | Error::BadRecoveryCode
+        | Error::DeviceTampered
+        | Error::Unsupported(_)
+        | Error::EpochTruncated { .. }
+        | Error::EpochRollback { .. }
+        | Error::DirectoryFork { .. }
+        | Error::Unattested
+        | Error::NotRecipient
+        | Error::RosterMismatch
+        | Error::WrongEpoch
+        | Error::MekMismatch
+        | Error::EpochSquatted { .. }
+        | Error::MemberTampered { .. }
+        | Error::ReceiptCommitmentMismatch
+        | Error::WriterRollback { .. }
+        | Error::Unauthenticated(_)
+        | Error::WriterWithheld { .. }
+        | Error::UnsupportedCodeVersion
+        | Error::RosterUnconfirmed
+        | Error::Shredded
+        | Error::RecoveryCodeWrongLength { .. }
+        | Error::RecoveryCodeTooManyInvalidChars { .. }
+        | Error::RecoveryCodeUncorrectable
+        | Error::OtcInvalidFormat
+        | Error::OtcCodeMismatch
+        | Error::OtcAttemptsExhausted => FlushFailureKind::Verification,
+        Error::Conflict
+        | Error::PendingWrites
+        | Error::Forbidden
+        | Error::Backend(_)
+        | Error::DirectoryIncomplete { .. }
+        | Error::NotFound(_)
+        | Error::Rng
+        | Error::EpochUnanchored { .. }
+        | Error::RecoveryRekeyRequired
+        | Error::NotSupported(_)
+        | Error::RecoveryShareUnavailable
+        | Error::RecoveryShareRateLimited { .. }
+        | Error::StorageLimitExceeded(_)
+        | Error::HostStorageFull(_) => FlushFailureKind::Retryable,
+    }
+}
+
 /// What [`Labyrinth::archive_outgoing`] wrote.
 #[derive(Clone, Debug, Default)]
 pub struct ArchiveOutcome {
@@ -140,135 +289,6 @@ pub struct RosterExclusion {
 pub struct ResolvedRoster {
     pub roster: Vec<(String, EpochPublic)>,
     pub excluded: Vec<RosterExclusion>,
-}
-
-/// Validated, unsealed sender-mode item buffered until [`Labyrinth::flush`]
-/// resolves current directory heads, selects/mints a valid MEK, and seals it.
-pub(super) struct PendingSenderItem {
-    pub(super) message_id: String,
-    timestamp: u64,
-    payload: PendingOutgoingPayload,
-}
-
-enum PendingOutgoingPayload {
-    Plain {
-        frame: Zeroizing<Vec<u8>>,
-    },
-    Committed {
-        frame_nonce: Zeroizing<[u8; 32]>,
-        payload_bytes: Zeroizing<Vec<u8>>,
-        receipt: Box<ArchivedReceipt>,
-        binding: Option<Box<MlsTranscriptBinding>>,
-    },
-    ControlMarker {
-        marker: Box<ControlSeqMarker>,
-        verify_marker: bool,
-    },
-}
-
-impl PendingSenderItem {
-    fn from_outgoing(message_id: &str, timestamp: u64, payload: OutgoingPayload<'_>) -> Self {
-        let payload = match payload {
-            OutgoingPayload::Plain(frame) => PendingOutgoingPayload::Plain {
-                frame: Zeroizing::new(frame.to_vec()),
-            },
-            OutgoingPayload::Committed {
-                frame_nonce,
-                payload_bytes,
-                receipt,
-                binding,
-                ..
-            } => PendingOutgoingPayload::Committed {
-                frame_nonce: Zeroizing::new(*frame_nonce),
-                payload_bytes: Zeroizing::new(payload_bytes.to_vec()),
-                receipt: Box::new(receipt.clone()),
-                binding: binding.cloned().map(Box::new),
-            },
-            OutgoingPayload::ControlMarker {
-                marker,
-                verify_marker,
-            } => PendingOutgoingPayload::ControlMarker {
-                marker: Box::new(marker.clone()),
-                verify_marker,
-            },
-        };
-        Self {
-            message_id: message_id.to_owned(),
-            timestamp,
-            payload,
-        }
-    }
-
-    /// Conservative pre-sealing JSON size estimate for [`BATCH_BYTE_BUDGET`].
-    fn estimated_json_len(&self) -> usize {
-        let (raw_inner, receipt_overhead) = match &self.payload {
-            PendingOutgoingPayload::Plain { frame } => (1 + frame.len(), 0),
-            PendingOutgoingPayload::Committed { payload_bytes, .. } => {
-                (1 + 32 + payload_bytes.len(), 550)
-            }
-            PendingOutgoingPayload::ControlMarker { .. } => (160, 0),
-        };
-        let padded = 4 + padme_len(raw_inner);
-        let signed_enc_len = padded + 128;
-        signed_enc_len.div_ceil(3) * 4 + self.message_id.len() + 200 + receipt_overhead
-    }
-
-    fn seal(
-        &self,
-        mek: &Mek,
-        thread_id: &str,
-        transport: &dyn TransportSigner,
-    ) -> Result<SealedMessage> {
-        match &self.payload {
-            PendingOutgoingPayload::Plain { frame } => seal_sender(
-                mek,
-                thread_id,
-                &self.message_id,
-                self.timestamp,
-                frame,
-                transport,
-            ),
-            PendingOutgoingPayload::Committed {
-                frame_nonce,
-                payload_bytes,
-                receipt,
-                binding: Some(mls_binding),
-            } => seal_sender_mls_bound(
-                mek,
-                thread_id,
-                &self.message_id,
-                self.timestamp,
-                frame_nonce,
-                payload_bytes,
-                receipt,
-                mls_binding,
-                transport,
-            ),
-            PendingOutgoingPayload::Committed {
-                frame_nonce,
-                payload_bytes,
-                receipt,
-                binding: None,
-            } => seal_sender_committed(
-                mek,
-                thread_id,
-                &self.message_id,
-                self.timestamp,
-                frame_nonce,
-                payload_bytes,
-                receipt,
-                transport,
-            ),
-            PendingOutgoingPayload::ControlMarker {
-                marker,
-                verify_marker: true,
-            } => seal_sender_control_marker(mek, thread_id, marker, transport),
-            PendingOutgoingPayload::ControlMarker {
-                marker,
-                verify_marker: false,
-            } => seal_sender_control_marker_unchecked_for_test(mek, thread_id, marker, transport),
-        }
-    }
 }
 
 enum OutgoingPayload<'a> {
@@ -773,178 +793,263 @@ impl Labyrinth {
             self.checkpoint_state()?;
         }
         full.push((self.did.clone(), me_public.clone()));
-        let mut pending_members: Vec<String> = full.iter().map(|(did, _)| did.clone()).collect();
-        pending_members.sort_unstable();
-        pending_members.dedup();
-
-        let pending_item = PendingSenderItem::from_outgoing(message_id, timestamp, payload);
-        let item_size = pending_item.estimated_json_len();
+        let heads: Vec<[u8; 32]> = full.iter().map(|(_, e)| e.head).collect();
+        let mut pending_roster: Vec<(String, [u8; 32])> = full
+            .iter()
+            .map(|(did, epoch)| (did.clone(), epoch.head))
+            .collect();
+        pending_roster.sort_unstable();
 
         let mut out = ArchiveOutcome::default();
+        let cached = self.meks.get(thread_id).and_then(|v| {
+            v.iter()
+                .rev()
+                .find(|m| m.reusable_for(&me, &heads))
+                .cloned()
+        });
         if self.outbox.get(thread_id).is_some_and(|v| !v.is_empty()) {
-            let members_changed = self.outbox_members.get(thread_id) != Some(&pending_members);
-            let pending_bytes: usize = self.outbox.get(thread_id).map_or(0, |v| {
-                v.iter().map(PendingSenderItem::estimated_json_len).sum()
+            let roster_changed = self.outbox_rosters.get(thread_id) != Some(&pending_roster);
+            let mek_changed = cached.as_ref().is_none_or(|c| {
+                self.outbox
+                    .get(thread_id)
+                    .and_then(|v| v.last())
+                    .is_some_and(|m| m.mek_id != *c.id())
             });
-            if members_changed
-                || (pending_bytes > 0 && pending_bytes + item_size > BATCH_BYTE_BUDGET)
-            {
+            if roster_changed || mek_changed {
                 out.flushed = self.flush_sender(thread_id).await?;
             }
         }
-        let (_, mek_written) = self
-            .ensure_mek_for_roster(thread_id, &me_public, &full)
-            .await?;
-        out.mek_written = mek_written;
+        let mek = match cached {
+            Some(m) => m,
+            None => {
+                let (_, keys) = self.my_keys(self.latest).await?;
+                self.seed_store_writer_floors();
+                let mut written = None;
+                for attempt in 0..FLUSH_CONFLICT_MAX_ATTEMPTS {
+                    let mut m = Mek::generate(&heads)?;
+                    let rec = mek::distribute_labyrinth(
+                        thread_id, &mut m, &self.did, &me_public, &keys, &full,
+                    )?;
+                    let wire = MekDistribution::from_record(&rec, Some(&me_public), self.now())?;
+                    match self.b.threads.create_mek(&wire).await {
+                        Ok(()) => {
+                            written = Some((m, rec));
+                            break;
+                        }
+                        Err(Error::Conflict) if attempt + 1 < FLUSH_CONFLICT_MAX_ATTEMPTS => {
+                            super::owner_state::conflict_backoff_jitter();
+                        }
+                        Err(err) => {
+                            self.replace_store_writer_floors();
+                            return Err(err);
+                        }
+                    }
+                }
+                let Some((m, rec)) = written else {
+                    self.replace_store_writer_floors();
+                    return Err(Error::Conflict);
+                };
+                self.meks
+                    .entry(thread_id.to_owned())
+                    .or_default()
+                    .push(m.clone());
+                let prev_floors = self.writer_floors.clone();
+                match self.merged_writer_floors() {
+                    Ok(merged) => {
+                        self.writer_floors = merged;
+                        self.replace_store_writer_floors();
+                    }
+                    Err(err) => {
+                        if let Some(v) = self.meks.get_mut(thread_id) {
+                            v.pop();
+                        }
+                        self.replace_store_writer_floors();
+                        return Err(err);
+                    }
+                }
+                // [CB-30] Persist exported state immediately after publishing a new MEK,
+                // before `flush_sender` / `flush` can fail or the app can be killed.
+                if let Err(err) = self.checkpoint_state() {
+                    if let Some(v) = self.meks.get_mut(thread_id) {
+                        v.pop();
+                    }
+                    self.writer_floors = prev_floors;
+                    self.replace_store_writer_floors();
+                    return Err(err);
+                }
+                out.mek_written = Some(rec);
+                m
+            }
+        };
+        let sealed = match payload {
+            OutgoingPayload::Plain(frame) => seal_sender(
+                &mek,
+                thread_id,
+                message_id,
+                timestamp,
+                frame,
+                self.transport.as_ref(),
+            )?,
+            OutgoingPayload::Committed {
+                frame_nonce,
+                payload_bytes,
+                receipt,
+                binding: Some(mls_binding),
+                ..
+            } => seal_sender_mls_bound(
+                &mek,
+                thread_id,
+                message_id,
+                timestamp,
+                frame_nonce,
+                payload_bytes,
+                receipt,
+                mls_binding,
+                self.transport.as_ref(),
+            )?,
+            OutgoingPayload::Committed {
+                frame_nonce,
+                payload_bytes,
+                receipt,
+                binding: None,
+                ..
+            } => seal_sender_committed(
+                &mek,
+                thread_id,
+                message_id,
+                timestamp,
+                frame_nonce,
+                payload_bytes,
+                receipt,
+                self.transport.as_ref(),
+            )?,
+            OutgoingPayload::ControlMarker {
+                marker,
+                verify_marker: true,
+            } => seal_sender_control_marker(&mek, thread_id, marker, self.transport.as_ref())?,
+            OutgoingPayload::ControlMarker {
+                marker,
+                verify_marker: false,
+            } => seal_sender_control_marker_unchecked_for_test(
+                &mek,
+                thread_id,
+                marker,
+                self.transport.as_ref(),
+            )?,
+        };
 
+        let mek_changed = self
+            .outbox
+            .get(thread_id)
+            .and_then(|v| v.last())
+            .is_some_and(|m| m.mek_id != sealed.mek_id);
+        if mek_changed {
+            out.flushed = self.flush_sender(thread_id).await?;
+        }
+        let pending = self.outbox.get(thread_id).map_or(0, |v| {
+            v.iter()
+                .map(SealedMessageDef::approx_json_len)
+                .sum::<usize>()
+        });
+        if pending > 0 && pending + SealedMessageDef::approx_json_len(&sealed) > BATCH_BYTE_BUDGET {
+            out.flushed = self.flush_sender(thread_id).await?;
+        }
         if self.outbox.get(thread_id).is_none_or(Vec::is_empty) {
-            self.outbox_members
-                .insert(thread_id.to_owned(), pending_members);
+            self.outbox_rosters
+                .insert(thread_id.to_owned(), pending_roster);
+        } else if self.outbox_rosters.get(thread_id) != Some(&pending_roster) {
+            return Err(Error::RosterMismatch);
         }
         let queue = self.outbox.entry(thread_id.to_owned()).or_default();
-        queue.push(pending_item);
+        queue.push(sealed);
         if queue.len() >= MAX_BATCH_ITEMS {
             out.flushed = self.flush_sender(thread_id).await?;
         }
         Ok(out)
     }
 
-    async fn ensure_mek_for_roster(
-        &mut self,
-        thread_id: &str,
-        me_public: &EpochPublic,
-        full: &[(String, EpochPublic)],
-    ) -> Result<(Mek, Option<MekRecord>)> {
-        let heads: Vec<[u8; 32]> = full.iter().map(|(_, e)| e.head).collect();
-        if let Some(cached) = self.meks.get(thread_id).and_then(|v| {
-            v.iter()
-                .rev()
-                .find(|m| m.reusable_for(&self.did, &heads))
-                .cloned()
-        }) {
-            return Ok((cached, None));
-        }
-        let (_, keys) = self.my_keys(self.latest).await?;
-        self.seed_store_writer_floors();
-        let mut written = None;
-        for attempt in 0..FLUSH_CONFLICT_MAX_ATTEMPTS {
-            let mut m = Mek::generate(&heads)?;
-            let rec =
-                mek::distribute_labyrinth(thread_id, &mut m, &self.did, me_public, &keys, full)?;
-            let wire = MekDistribution::from_record(&rec, Some(me_public), self.now())?;
-            match self.b.threads.create_mek(&wire).await {
-                Ok(()) => {
-                    written = Some((m, rec));
-                    break;
-                }
-                Err(Error::Conflict) if attempt + 1 < FLUSH_CONFLICT_MAX_ATTEMPTS => {
-                    super::owner_state::conflict_backoff_jitter();
-                }
-                Err(err) => {
-                    self.replace_store_writer_floors();
-                    return Err(err);
-                }
-            }
-        }
-        let Some((m, rec)) = written else {
-            self.replace_store_writer_floors();
-            return Err(Error::Conflict);
-        };
-        self.meks
-            .entry(thread_id.to_owned())
-            .or_default()
-            .push(m.clone());
-        let prev_floors = self.writer_floors.clone();
-        match self.merged_writer_floors() {
-            Ok(merged) => {
-                self.writer_floors = merged;
-                self.replace_store_writer_floors();
-            }
-            Err(err) => {
-                if let Some(v) = self.meks.get_mut(thread_id) {
-                    v.pop();
-                }
-                self.replace_store_writer_floors();
-                return Err(err);
-            }
-        }
-        // [CB-30] Persist exported state immediately after publishing a new MEK,
-        // before `flush_sender` / `flush` can fail or the app can be killed.
-        if let Err(err) = self.checkpoint_state() {
-            if let Some(v) = self.meks.get_mut(thread_id) {
-                v.pop();
-            }
-            self.writer_floors = prev_floors;
-            self.replace_store_writer_floors();
-            return Err(err);
-        }
-        Ok((m, Some(rec)))
-    }
-
     /// Write every buffered sender and owner batch, isolating per-thread
-    /// failures so healthy threads still flush even if one thread fails.
+    /// failures so healthy threads still flush even if another thread fails.
+    ///
+    /// Returns `Ok(batches)` when all pending threads succeed, or `Err(err)`
+    /// deterministically preferring verification errors over retryable errors.
+    /// Callers that need the completed [`FlushedBatch`] receipts alongside
+    /// per-thread failures should call [`Self::flush_report`].
     pub async fn flush(&mut self) -> Result<Vec<FlushedBatch>> {
-        self.flush_cache.clear();
-        let mut out = Vec::new();
-        let mut first_err: Option<Error> = None;
-        let threads: Vec<String> = self.outbox.keys().cloned().collect();
-        for t in threads {
-            match self.flush_sender_with_cache(&t).await {
-                Ok(batch) => out.extend(batch),
-                Err(err) => {
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                }
-            }
-        }
-        let threads: Vec<String> = self.owner_outbox.keys().cloned().collect();
-        for t in threads {
-            match self.flush_owner(&t).await {
-                Ok(batch) => out.extend(batch),
-                Err(err) => {
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                }
-            }
-        }
-        self.flush_cache.clear();
-        if let Some(err) = first_err {
-            return Err(err);
-        }
-        Ok(out)
+        self.flush_report().await.into_result()
     }
 
-    /// Write the buffered sender and owner batches of `thread_id` only.
+    /// Write every buffered sender and owner batch in deterministic sorted
+    /// `(lane, thread_id)` order (sender batches first, then owner batches),
+    /// isolating per-thread failures and returning a [`FlushReport`] that
+    /// preserves all completed [`FlushedBatch`] receipts and separates
+    /// verification errors from retryable errors.
+    pub async fn flush_report(&mut self) -> FlushReport {
+        self.flush_cache.clear();
+        let mut report = FlushReport::default();
+        let sender_threads: Vec<String> = self.outbox.keys().cloned().collect();
+        for t in sender_threads {
+            if self.outbox.get(&t).is_some_and(|v| !v.is_empty()) {
+                match self.flush_sender_with_cache(&t).await {
+                    Ok(batch) => report.flushed.extend(batch),
+                    Err(err) => report.record_failure(&t, OutboxLane::Sender, err),
+                }
+            }
+        }
+        let owner_threads: Vec<String> = self.owner_outbox.keys().cloned().collect();
+        for t in owner_threads {
+            if self.owner_outbox.get(&t).is_some_and(|v| !v.is_empty()) {
+                match self.flush_owner(&t).await {
+                    Ok(batch) => report.flushed.extend(batch),
+                    Err(err) => report.record_failure(&t, OutboxLane::Owner, err),
+                }
+            }
+        }
+        self.flush_cache.clear();
+        report
+    }
+
+    /// Write the buffered sender and owner batches of `thread_id` only,
+    /// isolating sender and owner lane failures.
+    ///
+    /// Callers that need completed [`FlushedBatch`] receipts alongside lane
+    /// failures should call [`Self::flush_thread_report`].
     pub async fn flush_thread(&mut self, thread_id: &str) -> Result<Vec<FlushedBatch>> {
+        self.flush_thread_report(thread_id).await.into_result()
+    }
+
+    /// Write the buffered sender and owner batches of `thread_id` only,
+    /// returning a [`FlushReport`] that preserves any completed
+    /// [`FlushedBatch`] receipt and separates verification errors from
+    /// retryable errors.
+    pub async fn flush_thread_report(&mut self, thread_id: &str) -> FlushReport {
         self.flush_cache.clear();
-        let mut out = Vec::new();
-        let mut first_err: Option<Error> = None;
-        match self.flush_sender_with_cache(thread_id).await {
-            Ok(batch) => out.extend(batch),
-            Err(err) => first_err = Some(err),
+        let mut report = FlushReport::default();
+        if self.outbox.get(thread_id).is_some_and(|v| !v.is_empty()) {
+            match self.flush_sender_with_cache(thread_id).await {
+                Ok(batch) => report.flushed.extend(batch),
+                Err(err) => report.record_failure(thread_id, OutboxLane::Sender, err),
+            }
         }
-        match self.flush_owner(thread_id).await {
-            Ok(batch) => out.extend(batch),
-            Err(err) => {
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
+        if self
+            .owner_outbox
+            .get(thread_id)
+            .is_some_and(|v| !v.is_empty())
+        {
+            match self.flush_owner(thread_id).await {
+                Ok(batch) => report.flushed.extend(batch),
+                Err(err) => report.record_failure(thread_id, OutboxLane::Owner, err),
             }
         }
         self.flush_cache.clear();
-        if let Some(err) = first_err {
-            return Err(err);
-        }
-        Ok(out)
+        report
     }
 
-    /// Drop and zeroize every buffered, unwritten message of `thread_id`.
+    /// Drop every buffered, unwritten message of `thread_id`.
     pub fn discard_pending(&mut self, thread_id: &str) -> usize {
         self.flush_cache.clear();
         let sender = self.outbox.remove(thread_id).map_or(0, |v| v.len());
-        self.outbox_members.remove(thread_id);
+        self.outbox_rosters.remove(thread_id);
         sender + self.owner_outbox.remove(thread_id).map_or(0, |v| v.len())
     }
 
@@ -972,8 +1077,7 @@ impl Labyrinth {
     }
 
     /// Writes the sender buffer of one thread, always performing a fresh
-    /// per-member directory resolution before selecting/minting a MEK and
-    /// sealing the batch.
+    /// per-member directory re-validation before committing the batch.
     pub(super) async fn flush_sender(&mut self, thread_id: &str) -> Result<Option<FlushedBatch>> {
         self.flush_cache.clear();
         let res = self.flush_sender_with_cache(thread_id).await;
@@ -983,13 +1087,18 @@ impl Labyrinth {
 
     /// Writes the sender buffer of one thread, reusing `flush_cache` across
     /// multiple threads inside a single [`flush`](Self::flush) pass; on error
-    /// the unsealed buffer is kept.
+    /// the buffer is kept.
     async fn flush_sender_with_cache(&mut self, thread_id: &str) -> Result<Option<FlushedBatch>> {
-        if self.outbox.get(thread_id).is_none_or(Vec::is_empty) {
+        let Some(mek_id) = self
+            .outbox
+            .get(thread_id)
+            .and_then(|items| items.first())
+            .map(|item| item.mek_id)
+        else {
             return Ok(None);
-        }
-        let member_dids = self
-            .outbox_members
+        };
+        let roster = self
+            .outbox_rosters
             .get(thread_id)
             .cloned()
             .ok_or(Error::Malformed("pending sender roster missing"))?;
@@ -1008,7 +1117,7 @@ impl Labyrinth {
         let mut miss_dids = Vec::new();
         let mut seen_misses = HashSet::new();
         let mut cached_hits: HashMap<String, EpochPublic> = HashMap::new();
-        for did in &member_dids {
+        for (did, _) in &roster {
             if *did == me {
                 continue;
             }
@@ -1026,8 +1135,8 @@ impl Labyrinth {
             .collect();
         let mut verified_in_call: HashMap<String, EpochPublic> = HashMap::new();
         let mut pin_updated = false;
-        let mut full = Vec::with_capacity(member_dids.len());
-        for did in &member_dids {
+        let mut heads = Vec::with_capacity(roster.len());
+        for (did, expected) in &roster {
             let current = if *did == me {
                 own.clone()
             } else if let Some(cached) = cached_hits.get(did) {
@@ -1038,48 +1147,52 @@ impl Labyrinth {
                 let item = fetched_map
                     .remove(did)
                     .expect("cache miss was fetched in bounded batch");
-                let fetched = match self.accept_fetched_peer(item).await {
-                    Ok(Some((_, current))) => current,
-                    Ok(None) => {
-                        if pin_updated {
-                            let _ = self.checkpoint_state();
-                        }
-                        return Err(Error::NotFound("recipient mailbox keys"));
-                    }
-                    Err(err) => {
-                        if pin_updated {
-                            let _ = self.checkpoint_state();
-                        }
-                        return Err(err);
-                    }
-                };
+                let (_, current) = self
+                    .accept_fetched_peer(item)
+                    .await?
+                    .ok_or(Error::NotFound("recipient mailbox keys"))?;
                 self.flush_cache
-                    .insert_peer(now_ms, self.latest, did.clone(), fetched.clone());
-                verified_in_call.insert(did.clone(), fetched.clone());
+                    .insert_peer(now_ms, self.latest, did.clone(), current.clone());
+                verified_in_call.insert(did.clone(), current.clone());
                 pin_updated = true;
-                fetched
+                current
             };
-            full.push((did.clone(), current));
+            if current.head != *expected {
+                if pin_updated {
+                    let _ = self.checkpoint_state();
+                }
+                return Err(Error::RosterMismatch);
+            }
+            heads.push(current.head);
         }
         if pin_updated {
             self.checkpoint_state()?;
         }
-        let (mek, _) = self.ensure_mek_for_roster(thread_id, &own, &full).await?;
-        let sealed: Vec<SealedMessage> = {
+        let valid_mek = self
+            .meks
+            .get(thread_id)
+            .and_then(|meks| meks.iter().find(|mek| *mek.id() == mek_id))
+            .is_some_and(|mek| mek.reusable_for(&self.did, &heads));
+        if !valid_mek {
+            return Err(Error::RosterMismatch);
+        }
+        let items = self
+            .outbox
+            .get(thread_id)
+            .filter(|items| !items.is_empty())
+            .expect("sender buffer checked above");
+        if items.iter().any(|item| item.mek_id != mek_id) {
+            return Err(Error::Malformed("pending sender batch mixes MEKs"));
+        }
+        self.seed_store_writer_floors();
+        let mut flushed_rkey = None;
+        for attempt in 0..FLUSH_CONFLICT_MAX_ATTEMPTS {
             let items = self
                 .outbox
                 .get(thread_id)
                 .filter(|items| !items.is_empty())
                 .expect("sender buffer checked above");
-            items
-                .iter()
-                .map(|item| item.seal(&mek, thread_id, self.transport.as_ref()))
-                .collect::<Result<Vec<_>>>()?
-        };
-        self.seed_store_writer_floors();
-        let mut flushed_rkey = None;
-        for attempt in 0..FLUSH_CONFLICT_MAX_ATTEMPTS {
-            let batch = Batch::from_messages(thread_id, &sealed, self.now())?;
+            let batch = Batch::from_messages(thread_id, items, self.now())?;
             match self.b.threads.append_batch(&batch).await {
                 Ok(rkey) => {
                     flushed_rkey = Some(rkey);
@@ -1100,7 +1213,7 @@ impl Labyrinth {
         };
         self.sync_store_writer_floors()?;
         let count = self.outbox.remove(thread_id).map_or(0, |v| v.len());
-        self.outbox_members.remove(thread_id);
+        self.outbox_rosters.remove(thread_id);
         Ok(Some(FlushedBatch {
             thread_id: thread_id.to_owned(),
             rkey,
@@ -1109,40 +1222,29 @@ impl Labyrinth {
         }))
     }
 
-    /// Writes the owner buffer of one thread, syncing to the latest epoch and
-    /// sealing buffered items immediately before writing; on error the
-    /// unsealed buffer is kept.
+    /// Writes the owner buffer of one thread; on error the buffer is kept.
     pub async fn flush_owner(&mut self, thread_id: &str) -> Result<Option<FlushedBatch>> {
         if self.owner_outbox.get(thread_id).is_none_or(Vec::is_empty) {
             return Ok(None);
         }
         self.sync_epochs_for_archive().await?;
-        let epoch = self.epoch_secret(self.latest).await?;
-        let sealed: Vec<OwnerMessage> = {
+        let items = self
+            .owner_outbox
+            .get(thread_id)
+            .filter(|items| !items.is_empty())
+            .expect("owner buffer checked above");
+        if items.iter().any(|item| item.epoch_seq != self.latest) {
+            return Err(Error::WrongEpoch);
+        }
+        self.seed_store_writer_floors();
+        let mut flushed_rkey = None;
+        for attempt in 0..FLUSH_CONFLICT_MAX_ATTEMPTS {
             let items = self
                 .owner_outbox
                 .get(thread_id)
                 .filter(|items| !items.is_empty())
                 .expect("owner buffer checked above");
-            items
-                .iter()
-                .map(|item| item.seal(epoch.root(), epoch.seq, thread_id))
-                .collect::<Result<Vec<_>>>()?
-        };
-        let batch = self.write_owner_batch(thread_id, &sealed).await?;
-        self.owner_outbox.remove(thread_id);
-        Ok(Some(batch))
-    }
-
-    pub(super) async fn write_owner_batch(
-        &mut self,
-        thread_id: &str,
-        sealed: &[OwnerMessage],
-    ) -> Result<FlushedBatch> {
-        self.seed_store_writer_floors();
-        let mut flushed_rkey = None;
-        for attempt in 0..FLUSH_CONFLICT_MAX_ATTEMPTS {
-            let batch = OwnerBatch::from_messages(sealed, self.now())?;
+            let batch = OwnerBatch::from_messages(items, self.now())?;
             match self.b.mailbox.append_owner_batch(&batch).await {
                 Ok(rkey) => {
                     flushed_rkey = Some(rkey);
@@ -1162,11 +1264,12 @@ impl Labyrinth {
             return Err(Error::Conflict);
         };
         self.sync_store_writer_floors()?;
-        Ok(FlushedBatch {
+        let count = self.owner_outbox.remove(thread_id).map_or(0, |v| v.len());
+        Ok(Some(FlushedBatch {
             thread_id: thread_id.to_owned(),
             rkey,
-            count: sealed.len(),
+            count,
             owner: true,
-        })
+        }))
     }
 }

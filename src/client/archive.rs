@@ -3,194 +3,19 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use zeroize::Zeroizing;
-
 use super::Labyrinth;
 use super::read::{
     DecodedOwnerBatch, DecodedSenderBatch, OwnerReadMode, ReadDirectoryCache, ThreadHistory, finish,
 };
+use crate::epoch::EpochKeys as _;
 use crate::message::{
-    ArchivedReceipt, ControlSeqMarker, OwnerMessage, seal_owner, seal_owner_attributed,
-    seal_owner_committed, seal_owner_control_marker, seal_owner_control_marker_unchecked_for_test,
-    seal_owner_tombstone,
+    ArchivedReceipt, ControlSeqMarker, seal_owner, seal_owner_attributed, seal_owner_committed,
+    seal_owner_control_marker, seal_owner_control_marker_unchecked_for_test, seal_owner_tombstone,
 };
-use crate::padding::padme_len;
 use crate::records::{BATCH_BYTE_BUDGET, MAX_BATCH_ITEMS};
 use crate::store::{LeaveArchiveReport, TimeRange};
 use crate::vault_key_table::{VaultKeyTable, seal_owner_ggm_committed_item, seal_owner_ggm_item};
 use crate::{Error, Result};
-
-/// Validated, unsealed owner-mode item buffered until [`Labyrinth::flush_owner`]
-/// seals it under the latest synced epoch key.
-pub(super) struct PendingOwnerItem {
-    message_id: String,
-    timestamp: u64,
-    payload: PendingOwnerPayload,
-}
-
-enum PendingOwnerPayload {
-    Plain {
-        frame: Zeroizing<Vec<u8>>,
-    },
-    Attributed {
-        sender_did: String,
-        frame: Zeroizing<Vec<u8>>,
-    },
-    Committed {
-        frame_nonce: Zeroizing<[u8; 32]>,
-        frame: Zeroizing<Vec<u8>>,
-        receipt: Box<ArchivedReceipt>,
-    },
-    ControlMarker {
-        marker: Box<ControlSeqMarker>,
-        verify: bool,
-    },
-    Tombstone {
-        author: Option<String>,
-    },
-}
-
-impl PendingOwnerItem {
-    pub(super) fn plain(message_id: String, timestamp: u64, frame: &[u8]) -> Self {
-        Self {
-            message_id,
-            timestamp,
-            payload: PendingOwnerPayload::Plain {
-                frame: Zeroizing::new(frame.to_vec()),
-            },
-        }
-    }
-
-    pub(super) fn attributed(
-        message_id: String,
-        timestamp: u64,
-        sender_did: String,
-        frame: &[u8],
-    ) -> Self {
-        Self {
-            message_id,
-            timestamp,
-            payload: PendingOwnerPayload::Attributed {
-                sender_did,
-                frame: Zeroizing::new(frame.to_vec()),
-            },
-        }
-    }
-
-    pub(super) fn committed(
-        message_id: String,
-        timestamp: u64,
-        frame_nonce: &[u8; 32],
-        frame: &[u8],
-        receipt: ArchivedReceipt,
-    ) -> Self {
-        Self {
-            message_id,
-            timestamp,
-            payload: PendingOwnerPayload::Committed {
-                frame_nonce: Zeroizing::new(*frame_nonce),
-                frame: Zeroizing::new(frame.to_vec()),
-                receipt: Box::new(receipt),
-            },
-        }
-    }
-
-    pub(super) fn control_marker(marker: ControlSeqMarker, verify: bool) -> Self {
-        Self {
-            message_id: marker.canonical_message_id(),
-            timestamp: marker.timestamp_ms(),
-            payload: PendingOwnerPayload::ControlMarker {
-                marker: Box::new(marker),
-                verify,
-            },
-        }
-    }
-
-    pub(super) fn tombstone(message_id: String, timestamp: u64, author: Option<String>) -> Self {
-        Self {
-            message_id,
-            timestamp,
-            payload: PendingOwnerPayload::Tombstone { author },
-        }
-    }
-
-    /// Conservative pre-sealing JSON size estimate for [`BATCH_BYTE_BUDGET`].
-    pub(super) fn estimated_json_len(&self) -> usize {
-        let (raw_inner, receipt_overhead) = match &self.payload {
-            PendingOwnerPayload::Plain { frame } => (1 + frame.len(), 0),
-            PendingOwnerPayload::Attributed { sender_did, frame } => {
-                (1 + 4 + sender_did.len() + frame.len(), 0)
-            }
-            PendingOwnerPayload::Committed { frame, .. } => (1 + 32 + frame.len(), 550),
-            PendingOwnerPayload::ControlMarker { .. } => (160, 0),
-            PendingOwnerPayload::Tombstone { author } => {
-                (1 + 4 + author.as_deref().map_or(0, str::len), 0)
-            }
-        };
-        let padded = 4 + padme_len(raw_inner);
-        let encrypted_len = padded + 64;
-        encrypted_len.div_ceil(3) * 4 + 200 + receipt_overhead
-    }
-
-    pub(super) fn seal(
-        &self,
-        epoch_root: &[u8; 32],
-        epoch_seq: u64,
-        thread_id: &str,
-    ) -> Result<OwnerMessage> {
-        match &self.payload {
-            PendingOwnerPayload::Plain { frame } => seal_owner(
-                epoch_root,
-                epoch_seq,
-                thread_id,
-                &self.message_id,
-                self.timestamp,
-                frame,
-            ),
-            PendingOwnerPayload::Attributed { sender_did, frame } => seal_owner_attributed(
-                epoch_root,
-                epoch_seq,
-                thread_id,
-                &self.message_id,
-                self.timestamp,
-                sender_did,
-                frame,
-            ),
-            PendingOwnerPayload::Committed {
-                frame_nonce,
-                frame,
-                receipt,
-            } => seal_owner_committed(
-                epoch_root,
-                epoch_seq,
-                thread_id,
-                &self.message_id,
-                self.timestamp,
-                frame_nonce,
-                frame,
-                receipt,
-            ),
-            PendingOwnerPayload::ControlMarker {
-                marker,
-                verify: true,
-            } => seal_owner_control_marker(epoch_root, epoch_seq, thread_id, marker),
-            PendingOwnerPayload::ControlMarker {
-                marker,
-                verify: false,
-            } => seal_owner_control_marker_unchecked_for_test(
-                epoch_root, epoch_seq, thread_id, marker,
-            ),
-            PendingOwnerPayload::Tombstone { author } => seal_owner_tombstone(
-                epoch_root,
-                epoch_seq,
-                thread_id,
-                &self.message_id,
-                self.timestamp,
-                author.as_deref(),
-            ),
-        }
-    }
-}
 
 impl Labyrinth {
     /// Archive a message into my own mailbox in owner mode (cipher version
@@ -225,13 +50,17 @@ impl Labyrinth {
             return Err(Error::ReceiptCommitmentMismatch);
         }
         self.sync_epochs_for_archive().await?;
-        let item = PendingOwnerItem::attributed(
-            message_id.to_owned(),
+        let e = self.epoch_secret(self.latest).await?;
+        let m = seal_owner_attributed(
+            e.root(),
+            e.seq,
+            thread_id,
+            message_id,
             timestamp,
-            sender_did.to_owned(),
+            sender_did,
             frame,
-        );
-        self.queue_owner(thread_id, item).await
+        )?;
+        self.queue_owner(thread_id, m).await
     }
 
     /// Archive an `I13` receipt-committed message into my own mailbox in owner
@@ -270,23 +99,24 @@ impl Labyrinth {
         self.verify_and_remember_receipt(thread_id, &receipt.signed)
             .await?;
         self.sync_epochs_for_archive().await?;
-        let item = PendingOwnerItem::committed(
-            message_id.to_owned(),
+        let e = self.epoch_secret(self.latest).await?;
+        let m = seal_owner_committed(
+            e.root(),
+            e.seq,
+            thread_id,
+            message_id,
             timestamp,
             frame_nonce,
             frame,
-            receipt.clone(),
-        );
-        self.queue_owner(thread_id, item).await
+            receipt,
+        )?;
+        self.queue_owner(thread_id, m).await
     }
 
     /// Archive a message into my own mailbox in GGM-puncturable owner mode
     /// (`Workstream D §2`), keyed by `(thread_id, bucket_id, slot_index)` inside
     /// `table` so surviving items remain decryptable after a Hard Shred
     /// Compaction Cut while punctured slots become cryptographically uncomputable.
-    ///
-    /// Flushes immediately so GGM slot commitments cannot become stale across
-    /// later epoch rotations or Hard Shred punctures.
     #[allow(clippy::too_many_arguments)]
     pub async fn archive_owner_ggm(
         &mut self,
@@ -312,14 +142,11 @@ impl Labyrinth {
             timestamp,
             frame,
         )?;
-        self.write_owner_batch(thread_id, &[m]).await.map(Some)
+        self.queue_owner(thread_id, m).await
     }
 
     /// Archive an `I13` receipt-committed message into my own mailbox in
     /// GGM-puncturable owner mode (`Workstream D §2`).
-    ///
-    /// Flushes immediately so GGM slot commitments cannot become stale across
-    /// later epoch rotations or Hard Shred punctures.
     #[allow(clippy::too_many_arguments)]
     pub async fn archive_owner_ggm_committed(
         &mut self,
@@ -368,13 +195,13 @@ impl Labyrinth {
             frame,
             receipt,
         )?;
-        self.write_owner_batch(thread_id, &[m]).await.map(Some)
+        self.queue_owner(thread_id, m).await
     }
 
     /// Archive one encrypted `I13` control-entry sequence marker (`P2-6`) into
     /// this account's personal mailbox (`ownerBatch`, v5 `KIND_CONTROL_MARKER = 0x04`).
     ///
-    /// Validates the marker and verifies its ES256 sequencer receipt before buffering.
+    /// Validates the marker and verifies its ES256 sequencer receipt before sealing.
     pub async fn archive_owner_control_marker(
         &mut self,
         thread_id: &str,
@@ -384,8 +211,9 @@ impl Labyrinth {
         self.verify_and_remember_receipt(thread_id, &marker.sequencer_receipt)
             .await?;
         self.sync_epochs_for_archive().await?;
-        let item = PendingOwnerItem::control_marker(marker.clone(), true);
-        self.queue_owner(thread_id, item).await
+        let e = self.epoch_secret(self.latest).await?;
+        let m = seal_owner_control_marker(e.root(), e.seq, thread_id, marker)?;
+        self.queue_owner(thread_id, m).await
     }
 
     /// Test-only helper for `P2-6` adversarial owner control-marker tests.
@@ -396,8 +224,9 @@ impl Labyrinth {
         marker: &ControlSeqMarker,
     ) -> Result<Option<super::FlushedBatch>> {
         self.sync_epochs_for_archive().await?;
-        let item = PendingOwnerItem::control_marker(marker.clone(), false);
-        self.queue_owner(thread_id, item).await
+        let e = self.epoch_secret(self.latest).await?;
+        let m = seal_owner_control_marker_unchecked_for_test(e.root(), e.seq, thread_id, marker)?;
+        self.queue_owner(thread_id, m).await
     }
 
     /// Owner-mode archive after the caller has completed the epoch/revocation
@@ -409,25 +238,37 @@ impl Labyrinth {
         timestamp: u64,
         frame: &[u8],
     ) -> Result<Option<super::FlushedBatch>> {
-        let item = PendingOwnerItem::plain(message_id.to_owned(), timestamp, frame);
-        self.queue_owner(thread_id, item).await
+        let e = self.epoch_secret(self.latest).await?;
+        let m = seal_owner(e.root(), e.seq, thread_id, message_id, timestamp, frame)?;
+        self.queue_owner(thread_id, m).await
     }
 
-    /// Buffers one unsealed owner record, flushing at the batch limits.
+    /// Buffers one owner record, flushing at the batch limits.
     pub(super) async fn queue_owner(
         &mut self,
         thread_id: &str,
-        item: PendingOwnerItem,
+        m: crate::message::OwnerMessage,
     ) -> Result<Option<super::FlushedBatch>> {
+        if m.epoch_seq != self.latest
+            || self
+                .owner_outbox
+                .values()
+                .flatten()
+                .any(|item| item.epoch_seq != self.latest)
+        {
+            return Err(Error::WrongEpoch);
+        }
+        let size = |m: &crate::message::OwnerMessage| m.encrypted.len().div_ceil(3) * 4 + 200;
         let mut flushed = None;
-        let pending: usize = self.owner_outbox.get(thread_id).map_or(0, |v| {
-            v.iter().map(PendingOwnerItem::estimated_json_len).sum()
-        });
-        if pending > 0 && pending + item.estimated_json_len() > BATCH_BYTE_BUDGET {
+        let pending: usize = self
+            .owner_outbox
+            .get(thread_id)
+            .map_or(0, |v| v.iter().map(size).sum());
+        if pending > 0 && pending + size(&m) > BATCH_BYTE_BUDGET {
             flushed = self.flush_owner(thread_id).await?;
         }
         let queue = self.owner_outbox.entry(thread_id.to_owned()).or_default();
-        queue.push(item);
+        queue.push(m);
         if queue.len() >= MAX_BATCH_ITEMS {
             flushed = self.flush_owner(thread_id).await?;
         }
@@ -447,6 +288,14 @@ impl Labyrinth {
     /// Returns how many new messages were archived.
     pub async fn checkpoint_thread_to_owner_mailbox(&mut self, thread_id: &str) -> Result<usize> {
         self.sync_epochs_for_archive().await?;
+        if self
+            .owner_outbox
+            .values()
+            .flatten()
+            .any(|item| item.epoch_seq != self.latest)
+        {
+            return Err(Error::WrongEpoch);
+        }
 
         let mut h = ThreadHistory {
             space_readable: true,
@@ -541,9 +390,16 @@ impl Labyrinth {
         h.control_markers.append(&mut owner.control_markers);
         finish(&mut h, &tombstones);
 
+        let epoch = self.epoch_secret(self.latest).await?;
         for ((message_id, sender), timestamp) in &unsent {
-            let tombstone =
-                PendingOwnerItem::tombstone(message_id.clone(), *timestamp, Some(sender.clone()));
+            let tombstone = seal_owner_tombstone(
+                epoch.root(),
+                epoch.seq,
+                thread_id,
+                message_id,
+                *timestamp,
+                Some(sender),
+            )?;
             self.queue_owner(thread_id, tombstone).await?;
         }
         let mut n = 0;
@@ -551,31 +407,44 @@ impl Labyrinth {
             if !checkpointed_ids.insert(m.message_id.clone()) {
                 continue;
             }
-            let pending = match (&m.archived_receipt, &m.frame_nonce, m.sender.as_deref()) {
-                (Some(receipt), Some(frame_nonce), _) => PendingOwnerItem::committed(
-                    m.message_id,
+            let sealed = match (&m.archived_receipt, &m.frame_nonce, m.sender.as_deref()) {
+                (Some(receipt), Some(frame_nonce), _) => seal_owner_committed(
+                    epoch.root(),
+                    epoch.seq,
+                    thread_id,
+                    &m.message_id,
                     m.timestamp,
                     frame_nonce,
                     &m.frame,
-                    receipt.clone(),
-                ),
-                (_, _, Some(author)) if author.starts_with("did:") => PendingOwnerItem::attributed(
-                    m.message_id,
+                    receipt,
+                )?,
+                (_, _, Some(author)) if author.starts_with("did:") => seal_owner_attributed(
+                    epoch.root(),
+                    epoch.seq,
+                    thread_id,
+                    &m.message_id,
                     m.timestamp,
-                    author.to_owned(),
+                    author,
                     &m.frame,
-                ),
-                _ => PendingOwnerItem::plain(m.message_id, m.timestamp, &m.frame),
+                )?,
+                _ => seal_owner(
+                    epoch.root(),
+                    epoch.seq,
+                    thread_id,
+                    &m.message_id,
+                    m.timestamp,
+                    &m.frame,
+                )?,
             };
-            self.queue_owner(thread_id, pending).await?;
+            self.queue_owner(thread_id, sealed).await?;
             n += 1;
         }
         for cm in h.control_markers {
             if !checkpointed_control_seqs.insert(cm.marker.seq) {
                 continue;
             }
-            let pending = PendingOwnerItem::control_marker(cm.marker, true);
-            self.queue_owner(thread_id, pending).await?;
+            let sealed = seal_owner_control_marker(epoch.root(), epoch.seq, thread_id, &cm.marker)?;
+            self.queue_owner(thread_id, sealed).await?;
         }
         self.flush_owner(thread_id).await?;
         Ok(n)
@@ -626,6 +495,14 @@ impl Labyrinth {
 
     async fn rearchive_messages_before_leave_inner(&mut self, thread_id: &str) -> Result<usize> {
         self.sync_epochs_for_archive().await?;
+        if self
+            .owner_outbox
+            .values()
+            .flatten()
+            .any(|item| item.epoch_seq != self.latest)
+        {
+            return Err(Error::WrongEpoch);
+        }
 
         // The same acceptance as reading: redactions, tombstones and ruling 3
         // decide what survives; only those copies are re-archived.
@@ -737,9 +614,16 @@ impl Labyrinth {
         h.control_markers.append(&mut owner.control_markers);
         finish(&mut h, &tombstones);
 
+        let epoch = self.epoch_secret(self.latest).await?;
         for ((message_id, sender), timestamp) in &unsent {
-            let tombstone =
-                PendingOwnerItem::tombstone(message_id.clone(), *timestamp, Some(sender.clone()));
+            let tombstone = seal_owner_tombstone(
+                epoch.root(),
+                epoch.seq,
+                thread_id,
+                message_id,
+                *timestamp,
+                Some(sender),
+            )?;
             self.queue_owner(thread_id, tombstone).await?;
         }
         let mut n = 0;
@@ -748,23 +632,36 @@ impl Labyrinth {
             if archived.contains(&key) {
                 continue;
             }
-            let pending = match (&m.archived_receipt, &m.frame_nonce, m.sender.as_deref()) {
-                (Some(receipt), Some(frame_nonce), _) => PendingOwnerItem::committed(
-                    m.message_id,
+            let sealed = match (&m.archived_receipt, &m.frame_nonce, m.sender.as_deref()) {
+                (Some(receipt), Some(frame_nonce), _) => seal_owner_committed(
+                    epoch.root(),
+                    epoch.seq,
+                    thread_id,
+                    &m.message_id,
                     m.timestamp,
                     frame_nonce,
                     &m.frame,
-                    receipt.clone(),
-                ),
-                (_, _, Some(author)) if author.starts_with("did:") => PendingOwnerItem::attributed(
-                    m.message_id,
+                    receipt,
+                )?,
+                (_, _, Some(author)) if author.starts_with("did:") => seal_owner_attributed(
+                    epoch.root(),
+                    epoch.seq,
+                    thread_id,
+                    &m.message_id,
                     m.timestamp,
-                    author.to_owned(),
+                    author,
                     &m.frame,
-                ),
-                _ => PendingOwnerItem::plain(m.message_id, m.timestamp, &m.frame),
+                )?,
+                _ => seal_owner(
+                    epoch.root(),
+                    epoch.seq,
+                    thread_id,
+                    &m.message_id,
+                    m.timestamp,
+                    &m.frame,
+                )?,
             };
-            self.queue_owner(thread_id, pending).await?;
+            self.queue_owner(thread_id, sealed).await?;
             archived.insert(key);
             n += 1;
         }
@@ -772,8 +669,8 @@ impl Labyrinth {
             if !archived_control_seqs.insert(cm.marker.seq) {
                 continue;
             }
-            let pending = PendingOwnerItem::control_marker(cm.marker, true);
-            self.queue_owner(thread_id, pending).await?;
+            let sealed = seal_owner_control_marker(epoch.root(), epoch.seq, thread_id, &cm.marker)?;
+            self.queue_owner(thread_id, sealed).await?;
         }
         self.flush_owner(thread_id).await?;
         Ok(n)

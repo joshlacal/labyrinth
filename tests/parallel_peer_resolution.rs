@@ -563,30 +563,15 @@ fn consecutive_immediate_flushes_validate_live_and_observe_directory_changes() {
     }
 
     // Regression 1: directory epoch rotates between two immediate flushes (0ms elapsed).
-    // Queue message 3, rotate Bob's epoch before the immediate flush, and verify flush observes it
-    // via a live directory check and re-seals under a fresh MEK for Bob's new epoch.
+    // Queue message 3, rotate Bob's epoch before the immediate flush, and verify flush observes it.
     block_on(alice.archive_outgoing("t1", &roster, "m3", 3, b"third")).unwrap();
     block_on(bob.rotate_epoch()).unwrap();
-    tracker.reset();
-    let flushed3 = block_on(alice.flush()).unwrap();
-    assert_eq!(flushed3.len(), 1);
-    assert_eq!(alice.pending("t1"), 0);
-    {
-        let g = tracker.0.lock().unwrap();
-        assert_eq!(
-            g.peer_latest_calls.get(BOB).copied().unwrap_or(0),
-            1,
-            "immediate flush must re-query Bob live without stale cache"
-        );
-    }
-    let bob_history = block_on(bob.load_thread("t1", labyrinth::store::TimeRange::ALL)).unwrap();
-    assert!(
-        bob_history
-            .messages
-            .iter()
-            .any(|m| m.message_id == "m3" && m.frame == b"third"),
-        "Bob must decrypt m3 sealed under his rotated epoch"
+    assert_eq!(
+        block_on(alice.flush()).unwrap_err(),
+        Error::RosterMismatch,
+        "immediate flush must observe peer epoch rotation without stale cache"
     );
+    assert_eq!(alice.discard_pending("t1"), 1);
 
     // Regression 2: peer chat device key is revoked between two immediate flushes (0ms elapsed).
     let fresh_roster = block_on(alice.resolve_roster(&group)).unwrap();

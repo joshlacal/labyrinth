@@ -1780,8 +1780,7 @@ fn per_flush_directory_cache_batches_message_queuing_and_revalidates_on_flush() 
     }
 
     // Verify that if a peer rotates AFTER `archive_outgoing` and BEFORE `flush()`,
-    // `flush()` bypasses the cache, observes Bob's rotated epoch, mints a fresh MEK,
-    // and seals+flushes cleanly without returning `RosterMismatch`.
+    // `flush()` bypasses the cache, detects the fresh epoch change, and returns `RosterMismatch`!
     queue_outgoing(
         &mut alice,
         T,
@@ -1791,17 +1790,7 @@ fn per_flush_directory_cache_batches_message_queuing_and_revalidates_on_flush() 
         b"before bob rotates",
     );
     block_on(bob.rotate_epoch()).unwrap();
-    let flushed = block_on(alice.flush()).unwrap();
-    assert_eq!(flushed.len(), 1);
-    assert_eq!(alice.pending(T), 0);
-    let bob_history = block_on(bob.load_thread(T, TimeRange::ALL)).unwrap();
-    assert!(
-        bob_history
-            .messages
-            .iter()
-            .any(|m| m.message_id == "stale-roster" && m.frame == b"before bob rotates"),
-        "Bob must decrypt message re-sealed under his rotated epoch"
-    );
+    assert_eq!(block_on(alice.flush()).unwrap_err(), Error::RosterMismatch);
 }
 
 // ---------------------------------------------------------------------------
