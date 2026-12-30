@@ -36,15 +36,16 @@ use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
 
 use crate::Result;
-use crate::encoding::{kdf, random};
+use crate::encoding::{kdf, random, sha256};
 use crate::store::{MaybeSend, MaybeSync};
 use crate::virtual_device::Mechanism;
-pub use labyrinth_protocol::{FETCH_VERIFIER_PREFIX, fetch_verifier, verifier_matches};
 
 /// HKDF salt for the bundle key of a version-3 code.
 pub const VDEVICE_KEY_SALT: &[u8] = b"catbird.labyrinth.recovery_share.v1";
 /// Prefix of the bundle-key HKDF `info`.
 pub const VDEVICE_KEY_INFO_PREFIX: &[u8] = b"vdevice_key|did=";
+/// Domain prefix of the fetch verifier.
+pub const FETCH_VERIFIER_PREFIX: &[u8] = b"catbird.labyrinth.recovery_share.fetch.v1|";
 /// Length of a share, a fetch token and a fetch verifier.
 pub const SHARE_LEN: usize = 32;
 
@@ -100,6 +101,21 @@ impl V3Derivation {
     pub fn vdevice_key(&self, did: &str, share: &RecoveryShare) -> Zeroizing<[u8; 32]> {
         vdevice_key(did, &self.vdevice_id, &self.code_key, share)
     }
+}
+
+/// `SHA-256("catbird.labyrinth.recovery_share.fetch.v1|" || did || "|" ||
+/// hex(vdeviceId) || "|" || fetchToken)`.
+pub fn fetch_verifier(did: &str, vdevice_id: &[u8; 16], fetch_token: &[u8; 32]) -> [u8; 32] {
+    let mut m = Zeroizing::new(Vec::with_capacity(
+        FETCH_VERIFIER_PREFIX.len() + did.len() + 2 + 32 + 32,
+    ));
+    m.extend_from_slice(FETCH_VERIFIER_PREFIX);
+    m.extend_from_slice(did.as_bytes());
+    m.push(b'|');
+    m.extend_from_slice(hex::encode(vdevice_id).as_bytes());
+    m.push(b'|');
+    m.extend_from_slice(fetch_token);
+    sha256(&m)
 }
 
 /// `HKDF-SHA256(codeKey || share, "catbird.labyrinth.recovery_share.v1",

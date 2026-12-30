@@ -37,15 +37,6 @@ pub const WITNESS_EPOCH_DOMAIN_V1: &[u8] = b"CATBIRD-LABYRINTH-WITNESS-EPOCH-V1\
 /// Domain separator used by `#labyrinth_witness` when co-signing a `RecoveryCustodianBinding` (`CB-48`).
 pub const WITNESS_CUSTODIAN_DOMAIN_V1: &[u8] = b"CATBIRD-LABYRINTH-WITNESS-CUSTODIAN-V1\0";
 
-/// Domain prefix of the V3 recovery-share `fetchVerifier` SHA-256 preimage.
-pub const FETCH_VERIFIER_PREFIX: &[u8] = b"catbird.labyrinth.recovery_share.fetch.v1|";
-
-/// Header line prefix for append-only HMAC-authenticated recovery tombstone journals.
-pub const TOMBSTONE_HEADER_PREFIX: &str = "catbird-labyrinth-recovery-tombstones-v1";
-
-/// HMAC-SHA256 domain separator for recovery tombstone journal lines.
-pub const TOMBSTONE_MAC_DOMAIN: &[u8] = b"catbird-labyrinth-recovery-tombstone-mac-v1\0";
-
 /// `[CB-18]` Ed25519 chat-device attestation prefix over `did || ":" || epochHead`.
 pub const EPOCH_ATTEST_PREFIX: &str = "catbird.labyrinth.epoch_head_attest:";
 
@@ -161,8 +152,6 @@ pub fn original_sender_archive_transcript_v2(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{fetch_verifier, verifier_matches};
-    use sha2::{Digest as _, Sha256};
 
     #[test]
     fn witness_epoch_signing_bytes_matches_canonical_layout() {
@@ -219,43 +208,5 @@ mod tests {
         expected.extend_from_slice(&(binding.signature.len() as u32).to_be_bytes());
         expected.extend_from_slice(&binding.signature);
         assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn fetch_verifier_and_verifier_matches_match_canonical_vector() {
-        let did = "did:plc:alice1234567890abcdefg";
-        let vid = [
-            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
-            0x32, 0x10,
-        ];
-        let token = [0x5au8; 32];
-        let verifier = fetch_verifier(did, &vid, &token);
-
-        let mut preimage = Vec::new();
-        preimage.extend_from_slice(b"catbird.labyrinth.recovery_share.fetch.v1|");
-        preimage.extend_from_slice(did.as_bytes());
-        preimage.push(b'|');
-        preimage.extend_from_slice(b"0123456789abcdeffedcba9876543210");
-        preimage.push(b'|');
-        preimage.extend_from_slice(&token);
-        let expected: [u8; 32] = Sha256::digest(&preimage).into();
-        assert_eq!(verifier, expected);
-        assert!(verifier_matches(&verifier, &expected));
-        assert!(!verifier_matches(&verifier[..31], &expected));
-        let mut flipped = expected;
-        flipped[0] ^= 0x01;
-        assert!(!verifier_matches(&verifier, &flipped));
-    }
-
-    #[test]
-    fn tombstone_domain_constants_match_canonical_values() {
-        assert_eq!(
-            TOMBSTONE_HEADER_PREFIX,
-            "catbird-labyrinth-recovery-tombstones-v1"
-        );
-        assert_eq!(
-            TOMBSTONE_MAC_DOMAIN,
-            b"catbird-labyrinth-recovery-tombstone-mac-v1\0"
-        );
     }
 }

@@ -13,6 +13,10 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use aes_gcm::{
+    Aes256Gcm, Nonce,
+    aead::{Aead as _, KeyInit as _, Payload},
+};
 use axum::{
     Extension, Json, Router,
     body::Bytes,
@@ -24,14 +28,12 @@ use axum::{
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use ed25519_dalek::SigningKey;
-use hmac::{Hmac, KeyInit as _, Mac};
+use hmac::{Hmac, Mac};
 use labyrinth_protocol::{
-    FETCH_VERIFIER_PREFIX, RECOVERY_SHARE_ENC_LEN, RECOVERY_SHARE_PQ_SUITE,
-    RECOVERY_SHARE_SEALED_LEN, RECOVERY_SHARE_TRANSIT_PROTOCOL_VERSION,
-    RecoveryCrypto as ProtocolRecoveryCrypto, TOMBSTONE_HEADER_PREFIX, TOMBSTONE_MAC_DOMAIN,
-    seal_recovery_share, validate_recovery_recipient_public_key,
+    RECOVERY_SHARE_ENC_LEN, RECOVERY_SHARE_PQ_SUITE, RECOVERY_SHARE_SEALED_LEN,
+    RECOVERY_SHARE_TRANSIT_PROTOCOL_VERSION, seal_recovery_share,
+    validate_recovery_recipient_public_key,
 };
-pub use labyrinth_protocol::{fetch_verifier, verifier_matches};
 use labyrinth_service_auth::{CallerAuth, CallerAuthError, ServiceAuthKeyResolver};
 pub use labyrinth_service_common::AtBytes;
 use labyrinth_service_common::{
@@ -52,7 +54,11 @@ use zeroize::Zeroizing;
 
 pub const HPKE_SUITE: &str = RECOVERY_SHARE_PQ_SUITE;
 pub const TRANSIT_PROTOCOL_VERSION: u8 = RECOVERY_SHARE_TRANSIT_PROTOCOL_VERSION;
-pub const FETCH_PREFIX: &[u8] = FETCH_VERIFIER_PREFIX;
+pub const FETCH_PREFIX: &[u8] = b"catbird.labyrinth.recovery_share.fetch.v1|";
+const STORAGE_AAD: &[u8] = b"catbird.labyrinth.recovery_share.storage.v1\0";
+const TOMBSTONE_HEADER_PREFIX: &str = "catbird-labyrinth-recovery-tombstones-v1";
+const TOMBSTONE_MAC_DOMAIN: &[u8] = b"catbird-labyrinth-recovery-tombstone-mac-v1\0";
+const CANARY: &[u8] = b"catbird.labyrinth.recovery_share.kek.canary.v1";
 
 /// Maximum wrong `fetchVerifier` attempts permitted per DID or per IP inside one
 /// window before engaging `429 RateLimited` lockout.
@@ -336,6 +342,26 @@ fn validate_did(did: &str, label: &str) -> Result<()> {
     Ok(common_validate_did(did, label)?)
 }
 
+/// Compute `fetchVerifier = SHA-256(FETCH_PREFIX || did || "|" || hex(vid) || "|" || token)`.
+pub fn fetch_verifier(did: &str, vid: &[u8; 16], token: &[u8; 32]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(FETCH_PREFIX);
+    hash.update(did.as_bytes());
+    hash.update(b"|");
+    hash.update(hex::encode(vid).as_bytes());
+    hash.update(b"|");
+    hash.update(token);
+    hash.finalize().into()
+}
+
+pub fn verifier_matches(stored: &[u8], supplied: &[u8; 32]) -> bool {
+    let expected: [u8; 32] = match stored.try_into() {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    bool::from(expected.ct_eq(supplied))
+}
+
 /// Seal `share` to caller's single-use 1,216-byte hybrid PQ (`X25519 || ML-KEM-768`)
 /// `recipient_public_key` (`Rule I16` HNDL purity), bound to `aad = did || 0x00 || vid`.
 pub fn seal_to_ephemeral_key(
@@ -354,8 +380,19 @@ pub fn seal_to_ephemeral_key(
 }
 
 /// KEK protecting recovery shares at rest via AES-256-GCM.
-#[derive(Debug)]
-pub struct RecoveryCrypto(ProtocolRecoveryCrypto);
+pub struct RecoveryCrypto {
+    key_id: String,
+    key: Zeroizing<[u8; 32]>,
+}
+
+impl core::fmt::Debug for RecoveryCrypto {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RecoveryCrypto")
+            .field("key_id", &self.key_id)
+            .field("key", &"<redacted>")
+            .finish()
+    }
+}
 
 fn prepare_sqlite_file(path: &Path) -> Result<()> {
     Ok(common_prepare_sqlite(path)?)
@@ -421,17 +458,76 @@ impl RecoveryCrypto {
     }
 
     pub fn new(key_id: String, key: Vec<u8>) -> Result<Self> {
-        ProtocolRecoveryCrypto::new(key_id, key)
-            .map(Self)
-            .map_err(|e| RecoveryError::Config(e.to_string()))
+        if key_id.is_empty()
+            || key_id.len() > 128
+            || !key_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(RecoveryError::Config(
+                "KEK key_id must be 1..=128 ASCII token chars".into(),
+            ));
+        }
+        let key = Zeroizing::new(key);
+        if key.len() != 32 {
+            return Err(RecoveryError::Config("KEK must be 32 bytes".into()));
+        }
+        let mut arr = Zeroizing::new([0u8; 32]);
+        arr.copy_from_slice(&key);
+        let this = Self { key_id, key: arr };
+        let mut nonce = [0u8; 12];
+        getrandom::fill(&mut nonce).expect("OS CSPRNG");
+        let nonce_val = Nonce::from(nonce);
+        let ct = this
+            .cipher()
+            .encrypt(
+                &nonce_val,
+                Payload {
+                    msg: CANARY,
+                    aad: STORAGE_AAD,
+                },
+            )
+            .map_err(|_| RecoveryError::Config("KEK canary seal failed".into()))?;
+        let pt = this
+            .cipher()
+            .decrypt(
+                &nonce_val,
+                Payload {
+                    msg: &ct,
+                    aad: STORAGE_AAD,
+                },
+            )
+            .map_err(|_| RecoveryError::Config("KEK canary open failed".into()))?;
+        if pt != CANARY {
+            return Err(RecoveryError::Config("KEK canary mismatch".into()));
+        }
+        Ok(this)
     }
 
     pub fn key_id(&self) -> &str {
-        self.0.key_id()
+        &self.key_id
     }
 
     pub fn journal_key(&self) -> Zeroizing<[u8; 32]> {
-        self.0.journal_key()
+        let mut hash = Sha256::new();
+        hash.update(b"catbird.labyrinth.recovery_share.journal_key.v1\0");
+        hash.update(&self.key[..]);
+        Zeroizing::new(hash.finalize().into())
+    }
+
+    fn cipher(&self) -> Aes256Gcm {
+        Aes256Gcm::new_from_slice(&self.key[..]).expect("32-byte KEK")
+    }
+
+    fn storage_aad(&self, did: &str, vid: &[u8; 16]) -> Vec<u8> {
+        let mut aad =
+            Vec::with_capacity(STORAGE_AAD.len() + did.len() + 1 + vid.len() + self.key_id.len());
+        aad.extend_from_slice(STORAGE_AAD);
+        aad.extend_from_slice(did.as_bytes());
+        aad.push(0);
+        aad.extend_from_slice(vid);
+        aad.extend_from_slice(self.key_id.as_bytes());
+        aad
     }
 
     pub fn encrypt_share(
@@ -440,9 +536,23 @@ impl RecoveryCrypto {
         vid: &[u8; 16],
         share: &[u8; 32],
     ) -> Result<(String, [u8; 12], [u8; 48])> {
-        self.0
-            .encrypt_share(did, vid, share)
-            .map_err(|_| RecoveryError::internal())
+        let mut nonce = [0u8; 12];
+        getrandom::fill(&mut nonce).expect("OS CSPRNG");
+        let sealed = self
+            .cipher()
+            .encrypt(
+                &Nonce::from(nonce),
+                Payload {
+                    msg: share,
+                    aad: &self.storage_aad(did, vid),
+                },
+            )
+            .map_err(|_| RecoveryError::internal())?;
+        let sealed: [u8; 48] = sealed
+            .as_slice()
+            .try_into()
+            .map_err(|_| RecoveryError::internal())?;
+        Ok((self.key_id.clone(), nonce, sealed))
     }
 
     pub fn decrypt_share(
@@ -453,9 +563,26 @@ impl RecoveryCrypto {
         nonce: &[u8],
         ciphertext: &[u8],
     ) -> Result<Zeroizing<[u8; 32]>> {
-        self.0
-            .decrypt_share(did, vid, key_id, nonce, ciphertext)
-            .map_err(|_| RecoveryError::internal())
+        if key_id != self.key_id || nonce.len() != 12 || ciphertext.len() != 48 {
+            return Err(RecoveryError::internal());
+        }
+        let nonce_val = Nonce::try_from(nonce).map_err(|_| RecoveryError::internal())?;
+        let opened = Zeroizing::new(
+            self.cipher()
+                .decrypt(
+                    &nonce_val,
+                    Payload {
+                        msg: ciphertext,
+                        aad: &self.storage_aad(did, vid),
+                    },
+                )
+                .map_err(|_| RecoveryError::internal())?,
+        );
+        let arr: [u8; 32] = opened
+            .as_slice()
+            .try_into()
+            .map_err(|_| RecoveryError::internal())?;
+        Ok(Zeroizing::new(arr))
     }
 }
 
