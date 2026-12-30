@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod aead;
+pub(crate) mod async_util;
 pub mod attachment;
 pub mod client;
 pub mod deletion;

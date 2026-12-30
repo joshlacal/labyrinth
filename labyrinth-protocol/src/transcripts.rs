@@ -53,6 +53,22 @@ pub fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
+/// Format `n` as ASCII decimal into a 20-byte stack buffer without heap allocation.
+#[inline]
+pub fn fmt_u64_stack(mut n: u64, buf: &mut [u8; 20]) -> &[u8] {
+    if n == 0 {
+        buf[19] = b'0';
+        return &buf[19..];
+    }
+    let mut pos = 20;
+    while n > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    &buf[pos..]
+}
+
 /// Canonical v2 original-sender archive transcript binding `(sender_did, sender_device_id,
 /// sender_transport_public_key, thread_id, message_id, archive_commitment)`.
 pub fn original_sender_archive_transcript_v2(

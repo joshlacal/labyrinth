@@ -192,6 +192,10 @@ pub trait ShareStore: MaybeSend + MaybeSync {
 /// HTTP `429 Too Many Requests` without a valid numeric `Retry-After` header.
 pub const DEFAULT_RETRY_AFTER_SECS: u64 = 300;
 
+/// Non-retryable HTTP status code returned by `labyrinth-recovery` when a
+/// live-share or tombstone quota limit is reached (`422 Unprocessable Entity`).
+pub const CUSTODIAN_QUOTA_STATUS: u16 = 422;
+
 /// Parse a numeric `Retry-After` header value (in seconds) as emitted by
 /// `labyrinth-recovery` on `429 RateLimited` responses.
 pub fn parse_retry_after_secs(header_value: Option<&str>) -> Option<u64> {
@@ -201,13 +205,27 @@ pub fn parse_retry_after_secs(header_value: Option<&str>) -> Option<u64> {
         .and_then(|s| s.parse::<u64>().ok())
 }
 
-/// Map a non-2xx HTTP response from `labyrinth-recovery`'s
-/// `blue.catbird.partridge.getRecoveryShare` endpoint into a typed
+fn parse_custodian_error_code(body: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct CustodianErrorBody {
+        error: Option<String>,
+    }
+    serde_json::from_str::<CustodianErrorBody>(body)
+        .ok()
+        .and_then(|parsed| parsed.error)
+}
+
+/// Map a non-2xx HTTP response from `labyrinth-recovery` endpoints into a typed
 /// [`crate::Error`].
 ///
-/// - HTTP `429` maps to [`crate::Error::RecoveryShareRateLimited`] with
-///   `retry_after_secs` parsed from `retry_after_header` (clamped to `>= 1`,
-///   defaulting to [`DEFAULT_RETRY_AFTER_SECS`] when absent or unparseable).
+/// - On [`CUSTODIAN_QUOTA_STATUS`] (`422`) or legacy HTTP `429`, parses the
+///   custodian JSON `error` code:
+///   - `"RecoveryShareLimitReached"` maps to [`crate::Error::RecoveryShareLimitReached`].
+///   - `"RecoveryTombstoneLimitReached"` maps to [`crate::Error::RecoveryTombstoneLimitReached`].
+/// - Other HTTP `429` responses (such as `"RateLimited"`) map to
+///   [`crate::Error::RecoveryShareRateLimited`] with `retry_after_secs` parsed
+///   from `retry_after_header` (clamped to `>= 1`, defaulting to
+///   [`DEFAULT_RETRY_AFTER_SECS`] when absent or unparseable).
 /// - HTTP `404` maps to [`crate::Error::RecoveryShareUnavailable`].
 /// - HTTP `403` maps to [`crate::Error::Forbidden`].
 /// - Any other status maps to [`crate::Error::Backend`].
@@ -216,6 +234,15 @@ pub fn map_custodian_http_status(
     retry_after_header: Option<&str>,
     body: &str,
 ) -> crate::Error {
+    if matches!(status, CUSTODIAN_QUOTA_STATUS | 429) {
+        match parse_custodian_error_code(body).as_deref() {
+            Some("RecoveryShareLimitReached") => return crate::Error::RecoveryShareLimitReached,
+            Some("RecoveryTombstoneLimitReached") => {
+                return crate::Error::RecoveryTombstoneLimitReached;
+            }
+            _ => {}
+        }
+    }
     match status {
         429 => {
             let retry_after_secs = parse_retry_after_secs(retry_after_header)
@@ -306,6 +333,43 @@ mod tests {
         );
         assert!(matches!(
             map_custodian_http_status(500, None, "boom"),
+            Error::Backend(_)
+        ));
+    }
+
+    #[test]
+    fn maps_quota_codes_on_422_and_legacy_429_without_rate_limit_fallback() {
+        let share_limit_body = r#"{"error":"RecoveryShareLimitReached","message":"maximum live recovery shares per account reached"}"#;
+        let tombstone_limit_body = r#"{"error":"RecoveryTombstoneLimitReached","message":"maximum deleted recovery shares per account reached"}"#;
+        let rate_limit_body =
+            r#"{"error":"RateLimited","message":"too many failed recovery share attempts"}"#;
+
+        assert_eq!(
+            map_custodian_http_status(CUSTODIAN_QUOTA_STATUS, None, share_limit_body),
+            Error::RecoveryShareLimitReached
+        );
+        assert_eq!(
+            map_custodian_http_status(CUSTODIAN_QUOTA_STATUS, None, tombstone_limit_body),
+            Error::RecoveryTombstoneLimitReached
+        );
+        // Legacy custodians still returning HTTP 429 for quota codes must map
+        // cleanly to the typed quota errors rather than RecoveryShareRateLimited.
+        assert_eq!(
+            map_custodian_http_status(429, None, share_limit_body),
+            Error::RecoveryShareLimitReached
+        );
+        assert_eq!(
+            map_custodian_http_status(429, None, tombstone_limit_body),
+            Error::RecoveryTombstoneLimitReached
+        );
+        assert_eq!(
+            map_custodian_http_status(429, Some("42"), rate_limit_body),
+            Error::RecoveryShareRateLimited {
+                retry_after_secs: 42,
+            }
+        );
+        assert!(matches!(
+            map_custodian_http_status(CUSTODIAN_QUOTA_STATUS, None, r#"{"error":"Other"}"#),
             Error::Backend(_)
         ));
     }

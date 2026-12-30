@@ -86,6 +86,7 @@ fn project_history(
     h.control_markers.retain(|c| keep_control(&c.message_id));
     h.undecryptable
         .retain(|m| keep(&m.message_id) || keep_control(&m.message_id));
+    h.shredded.retain(|s| keep(&s.message_id));
     h.redacted.retain(|m| keep(&m.message_id));
     h.deleted_for_me.retain(|id| keep(id));
     h.rejected.retain(|m| keep(&m.message_id));
@@ -216,15 +217,12 @@ impl Labyrinth {
             &mut roster_membership,
         )
         .await?;
-        let space_gaps = detect_receipt_seq_gaps(&h.messages, &h.control_markers);
         let space_message_ids: HashSet<String> =
             h.messages.iter().map(|m| m.message_id.clone()).collect();
         let space_control_seqs: HashSet<u64> =
             h.control_markers.iter().map(|c| c.marker.seq).collect();
         let owner_mode = if !h.space_readable {
             OwnerReadMode::Full
-        } else if space_gaps.is_empty() && h.quarantined.is_empty() {
-            OwnerReadMode::TombstonesOnly
         } else {
             OwnerReadMode::FillSpaceGaps {
                 space_message_ids: &space_message_ids,
@@ -347,22 +345,11 @@ impl Labyrinth {
                 note(&mut rank, &i.message_id, (u8::from(witness), i.timestamp));
             }
         }
-        if !h.space_readable {
-            for i in owner.iter().flat_map(|b| &b.value.items) {
-                if i.thread_id == thread_id
-                    && !is_outer_control_marker(i.seq, i.sequencer_receipt.is_some())
-                {
-                    note(&mut rank, &i.message_id, (2, i.timestamp));
-                }
-            }
-        } else {
-            for i in owner.iter().flat_map(|b| &b.value.items) {
-                if i.thread_id == thread_id
-                    && !is_outer_control_marker(i.seq, i.sequencer_receipt.is_some())
-                    && rank.contains_key(&i.message_id)
-                {
-                    note(&mut rank, &i.message_id, (2, i.timestamp));
-                }
+        for i in owner.iter().flat_map(|b| &b.value.items) {
+            if i.thread_id == thread_id
+                && !is_outer_control_marker(i.seq, i.sequencer_receipt.is_some())
+            {
+                note(&mut rank, &i.message_id, (2, i.timestamp));
             }
         }
 
@@ -434,6 +421,7 @@ impl Labyrinth {
         history.messages.reverse();
         history.control_markers.reverse();
         history.undecryptable.reverse();
+        history.shredded.reverse();
         history.redacted.reverse();
         history.rejected.reverse();
         Ok(ThreadPage { history, next })

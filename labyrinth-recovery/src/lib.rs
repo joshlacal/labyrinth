@@ -71,7 +71,10 @@ pub const DEFAULT_RATE_LIMITER_MAX_ENTRIES: usize = 65_536;
 pub const DEFAULT_MAX_TOMBSTONES_PER_DID: usize = 256;
 /// Default global ceiling on total tombstones stored across all DIDs.
 pub const DEFAULT_MAX_TOMBSTONES_TOTAL: usize = 1_000_000;
-const MAX_SHARES_PER_DID: usize = 32;
+/// Maximum live recovery shares permitted per DID.
+pub const MAX_SHARES_PER_DID: usize = 32;
+/// Non-retryable HTTP status code returned when a live-share or tombstone quota is reached.
+pub const QUOTA_EXCEEDED_STATUS: StatusCode = StatusCode::UNPROCESSABLE_ENTITY;
 
 /// An IP address or CIDR range identifying a trusted reverse proxy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -262,6 +265,9 @@ impl RecoveryError {
     }
     fn conflict(code: &'static str, message: impl Into<String>) -> Self {
         Self::api(StatusCode::CONFLICT, code, message)
+    }
+    fn quota_exceeded(code: &'static str, message: impl Into<String>) -> Self {
+        Self::api(QUOTA_EXCEEDED_STATUS, code, message)
     }
     fn rate_limited(retry_after: u64) -> Self {
         Self::Api {
@@ -1710,15 +1716,13 @@ fn check_tombstone_quota(
     max_total: usize,
 ) -> Result<()> {
     if tombstones.count_for_did(did)?.saturating_add(live_for_did) >= max_per_did {
-        return Err(RecoveryError::api(
-            StatusCode::TOO_MANY_REQUESTS,
+        return Err(RecoveryError::quota_exceeded(
             "RecoveryTombstoneLimitReached",
             "maximum deleted recovery shares per account reached",
         ));
     }
     if tombstones.total_count()?.saturating_add(live_total) >= max_total {
-        return Err(RecoveryError::api(
-            StatusCode::TOO_MANY_REQUESTS,
+        return Err(RecoveryError::quota_exceeded(
             "RecoveryTombstoneLimitReached",
             "custodian tombstone capacity reached",
         ));
@@ -1803,8 +1807,7 @@ fn store_share_with_conn(
         |row| row.get(0),
     )?;
     if count as usize >= MAX_SHARES_PER_DID {
-        return Err(RecoveryError::api(
-            StatusCode::TOO_MANY_REQUESTS,
+        return Err(RecoveryError::quota_exceeded(
             "RecoveryShareLimitReached",
             "maximum live recovery shares per account reached",
         ));
@@ -3840,7 +3843,10 @@ mod tests {
 
         // A 3rd share for Alice is rejected at admission because tombstones (0) + live (2) >= 2.
         let alice_put_3 = put_share_http(&client, &base, &alice, [3; 16], token).await;
-        assert_eq!(alice_put_3.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(alice_put_3.status(), QUOTA_EXCEEDED_STATUS);
+        assert!(alice_put_3.headers().get(RETRY_AFTER).is_none());
+        let alice_put_3_body: Value = alice_put_3.json().await.unwrap();
+        assert_eq!(alice_put_3_body["error"], "RecoveryTombstoneLimitReached");
 
         // Bob can still store 1 share, reaching max_tombstones_total = 3 (0 tombstones + 3 live).
         assert_eq!(
@@ -3849,12 +3855,9 @@ mod tests {
                 .status(),
             StatusCode::OK
         );
-        assert_eq!(
-            put_share_http(&client, &base, &bob, [11; 16], token)
-                .await
-                .status(),
-            StatusCode::TOO_MANY_REQUESTS
-        );
+        let bob_put_2 = put_share_http(&client, &base, &bob, [11; 16], token).await;
+        assert_eq!(bob_put_2.status(), QUOTA_EXCEEDED_STATUS);
+        assert!(bob_put_2.headers().get(RETRY_AFTER).is_none());
 
         // Alice deletes both live shares (reaching 2 tombstones for Alice).
         assert_eq!(
@@ -3878,28 +3881,23 @@ mod tests {
             StatusCode::OK
         );
 
-        // Storing a new share for Alice still fails with 429 once her tombstone quota is reached.
+        // Storing a new share for Alice still fails with QUOTA_EXCEEDED_STATUS once her tombstone quota is reached.
         let alice_put_4 = put_share_http(&client, &base, &alice, [4; 16], token).await;
-        assert_eq!(alice_put_4.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(alice_put_4.status(), QUOTA_EXCEEDED_STATUS);
+        assert!(alice_put_4.headers().get(RETRY_AFTER).is_none());
 
         // Restart with max_tombstones_total = 2 (already completely full of Alice's 2 tombstones!).
         server.shutdown().await;
         let restarted = open_server(2).await.unwrap();
         let rbase = restarted.base_url().to_owned();
 
-        // New puts are rejected with 429 for both Alice and Bob because max_tombstones_total is full.
-        assert_eq!(
-            put_share_http(&client, &rbase, &alice, [5; 16], token)
-                .await
-                .status(),
-            StatusCode::TOO_MANY_REQUESTS
-        );
-        assert_eq!(
-            put_share_http(&client, &rbase, &bob, [12; 16], token)
-                .await
-                .status(),
-            StatusCode::TOO_MANY_REQUESTS
-        );
+        // New puts are rejected with QUOTA_EXCEEDED_STATUS for both Alice and Bob because max_tombstones_total is full.
+        let alice_put_5 = put_share_http(&client, &rbase, &alice, [5; 16], token).await;
+        assert_eq!(alice_put_5.status(), QUOTA_EXCEEDED_STATUS);
+        assert!(alice_put_5.headers().get(RETRY_AFTER).is_none());
+        let bob_put_3 = put_share_http(&client, &rbase, &bob, [12; 16], token).await;
+        assert_eq!(bob_put_3.status(), QUOTA_EXCEEDED_STATUS);
+        assert!(bob_put_3.headers().get(RETRY_AFTER).is_none());
 
         // Even with max_tombstones_total already full, Bob can STILL delete his existing live share!
         assert_eq!(
@@ -4982,12 +4980,12 @@ mod tests {
         );
         assert_eq!(server.state().live_share_count.load(Ordering::Acquire), 3);
 
-        // 5. Quota-exceeded put of vid4 -> 429, count stays 3.
+        // 5. Quota-exceeded put of vid4 -> QUOTA_EXCEEDED_STATUS, count stays 3.
         assert_eq!(
             put_share_http(&client, &base, &alice, vid4, token)
                 .await
                 .status(),
-            StatusCode::TOO_MANY_REQUESTS
+            QUOTA_EXCEEDED_STATUS
         );
         assert_eq!(server.state().live_share_count.load(Ordering::Acquire), 3);
 

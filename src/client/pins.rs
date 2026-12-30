@@ -28,6 +28,7 @@
 //! pin only with the head the user confirmed.
 
 use super::Labyrinth;
+use crate::async_util::{DEFAULT_CONCURRENCY, map_bounded_all};
 use crate::mailbox::EpochPublic;
 use crate::sign::XVerifyingKey;
 use crate::store::VouchAt;
@@ -83,14 +84,18 @@ impl Labyrinth {
         if epoch.seq - pin.seq > MAX_PIN_ADVANCE {
             return Err(Error::Malformed("peer epoch chain gap too long"));
         }
+        let seqs: Vec<u64> = (pin.seq + 1..epoch.seq).collect();
+        let dir = self.b.directory.as_ref();
+        let fetched: Vec<Result<EpochPublic>> =
+            map_bounded_all(seqs, DEFAULT_CONCURRENCY, |seq| async move {
+                dir.epoch(did, seq)
+                    .await?
+                    .ok_or(Error::NotFound("intermediate peer epoch"))
+            })
+            .await;
         let mut prev = pin;
-        for seq in prev.seq + 1..epoch.seq {
-            let e = self
-                .b
-                .directory
-                .epoch(did, seq)
-                .await?
-                .ok_or(Error::NotFound("intermediate peer epoch"))?;
+        for (seq, res) in (prev.seq + 1..epoch.seq).zip(fetched) {
+            let e = res?;
             if e.seq != seq {
                 return Err(Error::Malformed("directory epoch under the wrong number"));
             }

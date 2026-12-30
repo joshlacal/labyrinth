@@ -84,7 +84,11 @@ fn prefer_passkey_error(current: &mut Option<Error>, candidate: Error) {
     // `Decrypt`. Keep that result stable even when an attacker prepends a
     // malformed or unsupported matching record to the listing.
     let rank = |error: &Error| match error {
-        Error::Backend(_) | Error::Forbidden | Error::RecoveryShareRateLimited { .. } => 6,
+        Error::Backend(_)
+        | Error::Forbidden
+        | Error::RecoveryShareRateLimited { .. }
+        | Error::RecoveryShareLimitReached
+        | Error::RecoveryTombstoneLimitReached => 6,
         Error::Decrypt => 5,
         Error::BadRecoveryCode => 4,
         Error::Unsupported(_) => 2,
@@ -1149,4 +1153,31 @@ fn check_enrolling_transport_key(current: &[ChatDeviceKey], mine: [u8; 32]) -> R
         return Err(Error::Unattested);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefer_passkey_error_ranks_quota_errors_with_custodian_transport_errors() {
+        for quota_err in [
+            Error::RecoveryShareLimitReached,
+            Error::RecoveryTombstoneLimitReached,
+        ] {
+            let mut current = Some(Error::Decrypt);
+            prefer_passkey_error(&mut current, quota_err.clone());
+            assert_eq!(current, Some(quota_err.clone()));
+
+            // Equal-rank custodian transport errors do not overwrite an existing
+            // quota error, and a quota error does not overwrite an existing
+            // custodian transport error.
+            prefer_passkey_error(&mut current, Error::Backend("transport".into()));
+            assert_eq!(current, Some(quota_err.clone()));
+
+            let mut transport = Some(Error::Backend("transport".into()));
+            prefer_passkey_error(&mut transport, quota_err);
+            assert_eq!(transport, Some(Error::Backend("transport".into())));
+        }
+    }
 }
