@@ -101,7 +101,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-machete@0.9.1,nextest
       - name: Check unused dependencies
@@ -277,7 +277,7 @@ jobs:
         if: steps.diff.outputs.changed == 'true'
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         if: steps.diff.outputs.changed == 'true'
         with:
           tool: cargo-mutants@27.1.0

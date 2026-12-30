@@ -1,9 +1,10 @@
 //! Sender path: MEK reuse or minting, sealing, batching (SPEC §7.2–7.3,
 //! [CB-15], [CB-16], [CB-20]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::Labyrinth;
+use crate::async_util::{DEFAULT_CONCURRENCY, join2, map_bounded_all};
 use crate::mailbox::EpochPublic;
 use crate::mek::{self, Mek, MekRecord};
 use crate::message::{
@@ -13,6 +14,7 @@ use crate::message::{
 };
 use crate::records::defs::SealedMessageDef;
 use crate::records::{BATCH_BYTE_BUDGET, Batch, MAX_BATCH_ITEMS, MekDistribution, OwnerBatch};
+use crate::store::{ChatDeviceKey, MailboxDirectory};
 use crate::{Error, Result};
 
 /// Maximum lifetime of cached peer directory lookups within a single batching
@@ -71,6 +73,28 @@ impl FlushDirectoryCache {
         self.touch_own(now_ms, own_seq);
         self.peers.insert(did, epoch);
     }
+}
+
+struct FetchedPeer {
+    did: String,
+    epoch_res: Result<Option<EpochPublic>>,
+    keys_res: Result<Vec<ChatDeviceKey>>,
+}
+
+async fn fetch_peers_bounded(
+    dir: &dyn MailboxDirectory,
+    dids: Vec<String>,
+    concurrency: usize,
+) -> Vec<FetchedPeer> {
+    map_bounded_all(dids, concurrency, |did| async move {
+        let (epoch_res, keys_res) = join2(dir.latest(&did), dir.device_transport_keys(&did)).await;
+        FetchedPeer {
+            did,
+            epoch_res,
+            keys_res,
+        }
+    })
+    .await
 }
 
 /// A batch record written to a store.
@@ -146,6 +170,27 @@ fn is_roster_exclusion(e: &Error) -> bool {
 }
 
 impl Labyrinth {
+    async fn accept_fetched_peer(
+        &mut self,
+        fetched: FetchedPeer,
+    ) -> Result<Option<(String, EpochPublic)>> {
+        let Some(epoch) = fetched.epoch_res? else {
+            return Ok(None);
+        };
+        let keys = match fetched.keys_res {
+            Ok(k) => k,
+            Err(err) => {
+                // Preserve check_attested error precedence: epoch verification
+                // runs before device_transport_keys errors surface.
+                epoch.verify(&fetched.did, None)?;
+                return Err(err);
+            }
+        };
+        self.accept_for_addressing_with_keys(&fetched.did, &epoch, &keys)
+            .await?;
+        Ok(Some((fetched.did, epoch)))
+    }
+
     /// Like [`resolve_roster`](Self::resolve_roster), but a member whose
     /// epoch fails a trust check ([CB-18], [CB-28], [CB-29], or a record
     /// that does not verify) is excluded and reported instead of failing
@@ -157,30 +202,59 @@ impl Labyrinth {
         let own = self.own_latest_for_archive().await?;
         let now_ms = self.b.clock.now_ms();
         self.flush_cache.touch_own(now_ms, self.latest);
-        for did in member_dids.iter().filter(|d| **d != me) {
-            let checked = match self.b.directory.latest(did).await {
-                Ok(Some(epoch)) => self
-                    .accept_for_addressing(did, &epoch)
-                    .await
-                    .map(|()| Some(epoch)),
-                Ok(None) => Ok(None),
-                Err(e) => Err(e),
-            };
-            match checked {
-                Ok(Some(epoch)) => {
-                    self.flush_cache.insert_peer(
-                        now_ms,
-                        self.latest,
-                        (*did).to_owned(),
-                        epoch.clone(),
-                    );
-                    out.roster.push(((*did).to_owned(), epoch));
+        let mut unique_peer_dids = Vec::new();
+        let mut seen_peers = HashSet::new();
+        for &did in member_dids.iter().filter(|d| **d != me) {
+            if seen_peers.insert(did) {
+                unique_peer_dids.push(did.to_owned());
+            }
+        }
+        let fetched = fetch_peers_bounded(
+            self.b.directory.as_ref(),
+            unique_peer_dids,
+            DEFAULT_CONCURRENCY,
+        )
+        .await;
+        let mut fetched_map: HashMap<String, FetchedPeer> = fetched
+            .into_iter()
+            .map(|item| (item.did.clone(), item))
+            .collect();
+        let mut resolved_in_call: HashMap<String, Option<EpochPublic>> = HashMap::new();
+        let mut excluded_in_call: HashMap<String, Error> = HashMap::new();
+        for &did in member_dids.iter().filter(|d| **d != me) {
+            if let Some(entry) = resolved_in_call.get(did) {
+                if let Some(epoch) = entry {
+                    out.roster.push((did.to_owned(), epoch.clone()));
                 }
-                Ok(None) => {}
-                Err(error) if is_roster_exclusion(&error) => out.excluded.push(RosterExclusion {
-                    did: (*did).to_owned(),
-                    error,
-                }),
+                continue;
+            }
+            if let Some(error) = excluded_in_call.get(did) {
+                out.excluded.push(RosterExclusion {
+                    did: did.to_owned(),
+                    error: error.clone(),
+                });
+                continue;
+            }
+            let item = fetched_map
+                .remove(did)
+                .expect("unique peer was fetched in bounded batch");
+            match self.accept_fetched_peer(item).await {
+                Ok(Some((did, epoch))) => {
+                    self.flush_cache
+                        .insert_peer(now_ms, self.latest, did.clone(), epoch.clone());
+                    resolved_in_call.insert(did.clone(), Some(epoch.clone()));
+                    out.roster.push((did, epoch));
+                }
+                Ok(None) => {
+                    resolved_in_call.insert(did.to_owned(), None);
+                }
+                Err(error) if is_roster_exclusion(&error) => {
+                    excluded_in_call.insert(did.to_owned(), error.clone());
+                    out.excluded.push(RosterExclusion {
+                        did: did.to_owned(),
+                        error,
+                    });
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -203,12 +277,41 @@ impl Labyrinth {
         let own = self.own_latest_for_archive().await?;
         let now_ms = self.b.clock.now_ms();
         self.flush_cache.touch_own(now_ms, self.latest);
-        for did in member_dids.iter().filter(|d| **d != me) {
-            if let Some(epoch) = self.b.directory.latest(did).await? {
-                self.accept_for_addressing(did, &epoch).await?;
+        let mut unique_peer_dids = Vec::new();
+        let mut seen_peers = HashSet::new();
+        for &did in member_dids.iter().filter(|d| **d != me) {
+            if seen_peers.insert(did) {
+                unique_peer_dids.push(did.to_owned());
+            }
+        }
+        let fetched = fetch_peers_bounded(
+            self.b.directory.as_ref(),
+            unique_peer_dids,
+            DEFAULT_CONCURRENCY,
+        )
+        .await;
+        let mut fetched_map: HashMap<String, FetchedPeer> = fetched
+            .into_iter()
+            .map(|item| (item.did.clone(), item))
+            .collect();
+        let mut resolved_in_call: HashMap<String, Option<EpochPublic>> = HashMap::new();
+        for &did in member_dids.iter().filter(|d| **d != me) {
+            if let Some(entry) = resolved_in_call.get(did) {
+                if let Some(epoch) = entry {
+                    roster.push((did.to_owned(), epoch.clone()));
+                }
+                continue;
+            }
+            let item = fetched_map
+                .remove(did)
+                .expect("unique peer was fetched in bounded batch");
+            if let Some((did, epoch)) = self.accept_fetched_peer(item).await? {
                 self.flush_cache
-                    .insert_peer(now_ms, self.latest, (*did).to_owned(), epoch.clone());
-                roster.push(((*did).to_owned(), epoch));
+                    .insert_peer(now_ms, self.latest, did.clone(), epoch.clone());
+                resolved_in_call.insert(did.clone(), Some(epoch.clone()));
+                roster.push((did, epoch));
+            } else {
+                resolved_in_call.insert(did.to_owned(), None);
             }
         }
         roster.push((self.did.clone(), own));
@@ -483,22 +586,47 @@ impl Labyrinth {
         let mut full = Vec::with_capacity(roster.len() + 1);
         let me = self.did.clone();
         let mut pin_updated = false;
+        let mut miss_dids = Vec::new();
+        let mut seen_misses = HashSet::new();
+        let mut cached_hits: HashMap<String, EpochPublic> = HashMap::new();
         for (did, epoch) in roster.iter().filter(|(d, _)| *d != me) {
-            let current = match self.flush_cache.get_peer(now_ms, self.latest, did) {
-                Some(cached) if cached.seq == epoch.seq && cached.head == epoch.head => cached,
-                _ => {
-                    let fetched = self
-                        .b
-                        .directory
-                        .latest(did)
-                        .await?
-                        .ok_or(Error::NotFound("recipient mailbox keys"))?;
-                    self.accept_for_addressing(did, &fetched).await?;
-                    self.flush_cache
-                        .insert_peer(now_ms, self.latest, did.clone(), fetched.clone());
-                    pin_updated = true;
-                    fetched
-                }
+            if let Some(cached) = self.flush_cache.get_peer(now_ms, self.latest, did)
+                && cached.seq == epoch.seq
+                && cached.head == epoch.head
+            {
+                cached_hits.insert(did.clone(), cached);
+            } else if seen_misses.insert(did.clone()) {
+                miss_dids.push(did.clone());
+            }
+        }
+        let fetched_list =
+            fetch_peers_bounded(self.b.directory.as_ref(), miss_dids, DEFAULT_CONCURRENCY).await;
+        let mut fetched_map: HashMap<String, FetchedPeer> = fetched_list
+            .into_iter()
+            .map(|item| (item.did.clone(), item))
+            .collect();
+        let mut verified_in_call: HashMap<String, EpochPublic> = HashMap::new();
+        for (did, epoch) in roster.iter().filter(|(d, _)| *d != me) {
+            let current = if let Some(cached) = cached_hits.get(did)
+                && cached.seq == epoch.seq
+                && cached.head == epoch.head
+            {
+                cached.clone()
+            } else if let Some(verified) = verified_in_call.get(did) {
+                verified.clone()
+            } else {
+                let item = fetched_map
+                    .remove(did)
+                    .expect("cache miss was fetched in bounded batch");
+                let (_, fetched) = self
+                    .accept_fetched_peer(item)
+                    .await?
+                    .ok_or(Error::NotFound("recipient mailbox keys"))?;
+                self.flush_cache
+                    .insert_peer(now_ms, self.latest, did.clone(), fetched.clone());
+                verified_in_call.insert(did.clone(), fetched.clone());
+                pin_updated = true;
+                fetched
             };
             if current.seq != epoch.seq || current.head != epoch.head {
                 if pin_updated {
@@ -785,28 +913,59 @@ impl Labyrinth {
             pub_own
         };
         let me = self.did.clone();
+        let mut miss_dids = Vec::new();
+        let mut seen_misses = HashSet::new();
+        let mut cached_hits: HashMap<String, EpochPublic> = HashMap::new();
+        for (did, _) in &roster {
+            if *did == me {
+                continue;
+            }
+            if let Some(cached) = self.flush_cache.get_peer(now_ms, self.latest, did) {
+                cached_hits.insert(did.clone(), cached);
+            } else if seen_misses.insert(did.clone()) {
+                miss_dids.push(did.clone());
+            }
+        }
+        let fetched_list =
+            fetch_peers_bounded(self.b.directory.as_ref(), miss_dids, DEFAULT_CONCURRENCY).await;
+        let mut fetched_map: HashMap<String, FetchedPeer> = fetched_list
+            .into_iter()
+            .map(|item| (item.did.clone(), item))
+            .collect();
+        let mut verified_in_call: HashMap<String, EpochPublic> = HashMap::new();
+        let mut pin_updated = false;
         let mut heads = Vec::with_capacity(roster.len());
         for (did, expected) in &roster {
             let current = if *did == me {
                 own.clone()
-            } else if let Some(cached) = self.flush_cache.get_peer(now_ms, self.latest, did) {
-                cached
+            } else if let Some(cached) = cached_hits.get(did) {
+                cached.clone()
+            } else if let Some(verified) = verified_in_call.get(did) {
+                verified.clone()
             } else {
-                let current = self
-                    .b
-                    .directory
-                    .latest(did)
+                let item = fetched_map
+                    .remove(did)
+                    .expect("cache miss was fetched in bounded batch");
+                let (_, current) = self
+                    .accept_fetched_peer(item)
                     .await?
                     .ok_or(Error::NotFound("recipient mailbox keys"))?;
-                self.accept_for_addressing(did, &current).await?;
                 self.flush_cache
                     .insert_peer(now_ms, self.latest, did.clone(), current.clone());
+                verified_in_call.insert(did.clone(), current.clone());
+                pin_updated = true;
                 current
             };
             if current.head != *expected {
+                if pin_updated {
+                    let _ = self.checkpoint_state();
+                }
                 return Err(Error::RosterMismatch);
             }
             heads.push(current.head);
+        }
+        if pin_updated {
+            self.checkpoint_state()?;
         }
         let valid_mek = self
             .meks

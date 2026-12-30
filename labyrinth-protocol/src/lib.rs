@@ -17,6 +17,7 @@ pub mod receipt;
 pub mod recovery_storage;
 pub mod recovery_transit;
 pub mod transcripts;
+pub mod xeddsa;
 
 pub use bindings::*;
 pub use capability::*;
@@ -30,9 +31,10 @@ pub use recovery_storage::*;
 pub use recovery_transit::*;
 pub use transcripts::{
     FETCH_VERIFIER_PREFIX, TOMBSTONE_HEADER_PREFIX, TOMBSTONE_MAC_DOMAIN,
-    WITNESS_CUSTODIAN_DOMAIN_V1, WITNESS_EPOCH_DOMAIN_V1, witness_custodian_signing_bytes,
-    witness_epoch_signing_bytes,
+    WITNESS_CUSTODIAN_DOMAIN_V1, WITNESS_EPOCH_DOMAIN_V1, fmt_u64_stack,
+    witness_custodian_signing_bytes, witness_epoch_signing_bytes,
 };
+pub use xeddsa::XeddsaKeyPair;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ProtocolError {
