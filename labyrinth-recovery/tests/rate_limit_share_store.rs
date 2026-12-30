@@ -14,9 +14,13 @@ use labyrinth::recovery_share::{
 };
 use labyrinth::virtual_device::Mechanism;
 use labyrinth_protocol::RecoveryTransitKeypair;
-use labyrinth_recovery::{DEFAULT_LOCKOUT_SECS, MAX_BAD_ATTEMPTS, RecoveryServer};
+use labyrinth_recovery::{
+    DEFAULT_LOCKOUT_SECS, DEFAULT_RATE_LIMITER_MAX_ENTRIES, MAX_BAD_ATTEMPTS, MAX_SHARES_PER_DID,
+    QUOTA_EXCEEDED_STATUS, RecoveryConfig, RecoveryServer, RecoveryState,
+};
 use labyrinth_service_auth::test_support::TestCaller;
 use serde_json::{Value, json};
+use zeroize::Zeroizing;
 
 const SERVICE_DID: &str = "did:web:recovery.catbird.blue";
 const ALICE_DID: &str = "did:plc:alicealicealicealicealic";
@@ -229,6 +233,177 @@ async fn custodian_http_429_retry_after_maps_to_typed_rate_limit_error() {
             retry_after_secs: expected_secs,
         }
     );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn custodian_live_share_quota_maps_to_typed_error_without_retry_after() {
+    let alice = TestCaller::new(ALICE_DID);
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("recovery.db");
+    let tombstone_path = dir.path().join("tombstones.log");
+
+    let server = RecoveryServer::start_ephemeral(
+        SERVICE_DID,
+        Some(&db_path),
+        &tombstone_path,
+        TestCaller::key_resolver(&[&alice]),
+    )
+    .await
+    .unwrap();
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let store = HttpShareStore {
+        client: client.clone(),
+        base_url: server.base_url().to_owned(),
+        did: ALICE_DID.to_owned(),
+        caller: alice,
+        last_retry_after: Arc::new(Mutex::new(None)),
+    };
+
+    let share = RecoveryShare::from_bytes([0x55u8; 32]);
+    let token = [0x33u8; 32];
+
+    for i in 0..MAX_SHARES_PER_DID {
+        let mut vid = [0u8; 16];
+        vid[0] = i as u8;
+        let verifier = fetch_verifier(ALICE_DID, &vid, &token);
+        store
+            .put_share(&vid, &share, &verifier, Mechanism::Code)
+            .await
+            .unwrap();
+    }
+
+    // The 33rd share hits non-429 quota status with no Retry-After header and
+    // maps to Error::RecoveryShareLimitReached (never RecoveryShareRateLimited).
+    let overflow_vid = [0xffu8; 16];
+    let overflow_verifier = fetch_verifier(ALICE_DID, &overflow_vid, &token);
+    let raw_res = client
+        .post(format!("{}/xrpc/{PUT_RECOVERY_SHARE}", server.base_url()))
+        .header(
+            "authorization",
+            store.caller.bearer(SERVICE_DID, PUT_RECOVERY_SHARE),
+        )
+        .json(&json!({
+            "did": ALICE_DID,
+            "vdeviceId": at_bytes(&overflow_vid),
+            "share": at_bytes(share.as_bytes()),
+            "fetchVerifier": at_bytes(&overflow_verifier),
+            "mechanism": "code",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(raw_res.status(), QUOTA_EXCEEDED_STATUS);
+    assert!(raw_res.headers().get(RETRY_AFTER).is_none());
+    let raw_body = raw_res.text().await.unwrap();
+    assert_eq!(
+        map_custodian_http_status(QUOTA_EXCEEDED_STATUS.as_u16(), None, &raw_body),
+        Error::RecoveryShareLimitReached
+    );
+
+    let err = store
+        .put_share(&overflow_vid, &share, &overflow_verifier, Mechanism::Code)
+        .await
+        .unwrap_err();
+    assert_eq!(err, Error::RecoveryShareLimitReached);
+
+    // Deleting an existing share remains exempt from quota caps and frees a
+    // live-share slot so the new share can be stored.
+    store.delete_share(&[0u8; 16]).await.unwrap();
+    store
+        .put_share(&overflow_vid, &share, &overflow_verifier, Mechanism::Code)
+        .await
+        .unwrap();
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn custodian_tombstone_quota_maps_to_typed_error_without_retry_after() {
+    let alice = TestCaller::new(ALICE_DID);
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("recovery.db");
+    let tombstone_path = dir.path().join("tombstones.log");
+
+    let state = RecoveryState::open(RecoveryConfig {
+        service_did: SERVICE_DID.to_owned(),
+        service_endpoint: None,
+        db_path: Some(db_path),
+        tombstone_path,
+        ed_signing_seed: Zeroizing::new([0x11; 32]),
+        kem_secret: Zeroizing::new([0x22; 32]),
+        scrub_legacy_keys: false,
+        kek_id: "test-kek".to_owned(),
+        kek_bytes: Zeroizing::new(vec![0x5a; 32]),
+        max_bad_attempts: MAX_BAD_ATTEMPTS,
+        lockout_secs: DEFAULT_LOCKOUT_SECS,
+        rate_limiter_max_entries: DEFAULT_RATE_LIMITER_MAX_ENTRIES,
+        trusted_proxies: Vec::new(),
+        max_tombstones_per_did: 2,
+        max_tombstones_total: 10,
+        key_resolver: TestCaller::key_resolver(&[&alice]),
+    })
+    .unwrap();
+    let server = RecoveryServer::serve_on("127.0.0.1:0", state)
+        .await
+        .unwrap();
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let store = HttpShareStore {
+        client: client.clone(),
+        base_url: server.base_url().to_owned(),
+        did: ALICE_DID.to_owned(),
+        caller: alice,
+        last_retry_after: Arc::new(Mutex::new(None)),
+    };
+
+    let share = RecoveryShare::from_bytes([0x66u8; 32]);
+    let token = [0x44u8; 32];
+
+    for i in 1..=2u8 {
+        let vid = [i; 16];
+        let verifier = fetch_verifier(ALICE_DID, &vid, &token);
+        store
+            .put_share(&vid, &share, &verifier, Mechanism::Code)
+            .await
+            .unwrap();
+        store.delete_share(&vid).await.unwrap();
+    }
+
+    // Put fails with non-429 quota status, no Retry-After, and maps to RecoveryTombstoneLimitReached.
+    let vid_3 = [3u8; 16];
+    let verifier_3 = fetch_verifier(ALICE_DID, &vid_3, &token);
+    let raw_res = client
+        .post(format!("{}/xrpc/{PUT_RECOVERY_SHARE}", server.base_url()))
+        .header(
+            "authorization",
+            store.caller.bearer(SERVICE_DID, PUT_RECOVERY_SHARE),
+        )
+        .json(&json!({
+            "did": ALICE_DID,
+            "vdeviceId": at_bytes(&vid_3),
+            "share": at_bytes(share.as_bytes()),
+            "fetchVerifier": at_bytes(&verifier_3),
+            "mechanism": "code",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(raw_res.status(), QUOTA_EXCEEDED_STATUS);
+    assert!(raw_res.headers().get(RETRY_AFTER).is_none());
+    let raw_body = raw_res.text().await.unwrap();
+    assert_eq!(
+        map_custodian_http_status(QUOTA_EXCEEDED_STATUS.as_u16(), None, &raw_body),
+        Error::RecoveryTombstoneLimitReached
+    );
+
+    let err = store
+        .put_share(&vid_3, &share, &verifier_3, Mechanism::Code)
+        .await
+        .unwrap_err();
+    assert_eq!(err, Error::RecoveryTombstoneLimitReached);
 
     server.shutdown().await;
 }
