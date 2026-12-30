@@ -995,22 +995,44 @@ impl Labyrinth {
         Ok(out)
     }
 
-    /// Write every buffered sender and owner batch, isolating per-thread
-    /// failures so healthy threads still flush even if another thread fails.
+    /// Write every buffered sender and owner batch, stopping at the first
+    /// failing thread or lane.
     ///
-    /// Returns `Ok(batches)` when all pending threads succeed, or `Err(err)`
-    /// deterministically preferring verification errors over retryable errors.
-    /// Callers that need the completed [`FlushedBatch`] receipts alongside
-    /// per-thread failures should call [`Self::flush_report`].
+    /// Preserves stop-on-error semantics so callers that discard or retry all
+    /// supplied batches on `Err` do not silently commit later threads without
+    /// receipts. Callers that want independent per-thread flush handling with
+    /// preserved [`FlushedBatch`] receipts and separated error buckets should
+    /// call [`Self::flush_report`].
     pub async fn flush(&mut self) -> Result<Vec<FlushedBatch>> {
-        self.flush_report().await.into_result()
+        self.flush_cache.clear();
+        let mut out = Vec::new();
+        let threads: Vec<String> = self.outbox.keys().cloned().collect();
+        for t in threads {
+            if let Err(err) = self
+                .flush_sender_with_cache(&t)
+                .await
+                .map(|b| out.extend(b))
+            {
+                self.flush_cache.clear();
+                return Err(err);
+            }
+        }
+        let threads: Vec<String> = self.owner_outbox.keys().cloned().collect();
+        for t in threads {
+            if let Err(err) = self.flush_owner(&t).await.map(|b| out.extend(b)) {
+                self.flush_cache.clear();
+                return Err(err);
+            }
+        }
+        self.flush_cache.clear();
+        Ok(out)
     }
 
     /// Write every buffered sender and owner batch in deterministic sorted
     /// `(lane, thread_id)` order (sender batches first, then owner batches),
     /// isolating per-thread failures and returning a [`FlushReport`] that
     /// preserves all completed [`FlushedBatch`] receipts and separates
-    /// verification errors from retryable errors.
+    /// verification, non-retryable, and retryable errors.
     pub async fn flush_report(&mut self) -> FlushReport {
         self.flush_cache.clear();
         let mut report = FlushReport::default();
@@ -1037,17 +1059,33 @@ impl Labyrinth {
     }
 
     /// Write the buffered sender and owner batches of `thread_id` only,
-    /// isolating sender and owner lane failures.
+    /// stopping if the sender lane fails before attempting the owner lane.
     ///
-    /// Callers that need completed [`FlushedBatch`] receipts alongside lane
-    /// failures should call [`Self::flush_thread_report`].
+    /// Callers that want independent sender/owner lane handling with preserved
+    /// [`FlushedBatch`] receipts and separated error buckets should call
+    /// [`Self::flush_thread_report`].
     pub async fn flush_thread(&mut self, thread_id: &str) -> Result<Vec<FlushedBatch>> {
-        self.flush_thread_report(thread_id).await.into_result()
+        self.flush_cache.clear();
+        let mut out = Vec::new();
+        if let Err(err) = self
+            .flush_sender_with_cache(thread_id)
+            .await
+            .map(|b| out.extend(b))
+        {
+            self.flush_cache.clear();
+            return Err(err);
+        }
+        if let Err(err) = self.flush_owner(thread_id).await.map(|b| out.extend(b)) {
+            self.flush_cache.clear();
+            return Err(err);
+        }
+        self.flush_cache.clear();
+        Ok(out)
     }
 
     /// Write the buffered sender and owner batches of `thread_id` only,
     /// returning a [`FlushReport`] that preserves any completed
-    /// [`FlushedBatch`] receipt and separates verification errors from
+    /// [`FlushedBatch`] receipt and separates verification, non-retryable, and
     /// retryable errors.
     pub async fn flush_thread_report(&mut self, thread_id: &str) -> FlushReport {
         self.flush_cache.clear();

@@ -301,57 +301,197 @@ fn flush_report_mixed_errors_verification_then_backend_and_retry_writes_once() {
 }
 
 #[test]
-fn flush_deterministically_prefers_verification_error_in_both_orders() {
-    for (backend_thread, trust_thread) in
-        [("t-1-backend", "t-2-trust"), ("t-2-backend", "t-1-trust")]
-    {
-        let net = MemoryBackend::new();
-        let clock = TestClock::default();
-        let _bob = init_device(&net, &clock, B, 2);
-        let _carol = init_device(&net, &clock, C, 3);
+fn flush_stops_on_early_error_and_retry_writes_later_healthy_batches_once() {
+    let net = MemoryBackend::new();
+    let clock = TestClock::default();
+    let mut bob = init_device(&net, &clock, B, 2);
 
-        let fail_active = Arc::new(AtomicBool::new(true));
-        let successful_writes: Arc<Mutex<BTreeMap<String, usize>>> =
-            Arc::new(Mutex::new(BTreeMap::new()));
+    let fail_active = Arc::new(AtomicBool::new(true));
+    let successful_writes: Arc<Mutex<BTreeMap<String, usize>>> =
+        Arc::new(Mutex::new(BTreeMap::new()));
 
-        net.register_chat_device(A, tpub(1));
-        let mut alice = block_on(Labyrinth::initialize(
-            A,
-            Box::new(signer(1)),
-            Backends {
-                threads: Box::new(ToggleFailThreadStore {
-                    inner: net.threads(A),
-                    fail_thread: backend_thread.to_owned(),
-                    fail_active: fail_active.clone(),
-                    successful_writes: successful_writes.clone(),
-                }),
-                ..backends(&net, &clock, A)
-            },
-        ))
+    net.register_chat_device(A, tpub(1));
+    let mut alice = block_on(Labyrinth::initialize(
+        A,
+        Box::new(signer(1)),
+        Backends {
+            threads: Box::new(ToggleFailThreadStore {
+                inner: net.threads(A),
+                fail_thread: "t-1-early-fail".to_owned(),
+                fail_active: fail_active.clone(),
+                successful_writes: successful_writes.clone(),
+            }),
+            ..backends(&net, &clock, A)
+        },
+    ))
+    .unwrap();
+
+    let roster_ab = block_on(alice.resolve_roster(&[A, B])).unwrap();
+    block_on(alice.archive_outgoing("t-1-early-fail", &roster_ab, "m-early", 1, b"early")).unwrap();
+    block_on(alice.archive_outgoing("t-2-later-healthy", &roster_ab, "m-later", 2, b"later"))
         .unwrap();
+    block_on(alice.archive_owner("t-3-later-owner", "o-later", 3, b"later owner")).unwrap();
 
-        let roster_ab = block_on(alice.resolve_roster(&[A, B])).unwrap();
-        let roster_ac = block_on(alice.resolve_roster(&[A, C])).unwrap();
-        block_on(alice.archive_outgoing(backend_thread, &roster_ab, "m-bad", 1, b"bad")).unwrap();
-        block_on(alice.archive_outgoing(trust_thread, &roster_ac, "m-trust", 2, b"trust")).unwrap();
-        block_on(alice.archive_outgoing("t-3-healthy", &roster_ab, "m-ok", 3, b"ok")).unwrap();
+    // Legacy flush() stops on the first failing thread without writing later healthy batches.
+    let err = block_on(alice.flush()).unwrap_err();
+    assert_eq!(err, Error::Backend("simulated thread outage".into()));
+    assert!(successful_writes.lock().unwrap().is_empty());
+    assert!(
+        block_on(
+            net.threads(A)
+                .list_batches("t-2-later-healthy", None, TimeRange::ALL)
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert!(
+        block_on(
+            net.mailbox(A)
+                .list_owner_batches("t-3-later-owner", TimeRange::ALL)
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert_eq!(
+        alice.pending_threads(),
+        vec![
+            "t-1-early-fail".to_owned(),
+            "t-2-later-healthy".to_owned(),
+            "t-3-later-owner".to_owned(),
+        ]
+    );
 
-        net.remove_chat_device(C, tpub(3), 1);
+    // After recovery, retrying flush() writes every batch once and returns all receipts.
+    fail_active.store(false, Ordering::SeqCst);
+    let flushed = block_on(alice.flush()).unwrap();
+    assert_eq!(flushed.len(), 3);
+    assert_eq!(flushed[0].thread_id, "t-1-early-fail");
+    assert!(!flushed[0].owner);
+    assert_eq!(flushed[1].thread_id, "t-2-later-healthy");
+    assert!(!flushed[1].owner);
+    assert_eq!(flushed[2].thread_id, "t-3-later-owner");
+    assert!(flushed[2].owner);
+    assert!(alice.pending_threads().is_empty());
 
-        // Regardless of thread sort order, flush() deterministically returns Error::Unattested.
-        let err = block_on(alice.flush()).unwrap_err();
-        assert_eq!(err, Error::Unattested);
+    // A subsequent flush is a no-op; each batch was written exactly once.
+    assert!(block_on(alice.flush()).unwrap().is_empty());
+    let writes = successful_writes.lock().unwrap().clone();
+    assert_eq!(writes.get("t-1-early-fail").copied(), Some(1));
+    assert_eq!(writes.get("t-2-later-healthy").copied(), Some(1));
+    assert_eq!(
+        block_on(
+            net.threads(A)
+                .list_batches("t-1-early-fail", None, TimeRange::ALL)
+        )
+        .unwrap()
+        .len(),
+        1
+    );
+    assert_eq!(
+        block_on(
+            net.threads(A)
+                .list_batches("t-2-later-healthy", None, TimeRange::ALL)
+        )
+        .unwrap()
+        .len(),
+        1
+    );
+    assert_eq!(
+        block_on(
+            net.mailbox(A)
+                .list_owner_batches("t-3-later-owner", TimeRange::ALL)
+        )
+        .unwrap()
+        .len(),
+        1
+    );
 
-        // Retry after backend recovers: healthy thread is still written exactly once.
-        fail_active.store(false, Ordering::SeqCst);
-        let err_after_retry = block_on(alice.flush()).unwrap_err();
-        assert_eq!(err_after_retry, Error::Unattested);
+    let bob_early = block_on(bob.load_thread("t-1-early-fail", TimeRange::ALL)).unwrap();
+    assert_eq!(bob_early.messages.len(), 1);
+    assert_eq!(bob_early.messages[0].frame, b"early");
 
-        let writes = successful_writes.lock().unwrap().clone();
-        assert_eq!(writes.get("t-3-healthy").copied(), Some(1));
-        assert_eq!(writes.get(backend_thread).copied(), Some(1));
-        assert_eq!(writes.get(trust_thread).copied(), None);
-    }
+    let bob_later = block_on(bob.load_thread("t-2-later-healthy", TimeRange::ALL)).unwrap();
+    assert_eq!(bob_later.messages.len(), 1);
+    assert_eq!(bob_later.messages[0].frame, b"later");
+
+    let alice_owner = block_on(alice.load_thread("t-3-later-owner", TimeRange::ALL)).unwrap();
+    assert_eq!(alice_owner.messages.len(), 1);
+    assert_eq!(alice_owner.messages[0].frame, b"later owner");
+}
+
+#[test]
+fn flush_thread_stops_on_sender_error_and_retry_writes_both_lanes_once() {
+    let net = MemoryBackend::new();
+    let clock = TestClock::default();
+    let mut bob = init_device(&net, &clock, B, 2);
+
+    let fail_active = Arc::new(AtomicBool::new(true));
+    let successful_writes: Arc<Mutex<BTreeMap<String, usize>>> =
+        Arc::new(Mutex::new(BTreeMap::new()));
+
+    net.register_chat_device(A, tpub(1));
+    let mut alice = block_on(Labyrinth::initialize(
+        A,
+        Box::new(signer(1)),
+        Backends {
+            threads: Box::new(ToggleFailThreadStore {
+                inner: net.threads(A),
+                fail_thread: "t-shared".to_owned(),
+                fail_active: fail_active.clone(),
+                successful_writes: successful_writes.clone(),
+            }),
+            ..backends(&net, &clock, A)
+        },
+    ))
+    .unwrap();
+
+    let roster_ab = block_on(alice.resolve_roster(&[A, B])).unwrap();
+    block_on(alice.archive_outgoing("t-shared", &roster_ab, "m-s", 1, b"sender")).unwrap();
+    block_on(alice.archive_owner("t-shared", "m-o", 2, b"owner")).unwrap();
+
+    // Legacy flush_thread() stops on sender failure without committing the later owner batch.
+    let err = block_on(alice.flush_thread("t-shared")).unwrap_err();
+    assert_eq!(err, Error::Backend("simulated thread outage".into()));
+    assert!(successful_writes.lock().unwrap().is_empty());
+    assert!(
+        block_on(
+            net.mailbox(A)
+                .list_owner_batches("t-shared", TimeRange::ALL)
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert_eq!(alice.pending("t-shared"), 2);
+
+    // After recovery, retrying flush_thread() writes both lanes once.
+    fail_active.store(false, Ordering::SeqCst);
+    let flushed = block_on(alice.flush_thread("t-shared")).unwrap();
+    assert_eq!(flushed.len(), 2);
+    assert_eq!(flushed[0].thread_id, "t-shared");
+    assert!(!flushed[0].owner);
+    assert_eq!(flushed[1].thread_id, "t-shared");
+    assert!(flushed[1].owner);
+    assert!(alice.pending_threads().is_empty());
+
+    assert!(block_on(alice.flush_thread("t-shared")).unwrap().is_empty());
+    let writes = successful_writes.lock().unwrap().clone();
+    assert_eq!(writes.get("t-shared").copied(), Some(1));
+    assert_eq!(
+        block_on(
+            net.mailbox(A)
+                .list_owner_batches("t-shared", TimeRange::ALL)
+        )
+        .unwrap()
+        .len(),
+        1
+    );
+
+    let bob_loaded = block_on(bob.load_thread("t-shared", TimeRange::ALL)).unwrap();
+    assert_eq!(bob_loaded.messages.len(), 1);
+    assert_eq!(bob_loaded.messages[0].frame, b"sender");
+
+    let alice_loaded = block_on(alice.load_thread("t-shared", TimeRange::ALL)).unwrap();
+    assert_eq!(alice_loaded.messages.len(), 2);
 }
 
 #[test]
