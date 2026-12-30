@@ -3,9 +3,8 @@
 use std::collections::BTreeSet;
 
 use super::Labyrinth;
+use super::archive::PendingOwnerItem;
 use crate::deletion::Redaction;
-use crate::epoch::EpochKeys as _;
-use crate::message::seal_owner_tombstone;
 use crate::recovery_share::ShareStore;
 use crate::store::{KeyPublisher, MailboxStore, TimeRange};
 use crate::{Error, Result};
@@ -254,24 +253,26 @@ impl Labyrinth {
         author: Option<&str>,
     ) -> Result<()> {
         self.sync_epochs_for_archive().await?;
-        let e = self.epoch_secret(self.latest).await?;
-        let t = seal_owner_tombstone(e.root(), e.seq, thread_id, message_id, timestamp, author)?;
+        let t = PendingOwnerItem::tombstone(
+            message_id.to_owned(),
+            timestamp,
+            author.map(str::to_owned),
+        );
         self.queue_owner(thread_id, t).await?;
         self.flush_owner(thread_id).await?;
         Ok(())
     }
 
-    /// Unsend: durably publish an author-signed redaction, then remove any
-    /// matching unflushed ciphertext from the local sender queue.
+    /// Unsend: durably publish an author-signed redaction, then remove and
+    /// zeroize any matching unflushed item from the local sender queue.
     pub async fn unsend(&mut self, thread_id: &str, message_id: &str) -> Result<usize> {
-        let pending: Vec<_> = self
+        let pending_count = self
             .outbox
             .get(thread_id)
             .into_iter()
             .flatten()
             .filter(|m| m.message_id == message_id)
-            .cloned()
-            .collect();
+            .count();
         let mut redaction =
             Redaction::sign(&self.did, thread_id, message_id, self.transport.as_ref());
         redaction.redacted_at = Some(self.now());
@@ -282,15 +283,16 @@ impl Labyrinth {
             .redact_item(thread_id, message_id, &redaction)
             .await?;
 
-        if !pending.is_empty()
+        if pending_count > 0
             && let Some(q) = self.outbox.get_mut(thread_id)
         {
             q.retain(|m| m.message_id != message_id);
             if q.is_empty() {
-                self.outbox_rosters.remove(thread_id);
+                self.outbox.remove(thread_id);
+                self.outbox_members.remove(thread_id);
             }
         }
-        Ok(stored + pending.len())
+        Ok(stored + pending_count)
     }
 
     /// Account deletion, client-orchestrated.
@@ -302,7 +304,7 @@ impl Labyrinth {
     /// deletion) failed.
     pub async fn purge_account(&mut self) -> Result<PurgeReport> {
         self.outbox.clear();
-        self.outbox_rosters.clear();
+        self.outbox_members.clear();
         self.owner_outbox.clear();
         let report = self.purge_remote().await;
         self.meks.clear();

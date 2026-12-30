@@ -1298,7 +1298,7 @@ fn revocation_refuses_to_cross_pending_ciphertext() {
 }
 
 #[test]
-fn flush_rejects_ciphertext_buffered_under_an_old_epoch() {
+fn flush_reseals_buffered_items_under_new_epoch_after_sibling_rotation() {
     let net = MemoryBackend::new();
     let clock = TestClock::default();
     net.register_chat_device(A, tpub(1));
@@ -1309,7 +1309,7 @@ fn flush_rejects_ciphertext_buffered_under_an_old_epoch() {
     ))
     .unwrap();
     let mut laptop = enroll_sibling(&net, &clock, &mut phone, 2, Box::new(net.mailbox(A)));
-    let spare = enroll_sibling(&net, &clock, &mut phone, 3, Box::new(net.mailbox(A)));
+    let mut spare = enroll_sibling(&net, &clock, &mut phone, 3, Box::new(net.mailbox(A)));
     let roster = block_on(phone.resolve_roster(&[A])).unwrap();
     block_on(phone.archive_outgoing("queued", &roster, "m", 1, b"before sibling rotation"))
         .unwrap();
@@ -1317,13 +1317,34 @@ fn flush_rejects_ciphertext_buffered_under_an_old_epoch() {
 
     block_on(laptop.revoke_device(&spare.device_public().device_key_pub)).unwrap();
 
-    assert_eq!(block_on(phone.flush()).unwrap_err(), Error::RosterMismatch);
-    assert_eq!(phone.pending("queued"), 1);
-    assert_eq!(phone.pending("owner-queued"), 1);
+    let flushed = block_on(phone.flush()).unwrap();
+    assert_eq!(flushed.len(), 2);
+    assert_eq!(phone.pending("queued"), 0);
+    assert_eq!(phone.pending("owner-queued"), 0);
+
+    // Active sibling decrypts both; revoked spare cannot decrypt either.
+    let laptop_sender = block_on(laptop.load_thread("queued", TimeRange::ALL)).unwrap();
+    assert!(
+        laptop_sender
+            .messages
+            .iter()
+            .any(|m| m.message_id == "m" && m.frame == b"before sibling rotation")
+    );
+    let laptop_owner = block_on(laptop.load_thread("owner-queued", TimeRange::ALL)).unwrap();
+    assert!(
+        laptop_owner
+            .messages
+            .iter()
+            .any(|m| m.message_id == "o" && m.frame == b"before sibling rotation")
+    );
+    let spare_sender = block_on(spare.load_thread("queued", TimeRange::ALL)).unwrap();
+    assert!(spare_sender.messages.is_empty());
+    let spare_owner = block_on(spare.load_thread("owner-queued", TimeRange::ALL)).unwrap();
+    assert!(spare_owner.messages.is_empty());
 }
 
 #[test]
-fn flush_revalidates_a_peers_epoch_before_publishing() {
+fn flush_reseals_under_peers_rotated_epoch_before_publishing() {
     let net = MemoryBackend::new();
     let clock = TestClock::default();
     net.register_chat_device(A, tpub(1));
@@ -1348,8 +1369,16 @@ fn flush_revalidates_a_peers_epoch_before_publishing() {
 
     block_on(bob.revoke_device(&recovery)).unwrap();
 
-    assert_eq!(block_on(alice.flush()).unwrap_err(), Error::RosterMismatch);
-    assert_eq!(alice.pending("peer-queued"), 1);
+    let flushed = block_on(alice.flush()).unwrap();
+    assert_eq!(flushed.len(), 1);
+    assert_eq!(alice.pending("peer-queued"), 0);
+    let bob_history = block_on(bob.load_thread("peer-queued", TimeRange::ALL)).unwrap();
+    assert!(
+        bob_history
+            .messages
+            .iter()
+            .any(|m| m.message_id == "m" && m.frame == b"before peer rotation")
+    );
 }
 
 #[test]
@@ -2052,30 +2081,27 @@ fn owner_archive_and_rearchive_fail_closed_when_outbox_holds_stale_epoch_items()
 
     block_on(laptop.revoke_device(&spare.device_public().device_key_pub)).unwrap();
 
+    // Deferred sealing means buffered owner items no longer block owner writes
+    // or leave re-archiving with WrongEpoch after a sibling rotation.
+    block_on(phone.archive_owner("owner-queued", "o2", 2, b"epoch-3")).unwrap();
+    assert_eq!(phone.pending("owner-queued"), 2);
+    block_on(phone.archive_owner("other-thread", "o3", 3, b"epoch-3")).unwrap();
+    assert_eq!(phone.pending("other-thread"), 1);
     assert_eq!(
-        block_on(phone.archive_owner("owner-queued", "o2", 2, b"epoch-3")).unwrap_err(),
-        Error::WrongEpoch
+        block_on(phone.rearchive_thread_before_leave("t-empty")).unwrap(),
+        0
     );
-    assert_eq!(phone.pending("owner-queued"), 1);
-    assert_eq!(
-        block_on(phone.archive_owner("other-thread", "o3", 3, b"epoch-3")).unwrap_err(),
-        Error::WrongEpoch
-    );
-    assert_eq!(phone.pending("other-thread"), 0);
-    assert_eq!(
-        block_on(phone.rearchive_thread_before_leave("t-empty")).unwrap_err(),
-        Error::WrongEpoch
-    );
-    assert_eq!(
-        block_on(phone.rearchive_thread_before_leave("t-leave")).unwrap_err(),
-        Error::WrongEpoch
-    );
-
-    assert_eq!(phone.discard_pending("owner-queued"), 1);
     assert_eq!(
         block_on(phone.rearchive_thread_before_leave("t-leave")).unwrap(),
         1
     );
+    let flushed = block_on(phone.flush()).unwrap();
+    assert_eq!(flushed.len(), 2);
+    assert_eq!(phone.pending("owner-queued"), 0);
+    assert_eq!(phone.pending("other-thread"), 0);
+
+    let laptop_h = block_on(laptop.load_thread("owner-queued", TimeRange::ALL)).unwrap();
+    assert_eq!(laptop_h.messages.len(), 2);
 }
 
 struct TrackMeksAndFailAppend {
@@ -2169,22 +2195,21 @@ fn archive_outgoing_flushes_prior_roster_before_publishing_new_mek() {
     assert_eq!(created_meks.load(Ordering::Relaxed), 1);
     assert_eq!(alice.pending("t"), 1);
 
-    // Likewise, if Bob rotated while m1 was buffered, flushing m1 fails with
-    // RosterMismatch before any new MEK for Bob's new epoch is published.
+    // If Bob rotated while m1 was buffered for [A, B], archiving m2 under the
+    // updated [A, B] roster mints a fresh MEK and flushes both m1 and m2 cleanly
+    // without RosterMismatch or discarding m1.
     fail_append.store(false, Ordering::Relaxed);
     block_on(bob.create_recovery_code(Mechanism::Code)).unwrap();
     let bob_recovery = block_on(bob.list_recovery_methods()).unwrap()[0].device_key;
     block_on(bob.revoke_device(&bob_recovery)).unwrap();
     let roster_ab_v2 = block_on(alice.resolve_roster(&[A, B])).unwrap();
-    assert_eq!(
-        block_on(alice.archive_outgoing("t", &roster_ab_v2, "m2", 20, b"after bob rotate"))
-            .unwrap_err(),
-        Error::RosterMismatch
-    );
-    assert_eq!(created_meks.load(Ordering::Relaxed), 1);
-    assert_eq!(alice.pending("t"), 1);
-
-    assert_eq!(alice.discard_pending("t"), 1);
-    block_on(alice.archive_outgoing("t", &roster_ab_v2, "m2", 20, b"after discard")).unwrap();
+    block_on(alice.archive_outgoing("t", &roster_ab_v2, "m2", 20, b"after bob rotate")).unwrap();
     assert_eq!(created_meks.load(Ordering::Relaxed), 2);
+    assert_eq!(alice.pending("t"), 2);
+    let flushed = block_on(alice.flush()).unwrap();
+    assert_eq!(flushed.len(), 1);
+    assert_eq!(flushed[0].count, 2);
+    assert_eq!(alice.pending("t"), 0);
+    let bob_h = block_on(bob.load_thread("t", TimeRange::ALL)).unwrap();
+    assert_eq!(bob_h.messages.len(), 2);
 }

@@ -77,7 +77,6 @@ use crate::device::{DevicePublic, DeviceSecrets};
 use crate::epoch::{EpochKeys as _, EpochSecret};
 use crate::mailbox::{EpochPublic, MailboxKeys};
 use crate::mek::Mek;
-use crate::message::{OwnerMessage, SealedMessage};
 use crate::records::datetime_from_ms;
 use crate::recovery_share::RecoveryShares;
 use crate::sign::TransportSigner;
@@ -232,12 +231,12 @@ pub struct Labyrinth {
     owner_state_floors: BTreeMap<(String, String), u64>,
     /// Cached `(circleId, recordCid) -> casVersion` hints for explicit CAS puts.
     circle_cas_versions: HashMap<(String, String), u64>,
-    outbox: BTreeMap<String, Vec<SealedMessage>>,
-    /// Canonical `(DID, epoch head)` roster under which each sender buffer's
-    /// MEK was distributed. Flush revalidates it so a queued ciphertext
-    /// cannot cross a later device/account rotation.
-    outbox_rosters: BTreeMap<String, Vec<(String, [u8; 32])>>,
-    owner_outbox: BTreeMap<String, Vec<OwnerMessage>>,
+    outbox: BTreeMap<String, Vec<send::PendingSenderItem>>,
+    /// Canonical sorted, deduplicated target member DIDs for each buffered
+    /// sender queue. Flush re-resolves current directory heads for these DIDs,
+    /// mints or reuses a valid MEK, and seals immediately before writing.
+    outbox_members: BTreeMap<String, Vec<String>>,
+    owner_outbox: BTreeMap<String, Vec<archive::PendingOwnerItem>>,
     flush_cache: send::FlushDirectoryCache,
     /// Authenticated [`VaultKeyTable`] (either attached locally before a cut or
     /// opened from the most recent Hard Shred Compaction Cut epoch).
@@ -347,7 +346,7 @@ impl Labyrinth {
             owner_state_floors,
             circle_cas_versions: HashMap::new(),
             outbox: BTreeMap::new(),
-            outbox_rosters: BTreeMap::new(),
+            outbox_members: BTreeMap::new(),
             owner_outbox: BTreeMap::new(),
             flush_cache: send::FlushDirectoryCache::default(),
             vault_key_table: None,
