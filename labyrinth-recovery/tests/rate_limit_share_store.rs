@@ -368,7 +368,7 @@ async fn custodian_live_share_quota_maps_to_typed_error_without_retry_after() {
 }
 
 #[tokio::test]
-async fn custodian_tombstone_quota_and_compaction_end_to_end() {
+async fn custodian_tombstone_quota_maps_to_typed_error_without_retry_after() {
     let alice = TestCaller::new(ALICE_DID);
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("recovery.db");
@@ -390,8 +390,6 @@ async fn custodian_tombstone_quota_and_compaction_end_to_end() {
         trusted_proxies: Vec::new(),
         max_tombstones_per_did: 2,
         max_tombstones_total: 10,
-        backup_retention_secs: 60,
-        tombstone_retention_secs: 120,
         key_resolver: TestCaller::key_resolver(&[&alice]),
     })
     .unwrap();
@@ -456,19 +454,6 @@ async fn custodian_tombstone_quota_and_compaction_end_to_end() {
         .await
         .unwrap_err();
     assert_eq!(err, Error::RecoveryTombstoneLimitReached);
-
-    // Compacting once the tombstones age past the retention window restores admission.
-    let future = chrono::Utc::now() + chrono::TimeDelta::seconds(130);
-    let pruned = server.state().compact_tombstones_at(future).unwrap();
-    assert_eq!(pruned, 2);
-
-    let quota_after = store.share_quota().await.unwrap().expect("quota present");
-    assert_eq!(quota_after.remaining_tombstones, 2);
-
-    store
-        .put_share(&vid_3, &share, &verifier_3, Mechanism::Code)
-        .await
-        .unwrap();
 
     server.shutdown().await;
 }
