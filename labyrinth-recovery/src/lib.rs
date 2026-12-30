@@ -2655,6 +2655,33 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn delete_fsyncs_tombstone_before_acquiring_sqlite_write_lock() {
+        struct WriterLockGuard {
+            release_tx: Option<std::sync::mpsc::Sender<()>>,
+            writer_thread: Option<std::thread::JoinHandle<()>>,
+        }
+
+        impl WriterLockGuard {
+            fn release(mut self) {
+                if let Some(tx) = self.release_tx.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(handle) = self.writer_thread.take() {
+                    handle.join().unwrap();
+                }
+            }
+        }
+
+        impl Drop for WriterLockGuard {
+            fn drop(&mut self) {
+                if let Some(tx) = self.release_tx.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(handle) = self.writer_thread.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("recovery-tombstone-order.db");
         let tombstone_path = dir.path().join("tombstones.log");
@@ -2662,7 +2689,8 @@ mod tests {
         let initial_tombstone_len = std::fs::read_to_string(&tombstone_path).unwrap().len();
 
         // Hold the SQLite writer connection inside an open BEGIN IMMEDIATE transaction on a
-        // dedicated thread.
+        // dedicated thread. Use an RAII guard so the writer is always rolled back and released
+        // even if an assertion or timeout fires.
         let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let state_for_writer = Arc::clone(&fixture.state);
@@ -2670,9 +2698,13 @@ mod tests {
             let conn = state_for_writer.db.writer_lock();
             conn.execute_batch("BEGIN IMMEDIATE").unwrap();
             locked_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
-            conn.execute_batch("ROLLBACK").unwrap();
+            let _ = release_rx.recv();
+            let _ = conn.execute_batch("ROLLBACK");
         });
+        let writer_guard = WriterLockGuard {
+            release_tx: Some(release_tx),
+            writer_thread: Some(writer_thread),
+        };
         locked_rx.recv().unwrap();
 
         // Trigger delete_recovery_share while the SQLite writer lock is held.
@@ -2686,51 +2718,65 @@ mod tests {
             }
         });
 
-        // The tombstone MUST be appended and fsynced to disk BEFORE delete_recovery_share can
-        // acquire the SQLite write lock to execute DELETE.
-        let deadline = Instant::now() + Duration::from_secs(3);
+        // The tombstone MUST be appended, fsynced to disk, and published to the in-memory index
+        // BEFORE delete_recovery_share can acquire the SQLite write lock to execute DELETE.
+        // Because `record_and_fsync` publishes the in-memory index only after `sync_all` completes,
+        // wait for both file persistence and index publication before issuing the concurrent GET.
+        let deadline = Instant::now() + Duration::from_secs(5);
         loop {
+            let published = fixture
+                .state
+                .tombstones
+                .contains(VICTIM_DID, &STORED_VID)
+                .unwrap();
             let contents = std::fs::read_to_string(&tombstone_path).unwrap();
-            if contents.len() > initial_tombstone_len && contents.contains(&hex::encode(STORED_VID))
-            {
+            let persisted = contents.len() > initial_tombstone_len
+                && contents.contains(&hex::encode(STORED_VID));
+            if published && persisted {
                 break;
             }
             assert!(
                 Instant::now() < deadline,
-                "tombstone was not fsynced before SQLite write lock release"
+                "tombstone was not fsynced and published before SQLite write lock release (published={published}, persisted={persisted})"
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
         // While the write lock is still held:
         // 1. The SQLite row has NOT been deleted yet (proving DELETE waited for the write lock).
-        let row_still_in_sqlite: i64 = fixture
-            .state
-            .db
-            .read(|conn| {
+        let row_still_in_sqlite: i64 = tokio::time::timeout(
+            Duration::from_secs(5),
+            fixture.state.db.read(|conn| {
                 conn.query_row(
                     "SELECT COUNT(*) FROM recovery_shares WHERE did = ?1 AND vdevice_id = ?2",
                     params![VICTIM_DID, STORED_VID.as_slice()],
                     |r| r.get(0),
                 )
                 .map_err(Into::into)
-            })
-            .await
-            .unwrap();
+            }),
+        )
+        .await
+        .expect("SQLite read timed out while writer lock was held")
+        .unwrap();
         assert_eq!(row_still_in_sqlite, 1);
 
         // 2. Concurrent getRecoveryShare already sees the tombstone and returns 404.
         let get_headers = fixture.token(&fixture.victim, GET_RECOVERY_SHARE);
-        let (get_status, _) = fixture
-            .send(GET_RECOVERY_SHARE, None, STORED_VID, &get_headers)
-            .await;
+        let (get_status, _) = tokio::time::timeout(
+            Duration::from_secs(5),
+            fixture.send(GET_RECOVERY_SHARE, None, STORED_VID, &get_headers),
+        )
+        .await
+        .expect("getRecoveryShare timed out while SQLite writer lock was held");
         assert_eq!(get_status, 404);
 
         // Release the SQLite writer lock; delete_recovery_share now finishes the SQLite DELETE.
-        release_tx.send(()).unwrap();
-        writer_thread.join().unwrap();
+        writer_guard.release();
 
-        let (del_status, del_body) = delete_task.await.unwrap();
+        let (del_status, del_body) = tokio::time::timeout(Duration::from_secs(5), delete_task)
+            .await
+            .expect("delete_recovery_share timed out after releasing SQLite writer lock")
+            .unwrap();
         assert_eq!(del_status, 200, "{del_body}");
 
         let rows_after_delete: i64 = fixture
