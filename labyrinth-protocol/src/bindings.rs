@@ -1,7 +1,6 @@
 //! Offline receipt/device key bindings and recovery custodian bindings (`CB-44`, `CB-48`).
 
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
-use p256::ecdsa::VerifyingKey as P256VerifyingKey;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -9,7 +8,8 @@ use crate::{
     epoch_chain::ed25519_verify_strict,
     limits::{ED25519_PUBKEY_LEN, ED25519_SIG_LEN, MAX_EPOCH_NUMBER, MAX_SHARE_GENERATION},
     receipt::{
-        SignedSequencerReceipt, expected_receipt_key_id, receipt_key_generation,
+        AgileReceiptVerifyingKey, AgileSequencerReceipt, SignedSequencerReceipt,
+        expected_receipt_key_id, receipt_key_generation, verify_agile_sequencer_receipt,
         verify_sequencer_receipt_sec1,
     },
     transcripts::push_len_prefixed,
@@ -48,18 +48,12 @@ impl SequencerReceiptKeyBinding {
         epoch >= self.min_epoch && self.max_epoch.is_none_or(|max| epoch <= max)
     }
 
-    /// Validate structural invariants and P-256 SEC1 key encoding.
+    /// Validate structural invariants and algorithm-matched public key encoding
+    /// (`"ES256"`, `"ES384"`, or `"ML-DSA-65"`).
     pub fn validate(&self) -> Result<()> {
         validate_bare_did(&self.sequencer_did)?;
         receipt_key_generation(&self.sequencer_did, &self.key_id)?;
-        if self.alg != "ES256" {
-            return Err(ProtocolError::MalformedReceipt(
-                "unsupported receipt algorithm; expected ES256",
-            ));
-        }
-        P256VerifyingKey::from_sec1_bytes(&self.public_key_sec1).map_err(|_| {
-            ProtocolError::BadPublicKey("invalid P-256 SEC1 sequencer receipt public key")
-        })?;
+        let _ = AgileReceiptVerifyingKey::from_alg_and_bytes(&self.alg, &self.public_key_sec1)?;
         if self.max_epoch.is_some_and(|max| max < self.min_epoch) {
             return Err(ProtocolError::MalformedReceipt(
                 "sequencer receipt key binding max_epoch < min_epoch",
@@ -125,6 +119,57 @@ pub fn verify_receipt_with_bindings<'a>(
         &binding.sequencer_did,
         signed_receipt,
     )?;
+    Ok(binding)
+}
+
+/// Verify an [`AgileSequencerReceipt`] offline against archived
+/// [`SequencerReceiptKeyBinding`] entries (`"ES256"`, `"ES384"`, or `"ML-DSA-65"`).
+pub fn verify_agile_receipt_with_bindings<'a>(
+    bindings: &'a [SequencerReceiptKeyBinding],
+    signed_receipt: &AgileSequencerReceipt,
+) -> Result<&'a SequencerReceiptKeyBinding> {
+    signed_receipt.payload.validate_structure()?;
+    receipt_key_generation(
+        &signed_receipt.payload.sequencer_did,
+        &signed_receipt.key_id,
+    )?;
+
+    let mut matched: Option<&'a SequencerReceiptKeyBinding> = None;
+    for binding in bindings {
+        if binding.sequencer_did == signed_receipt.payload.sequencer_did
+            && binding.key_id == signed_receipt.key_id
+        {
+            if let Some(prev) = matched
+                && (prev.public_key_sec1 != binding.public_key_sec1 || prev.alg != binding.alg)
+            {
+                return Err(ProtocolError::BadPublicKey(
+                    "conflicting public keys for sequencer receipt key_id",
+                ));
+            }
+            if binding.covers_epoch(signed_receipt.payload.epoch) && matched.is_none() {
+                matched = Some(binding);
+            }
+        }
+    }
+
+    let Some(binding) = matched else {
+        if let Some(other) = bindings
+            .iter()
+            .find(|b| b.covers_epoch(signed_receipt.payload.epoch))
+        {
+            return Err(ProtocolError::ReceiptAuthorityMismatch {
+                expected: other.sequencer_did.clone(),
+                got: signed_receipt.payload.sequencer_did.clone(),
+            });
+        }
+        return Err(ProtocolError::ReceiptKeyIdMismatch {
+            expected: expected_receipt_key_id(&signed_receipt.payload.sequencer_did),
+            got: signed_receipt.key_id.clone(),
+        });
+    };
+
+    let vk = AgileReceiptVerifyingKey::from_alg_and_bytes(&binding.alg, &binding.public_key_sec1)?;
+    verify_agile_sequencer_receipt(&vk, &binding.sequencer_did, signed_receipt)?;
     Ok(binding)
 }
 

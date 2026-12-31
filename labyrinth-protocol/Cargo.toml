@@ -27,6 +27,8 @@ k256 = { workspace = true }
 ml-kem = { workspace = true }
 multibase = { workspace = true }
 p256 = { workspace = true }
+p384 = { version = "0.14", default-features = false, features = ["ecdsa", "alloc", "sha384"] }
+ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc"] }
 p256_013 = { package = "p256", version = "0.13", features = ["ecdsa"], optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

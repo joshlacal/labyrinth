@@ -545,3 +545,326 @@ mod p256_compat_tests {
         verify_sequencer_receipt(&vk_14, ds, &signed_14).unwrap();
     }
 }
+
+// ---------------------------------------------------------------------------
+// Additive algorithm-agile I13 `#mls-receipt-N` support (ES256 / ES384 / ML-DSA-65)
+// ---------------------------------------------------------------------------
+
+/// Multicodec varint prefix for compressed P-256 (`0x1200`).
+pub const P256_MULTICODEC_PREFIX: [u8; 2] = [0x80, 0x24];
+/// Multicodec varint prefix for compressed P-384 (`0x1201`).
+pub const P384_MULTICODEC_PREFIX: [u8; 2] = [0x81, 0x24];
+/// Provisional multicodec varint prefix for ML-DSA-65 (`0x1211`, see `docs/DECISIONS.md`).
+pub const ML_DSA_65_MULTICODEC_PREFIX: [u8; 2] = [0x91, 0x24];
+
+/// Supported I13 `#mls-receipt-N` signature algorithms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ReceiptKeyAlgorithm {
+    /// ECDSA over P-256 with SHA-256 (`0x1200`, 33B SEC1 key, 64B low-S sig).
+    Es256,
+    /// ECDSA over P-384 with SHA-384 (`0x1201`, 49B SEC1 key, 96B low-S sig).
+    Es384,
+    /// FIPS 204 ML-DSA-65 (provisional `0x1211`, 1,952B key, 3,309B sig, empty context).
+    MlDsa65,
+}
+
+impl ReceiptKeyAlgorithm {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Es256 => "ES256",
+            Self::Es384 => "ES384",
+            Self::MlDsa65 => "ML-DSA-65",
+        }
+    }
+
+    pub fn from_alg_str(s: &str) -> Result<Self> {
+        match s {
+            "ES256" => Ok(Self::Es256),
+            "ES384" => Ok(Self::Es384),
+            "ML-DSA-65" => Ok(Self::MlDsa65),
+            _ => Err(ProtocolError::MalformedReceipt(
+                "unsupported receipt algorithm; expected ES256, ES384, or ML-DSA-65",
+            )),
+        }
+    }
+
+    pub const fn multicodec_prefix(self) -> [u8; 2] {
+        match self {
+            Self::Es256 => P256_MULTICODEC_PREFIX,
+            Self::Es384 => P384_MULTICODEC_PREFIX,
+            Self::MlDsa65 => ML_DSA_65_MULTICODEC_PREFIX,
+        }
+    }
+}
+
+/// Algorithm-agile verifying key for `#mls-receipt-N` receipts.
+#[derive(Clone, Debug)]
+pub enum AgileReceiptVerifyingKey {
+    P256(VerifyingKey),
+    P384(p384::ecdsa::VerifyingKey),
+    MlDsa65(Box<ml_dsa::VerifyingKey<ml_dsa::MlDsa65>>),
+}
+
+impl AgileReceiptVerifyingKey {
+    pub const fn algorithm(&self) -> ReceiptKeyAlgorithm {
+        match self {
+            Self::P256(_) => ReceiptKeyAlgorithm::Es256,
+            Self::P384(_) => ReceiptKeyAlgorithm::Es384,
+            Self::MlDsa65(_) => ReceiptKeyAlgorithm::MlDsa65,
+        }
+    }
+
+    /// Parse raw key bytes according to an explicit algorithm label (`"ES256"`, `"ES384"`, `"ML-DSA-65"`).
+    pub fn from_alg_and_bytes(alg: &str, bytes: &[u8]) -> Result<Self> {
+        match ReceiptKeyAlgorithm::from_alg_str(alg)? {
+            ReceiptKeyAlgorithm::Es256 => VerifyingKey::from_sec1_bytes(bytes)
+                .map(Self::P256)
+                .map_err(|_| {
+                    ProtocolError::BadPublicKey("invalid P-256 SEC1 sequencer receipt public key")
+                }),
+            ReceiptKeyAlgorithm::Es384 => p384::ecdsa::VerifyingKey::from_sec1_bytes(bytes)
+                .map(Self::P384)
+                .map_err(|_| {
+                    ProtocolError::BadPublicKey("invalid P-384 SEC1 sequencer receipt public key")
+                }),
+            ReceiptKeyAlgorithm::MlDsa65 => {
+                let enc: ml_dsa::EncodedVerifyingKey<ml_dsa::MlDsa65> =
+                    bytes.try_into().map_err(|_| {
+                        ProtocolError::BadPublicKey(
+                            "invalid ML-DSA-65 sequencer receipt public key length",
+                        )
+                    })?;
+                Ok(Self::MlDsa65(Box::new(ml_dsa::VerifyingKey::decode(&enc))))
+            }
+        }
+    }
+
+    /// Parse a multicodec-prefixed public key (`[0x80, 0x24]` + 33B P-256,
+    /// `[0x81, 0x24]` + 49B P-384, or `[0x91, 0x24]` + 1,952B ML-DSA-65).
+    pub fn from_multikey_bytes(raw: &[u8]) -> Result<Self> {
+        if let Some(body) = raw.strip_prefix(&P256_MULTICODEC_PREFIX) {
+            if body.len() != 33 {
+                return Err(ProtocolError::BadPublicKey(
+                    "P-256 multikey must be 2 + 33 bytes",
+                ));
+            }
+            return Self::from_alg_and_bytes("ES256", body);
+        }
+        if let Some(body) = raw.strip_prefix(&P384_MULTICODEC_PREFIX) {
+            if body.len() != 49 {
+                return Err(ProtocolError::BadPublicKey(
+                    "P-384 multikey must be 2 + 49 bytes",
+                ));
+            }
+            return Self::from_alg_and_bytes("ES384", body);
+        }
+        if let Some(body) = raw.strip_prefix(&ML_DSA_65_MULTICODEC_PREFIX) {
+            if body.len() != 1952 {
+                return Err(ProtocolError::BadPublicKey(
+                    "ML-DSA-65 multikey must be 2 + 1952 bytes",
+                ));
+            }
+            return Self::from_alg_and_bytes("ML-DSA-65", body);
+        }
+        Err(ProtocolError::BadPublicKey(
+            "unsupported receipt multicodec prefix",
+        ))
+    }
+
+    /// Verify `signature` over raw canonical transcript `message`.
+    /// ECDSA algorithms enforce low-S normalization; ML-DSA-65 uses empty context `&[]`.
+    pub fn verify_bytes(&self, message: &[u8], signature: &[u8]) -> Result<()> {
+        match self {
+            Self::P256(vk) => {
+                use p256::ecdsa::signature::Verifier as _;
+                if signature.len() != ES256_SIG_LEN {
+                    return Err(ProtocolError::BadReceiptSignature);
+                }
+                let sig =
+                    Signature::from_slice(signature).map_err(|_| ProtocolError::BadReceiptSignature)?;
+                let sig = sig.normalize_s();
+                vk.verify(message, &sig)
+                    .map_err(|_| ProtocolError::BadReceiptSignature)
+            }
+            Self::P384(vk) => {
+                use p384::ecdsa::signature::Verifier as _;
+                if signature.len() != crate::limits::ES384_SIG_LEN {
+                    return Err(ProtocolError::BadReceiptSignature);
+                }
+                let sig = p384::ecdsa::Signature::from_slice(signature)
+                    .map_err(|_| ProtocolError::BadReceiptSignature)?;
+                let sig = sig.normalize_s();
+                vk.verify(message, &sig)
+                    .map_err(|_| ProtocolError::BadReceiptSignature)
+            }
+            Self::MlDsa65(vk) => {
+                if signature.len() != crate::limits::ML_DSA_65_SIG_LEN {
+                    return Err(ProtocolError::BadReceiptSignature);
+                }
+                let enc: ml_dsa::EncodedSignature<ml_dsa::MlDsa65> =
+                    signature.try_into().map_err(|_| ProtocolError::BadReceiptSignature)?;
+                let sig = ml_dsa::Signature::decode(&enc)
+                    .ok_or(ProtocolError::BadReceiptSignature)?;
+                if vk.verify_with_context(message, &[], &sig) {
+                    Ok(())
+                } else {
+                    Err(ProtocolError::BadReceiptSignature)
+                }
+            }
+        }
+    }
+}
+
+/// Algorithm-agile v2 sequencer receipt (`I13`) carrying a variable-width signature.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AgileSequencerReceipt {
+    pub payload: SequencerReceiptPayload,
+    pub key_id: String,
+    #[serde(with = "serde_bytes_vec")]
+    pub signature: Vec<u8>,
+}
+
+mod serde_bytes_vec {
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(v: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(v)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        Vec::<u8>::deserialize(d)
+    }
+}
+
+impl From<SignedSequencerReceipt> for AgileSequencerReceipt {
+    fn from(r: SignedSequencerReceipt) -> Self {
+        Self {
+            payload: r.payload,
+            key_id: r.key_id,
+            signature: r.signature.to_vec(),
+        }
+    }
+}
+
+/// Verify an [`AgileSequencerReceipt`] against `expected_sequencer_did` and `pk`.
+pub fn verify_agile_sequencer_receipt(
+    pk: &AgileReceiptVerifyingKey,
+    expected_sequencer_did: &str,
+    receipt: &AgileSequencerReceipt,
+) -> Result<()> {
+    receipt.payload.validate_structure()?;
+    if receipt.payload.sequencer_did != expected_sequencer_did {
+        return Err(ProtocolError::ReceiptAuthorityMismatch {
+            expected: expected_sequencer_did.to_string(),
+            got: receipt.payload.sequencer_did.clone(),
+        });
+    }
+    receipt_key_generation(expected_sequencer_did, &receipt.key_id)?;
+    let transcript = receipt.payload.canonical_signing_bytes(&receipt.key_id);
+    pk.verify_bytes(&transcript, &receipt.signature)
+}
+
+/// Sign an [`AgileSequencerReceipt`] using a P-384 ES384 key (low-S, SHA-384).
+pub fn sign_sequencer_receipt_p384(
+    sk: &p384::ecdsa::SigningKey,
+    key_id: &str,
+    payload: &SequencerReceiptPayload,
+) -> Result<AgileSequencerReceipt> {
+    use p384::ecdsa::signature::Signer as _;
+    payload.validate_structure()?;
+    receipt_key_generation(&payload.sequencer_did, key_id)?;
+    let transcript = payload.canonical_signing_bytes(key_id);
+    let sig: p384::ecdsa::Signature = sk.sign(&transcript);
+    Ok(AgileSequencerReceipt {
+        payload: payload.clone(),
+        key_id: key_id.to_owned(),
+        signature: sig.normalize_s().to_bytes().to_vec(),
+    })
+}
+
+/// Sign an [`AgileSequencerReceipt`] using a FIPS 204 ML-DSA-65 key (deterministic, empty context).
+pub fn sign_sequencer_receipt_ml_dsa_65(
+    sk: &ml_dsa::SigningKey<ml_dsa::MlDsa65>,
+    key_id: &str,
+    payload: &SequencerReceiptPayload,
+) -> Result<AgileSequencerReceipt> {
+    use ml_dsa::signature::Signer as _;
+    payload.validate_structure()?;
+    receipt_key_generation(&payload.sequencer_did, key_id)?;
+    let transcript = payload.canonical_signing_bytes(key_id);
+    let sig = sk.sign(&transcript);
+    Ok(AgileSequencerReceipt {
+        payload: payload.clone(),
+        key_id: key_id.to_owned(),
+        signature: sig.encode().to_vec(),
+    })
+}
+
+#[cfg(test)]
+mod agile_receipt_tests {
+    use super::*;
+
+    fn sample_payload(ds: &str) -> SequencerReceiptPayload {
+        SequencerReceiptPayload {
+            sequencer_did: ds.to_owned(),
+            conversation_id: "conv-agile".to_owned(),
+            group_id: vec![0xcd; GROUP_ID_LEN],
+            epoch: 3,
+            sender_device_did_url: "did:plc:alice#dev1".to_owned(),
+            entry_id: "entry-9".to_owned(),
+            archive_commitment: compute_archive_commitment(&[0x22; FRAME_NONCE_LEN], b"agile"),
+            seq: 2,
+            issued_at_ms: 1_700_000_000_000,
+        }
+    }
+
+    #[test]
+    fn agile_es256_es384_ml_dsa_65_roundtrip_and_mismatch_rejection() {
+        let ds = "did:web:ds.catbird.example";
+        let payload = sample_payload(ds);
+
+        // ES256
+        let sk256 = SigningKey::from_bytes((&[0x11u8; 32]).into()).unwrap();
+        let vk256_sec1 = sk256.verifying_key().to_sec1_point(true);
+        let r256: AgileSequencerReceipt =
+            sign_sequencer_receipt(&sk256, &format!("{ds}#mls-receipt-1"), &payload)
+                .unwrap()
+                .into();
+        let mut mk256 = P256_MULTICODEC_PREFIX.to_vec();
+        mk256.extend_from_slice(vk256_sec1.as_bytes());
+        let ak256 = AgileReceiptVerifyingKey::from_multikey_bytes(&mk256).unwrap();
+        assert_eq!(ak256.algorithm(), ReceiptKeyAlgorithm::Es256);
+        verify_agile_sequencer_receipt(&ak256, ds, &r256).unwrap();
+
+        // ES384
+        let sk384 = p384::ecdsa::SigningKey::from_bytes((&[0x33u8; 48]).into()).unwrap();
+        let vk384_sec1 = sk384.verifying_key().to_sec1_point(true);
+        let r384 = sign_sequencer_receipt_p384(&sk384, &format!("{ds}#mls-receipt-2"), &payload)
+            .unwrap();
+        assert_eq!(r384.signature.len(), crate::limits::ES384_SIG_LEN);
+        let mut mk384 = P384_MULTICODEC_PREFIX.to_vec();
+        mk384.extend_from_slice(vk384_sec1.as_bytes());
+        let ak384 = AgileReceiptVerifyingKey::from_multikey_bytes(&mk384).unwrap();
+        assert_eq!(ak384.algorithm(), ReceiptKeyAlgorithm::Es384);
+        verify_agile_sequencer_receipt(&ak384, ds, &r384).unwrap();
+
+        // ML-DSA-65
+        use ml_dsa::Keypair as _;
+        let seed: ml_dsa::B32 = [0x55u8; 32].into();
+        let sk_pq = ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&seed);
+        let vk_pq = sk_pq.verifying_key();
+        let r_pq =
+            sign_sequencer_receipt_ml_dsa_65(&sk_pq, &format!("{ds}#mls-receipt-3"), &payload)
+                .unwrap();
+        assert_eq!(r_pq.signature.len(), crate::limits::ML_DSA_65_SIG_LEN);
+        let mut mk_pq = ML_DSA_65_MULTICODEC_PREFIX.to_vec();
+        mk_pq.extend_from_slice(vk_pq.encode().as_slice());
+        let ak_pq = AgileReceiptVerifyingKey::from_multikey_bytes(&mk_pq).unwrap();
+        assert_eq!(ak_pq.algorithm(), ReceiptKeyAlgorithm::MlDsa65);
+        verify_agile_sequencer_receipt(&ak_pq, ds, &r_pq).unwrap();
+
+        // Cross-algorithm mismatches must fail closed
+        assert!(verify_agile_sequencer_receipt(&ak256, ds, &r384).is_err());
+        assert!(verify_agile_sequencer_receipt(&ak384, ds, &r_pq).is_err());
+        assert!(verify_agile_sequencer_receipt(&ak_pq, ds, &r256).is_err());
+        assert!(AgileReceiptVerifyingKey::from_multikey_bytes(&[0x99, 0x24, 0x01]).is_err());
+    }
+}

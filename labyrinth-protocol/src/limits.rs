@@ -70,3 +70,12 @@ pub const GROUP_ID_LEN: usize = 32;
 
 /// ES256 raw R||S signature length = 64 bytes.
 pub const ES256_SIG_LEN: usize = 64;
+
+/// ES384 raw R||S signature length = 96 bytes.
+pub const ES384_SIG_LEN: usize = 96;
+
+/// ML-DSA-65 (FIPS 204) signature length = 3309 bytes.
+pub const ML_DSA_65_SIG_LEN: usize = 3309;
+
+/// Maximum supported sequencer receipt signature length across ES256, ES384, and ML-DSA-65.
+pub const MAX_RECEIPT_SIG_LEN: usize = ML_DSA_65_SIG_LEN;
