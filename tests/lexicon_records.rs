@@ -13,8 +13,9 @@ use labyrinth::mek::{self, Mek};
 use labyrinth::message::{seal_owner, seal_sender};
 use labyrinth::records::mailbox::PasskeyWrap;
 use labyrinth::records::{
-    AuthorRedaction, Batch, CircleOwnerStateRecord, Device, Epoch, EpochMember, MailboxKeysRecord,
-    MekDistribution, OwnerBatch, ReadStateRecord, VirtualDevice, datetime_from_ms, nsid,
+    AuthorRedaction, Batch, ChannelKeyringRecord, CircleOwnerStateRecord, Device, Epoch,
+    EpochMember, EraLinkRecord, MailboxKeysRecord, MekDistribution, OwnerBatch, ReadStateRecord,
+    VirtualDevice, datetime_from_ms, nsid,
 };
 use labyrinth::recovery_code::{CodeVersion, RecoveryCode};
 use labyrinth::recovery_share::RecoveryShare;
@@ -53,12 +54,17 @@ fn check<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(
 #[test]
 fn lexicons_are_well_formed() {
     let lex = lexicons();
-    assert_eq!(lex.docs().count(), 31);
+    let count = lex.docs().count();
+    assert!(
+        matches!(count, 31 | 35),
+        "expected 31 (v1 pinned) or 35 (Wave 0 v2) Partridge lexicons, got {count}"
+    );
     for (id, doc) in lex.docs() {
         let main = &doc["defs"]["main"];
         if let Some(t @ ("query" | "procedure")) = main["type"].as_str() {
             assert!(
-                main["description"].as_str().is_some_and(|d| !d.is_empty()),
+                main["description"].as_str().is_some_and(|d| !d.is_empty())
+                    || doc["description"].as_str().is_some_and(|d| !d.is_empty()),
                 "{id}"
             );
             assert!(main["output"]["encoding"].is_string(), "{id} output");
@@ -522,8 +528,23 @@ fn gap_fields_validate() {
         .is_err()
     );
 
-    let ar = AuthorRedaction::new(THREAD, "m1", &r, ts);
+    let ar = AuthorRedaction::new(THREAD, "m1", &r, ts.clone());
     check(&lex, nsid::AUTHOR_REDACTION, &ar);
+
+    // Partridge v2 records (`channelKeyring` and `eraLink`) validate against Wave 0 lexicons
+    // when present in the sibling `PetrelCatbird` checkout.
+    let v2_cid = "11111111-2222-4333-8444-555555555555";
+    let keyring =
+        ChannelKeyringRecord::new(v2_cid, 0, 0, 1, vec![0xcc; 128], 0, ts.clone()).unwrap();
+    assert_eq!(keyring.rkey(), format!("{v2_cid}-0-0000"));
+    if lex.docs().any(|(id, _)| id == nsid::CHANNEL_KEYRING) {
+        check(&lex, nsid::CHANNEL_KEYRING, &keyring);
+    }
+    let era_link = EraLinkRecord::new(v2_cid, 0, 1, 5, vec![0xdd; 160], ts).unwrap();
+    assert_eq!(era_link.rkey(), "0-1");
+    if lex.docs().any(|(id, _)| id == nsid::ERA_LINK) {
+        check(&lex, nsid::ERA_LINK, &era_link);
+    }
 }
 
 #[test]

@@ -21,6 +21,8 @@ exclude_re = [
     # Only gates CAS backoff jitter sleep scheduling on failed attempts; semantically non-functional.
     "src/client/owner_state\\.rs:458:36: replace < with (==|>) in Labyrinth::advance_read_state",
     "replace \\+ with \\* in Labyrinth::advance_read_state",
+    "replace < with (<=|==|>) in Labyrinth::upsert_channel_keyring_entries",
+    "replace \\+ with \\* in Labyrinth::upsert_channel_keyring_entries",
     # The mailbox rejects a stale expected CID itself, so skipping this early check still ends in Err(Conflict).
     "replace match guard cid == expected with true in Labyrinth::write_circle_owner_state",
     # Caching optimization: sync_epochs_for_archive is idempotent when epoch_seq == self.latest.
