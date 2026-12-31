@@ -689,6 +689,7 @@ fn test_0xff01_mid_era_one_way_chain_0xff03_cap_and_deterministic_era_link() {
             era_id: e,
             opening_epoch: e * 10,
             era_root: EraRoot::from_bytes(r),
+            last_activity_ms: 1_793_462_400_000 + e * 1_000,
         });
     }
     let current_era = EraState {
@@ -1054,24 +1055,20 @@ fn test_adversarial_0xff01_0xff03_era_link_and_keyring_rejections() {
     // 0xFF03 rolling-days filtering keeps overlapping eras + always retains current era.
     let rolling = HistoryKeyringTransfer::from_rolling_window(
         vec![
-            (
-                TransferredEraEntry {
-                    generation: 0,
-                    era_id: 0,
-                    opening_epoch: 0,
-                    era_root: root0.clone(),
-                },
-                1_000, // older than cutoff
-            ),
-            (
-                TransferredEraEntry {
-                    generation: 0,
-                    era_id: 1,
-                    opening_epoch: 4,
-                    era_root: root1.clone(),
-                },
-                5_000, // inside window
-            ),
+            TransferredEraEntry {
+                generation: 0,
+                era_id: 0,
+                opening_epoch: 0,
+                era_root: root0.clone(),
+                last_activity_ms: 1_000, // older than cutoff
+            },
+            TransferredEraEntry {
+                generation: 0,
+                era_id: 1,
+                opening_epoch: 4,
+                era_root: root1.clone(),
+                last_activity_ms: 5_000, // inside window
+            },
         ],
         3_000,
         0,
@@ -1083,6 +1080,41 @@ fn test_adversarial_0xff01_0xff03_era_link_and_keyring_rejections() {
     .unwrap();
     assert_eq!(rolling.eras.len(), 1);
     assert_eq!(rolling.eras[0].era_id, 1);
+    assert_eq!(rolling.eras[0].last_activity_ms, 5_000);
+    let rolling_cbor = rolling.encode_cbor().unwrap();
+    let rolling_rt = HistoryKeyringTransfer::decode_cbor(&rolling_cbor).unwrap();
+    assert_eq!(rolling_rt.eras[0].last_activity_ms, 5_000);
+
+    // Reject out-of-range lastActivityMs (> JS MAX_SAFE_INTEGER) and missing field on wire.
+    let mut bad_ts = rolling_rt.clone();
+    bad_ts.eras[0].last_activity_ms = 1u64 << 53;
+    assert!(bad_ts.validate().is_err());
+    assert!(bad_ts.encode_cbor().is_err());
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct LegacyEntry<'a> {
+        generation: u64,
+        era_id: u64,
+        opening_epoch: u64,
+        #[serde(with = "serde_bytes")]
+        era_root: &'a [u8],
+    }
+    #[derive(serde::Serialize)]
+    struct LegacyTransfer<'a> {
+        v: u8,
+        eras: Vec<LegacyEntry<'a>>,
+    }
+    let legacy_bytes = serde_ipld_dagcbor::to_vec(&LegacyTransfer {
+        v: 1,
+        eras: vec![LegacyEntry {
+            generation: 0,
+            era_id: 1,
+            opening_epoch: 4,
+            era_root: root1.as_bytes(),
+        }],
+    })
+    .unwrap();
+    assert!(HistoryKeyringTransfer::decode_cbor(&legacy_bytes).is_err());
 
     // Deterministic eraLink rejects non-zero nonce, wrong suite, wrong eraId, and tampered bytes.
     let target = EraLinkTarget {
@@ -1314,12 +1346,14 @@ fn print_partridge_v2_golden_vectors() {
                 era_id: era0.era_id,
                 opening_epoch: era0.opening_epoch,
                 era_root: era0_root.clone(),
+                last_activity_ms: 1_793_462_400_000,
             },
             TransferredEraEntry {
                 generation,
                 era_id: era1.era_id,
                 opening_epoch: era1.opening_epoch,
                 era_root: era1_root.clone(),
+                last_activity_ms: 1_793_462_460_000,
             },
         ],
         generation,
@@ -1708,12 +1742,14 @@ fn golden_vectors_match_byte_for_byte() {
                 era_id: era0.era_id,
                 opening_epoch: era0.opening_epoch,
                 era_root: era0_root,
+                last_activity_ms: v["inputs"]["era0"]["lastActivityMs"].as_u64().unwrap(),
             },
             TransferredEraEntry {
                 generation,
                 era_id: era1.era_id,
                 opening_epoch: era1.opening_epoch,
                 era_root: era1_root,
+                last_activity_ms: v["inputs"]["era1"]["lastActivityMs"].as_u64().unwrap(),
             },
         ],
         generation,

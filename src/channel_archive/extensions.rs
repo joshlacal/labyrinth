@@ -8,6 +8,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq as _;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::era::{
     EraChainCursor, EraChainKey, EraLinkKey, EraReadSecret, EraRoot, EraState,
@@ -268,6 +269,9 @@ pub struct TransferredEraEntry {
     pub era_id: u64,
     pub opening_epoch: u64,
     pub era_root: EraRoot,
+    /// Last activity timestamp (Unix ms) carried on the wire so rolling-window channels
+    /// never reset an older era's age when a joiner later re-transfers `0xFF03`.
+    pub last_activity_ms: u64,
 }
 
 impl core::fmt::Debug for TransferredEraEntry {
@@ -277,6 +281,7 @@ impl core::fmt::Debug for TransferredEraEntry {
             .field("era_id", &self.era_id)
             .field("opening_epoch", &self.opening_epoch)
             .field("era_root", &self.era_root)
+            .field("last_activity_ms", &self.last_activity_ms)
             .finish()
     }
 }
@@ -291,6 +296,7 @@ impl TransferredEraEntry {
 
     pub fn validate(&self) -> Result<()> {
         check_safe_int(self.generation, "0xFF03 generation out of range")?;
+        check_safe_int(self.last_activity_ms, "0xFF03 lastActivityMs out of range")?;
         self.era_state().validate()
     }
 }
@@ -329,6 +335,13 @@ struct TransferredEraWire {
     opening_epoch: u64,
     #[serde(with = "serde_bytes")]
     era_root: Vec<u8>,
+    last_activity_ms: u64,
+}
+
+impl Drop for TransferredEraWire {
+    fn drop(&mut self) {
+        self.era_root.zeroize();
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -406,21 +419,19 @@ impl HistoryKeyringTransfer {
     }
 
     /// Filter eras for a `rollingDays` channel (`Spec §7.1`): keeps eras whose
-    /// `last_activity_local_ms >= window_cutoff_local_ms` PLUS always includes the current era,
+    /// `last_activity_ms >= window_cutoff_local_ms` PLUS always includes the current era,
     /// ordered newest-first and capped at 256 eras.
     pub fn from_rolling_window(
-        eras_with_last_activity_ms: impl IntoIterator<Item = (TransferredEraEntry, u64)>,
+        eras: impl IntoIterator<Item = TransferredEraEntry>,
         window_cutoff_local_ms: u64,
         current_generation: u64,
         current_era: EraState,
     ) -> Result<Self> {
-        let filtered = eras_with_last_activity_ms
-            .into_iter()
-            .filter_map(|(entry, last_ms)| {
-                let is_current =
-                    entry.generation == current_generation && entry.era_id == current_era.era_id;
-                (is_current || last_ms >= window_cutoff_local_ms).then_some(entry)
-            });
+        let filtered = eras.into_iter().filter(|entry| {
+            let is_current =
+                entry.generation == current_generation && entry.era_id == current_era.era_id;
+            is_current || entry.last_activity_ms >= window_cutoff_local_ms
+        });
         Self::from_eras_bounded(filtered, current_generation, current_era)
     }
 
@@ -462,6 +473,7 @@ impl HistoryKeyringTransfer {
                     era_id: e.era_id,
                     opening_epoch: e.opening_epoch,
                     era_root: e.era_root.as_bytes().to_vec(),
+                    last_activity_ms: e.last_activity_ms,
                 })
                 .collect(),
         };
@@ -479,9 +491,10 @@ impl HistoryKeyringTransfer {
             return Err(Error::Malformed("0xFF03 era count out of range (1..=256)"));
         }
         let mut eras = Vec::with_capacity(wire.eras.len());
-        for item in wire.eras {
+        for item in &wire.eras {
             let root_arr: [u8; 32] = item
                 .era_root
+                .as_slice()
                 .try_into()
                 .map_err(|_| Error::Malformed("0xFF03 eraRoot must be 32 bytes"))?;
             eras.push(TransferredEraEntry {
@@ -489,6 +502,7 @@ impl HistoryKeyringTransfer {
                 era_id: item.era_id,
                 opening_epoch: item.opening_epoch,
                 era_root: EraRoot::from_bytes(root_arr),
+                last_activity_ms: item.last_activity_ms,
             });
         }
         let transfer = Self { eras };
@@ -542,6 +556,12 @@ struct EraLinkPlaintextWire {
     prev_opening_epoch: u64,
     #[serde(with = "serde_bytes")]
     prev_era_root: Vec<u8>,
+}
+
+impl Drop for EraLinkPlaintextWire {
+    fn drop(&mut self) {
+        self.prev_era_root.zeroize();
+    }
 }
 
 /// Returns `true` iff `blue.catbird.partridge.eraLink` records should be published for
@@ -614,18 +634,20 @@ pub fn seal_era_link(
     validate_era_link_step(generation, era_id, prev)?;
     let key = derive_era_link_key(current_era_root);
     let aad = era_link_aad(conversation_id, generation, era_id)?;
-    let plaintext = serde_ipld_dagcbor::to_vec(&EraLinkPlaintextWire {
-        prev_generation: prev.prev_generation,
-        prev_era_id: prev.prev_era_id,
-        prev_opening_epoch: prev.prev_opening_epoch,
-        prev_era_root: prev.prev_era_root.as_bytes().to_vec(),
-    })
-    .map_err(|_| Error::Malformed("eraLink plaintext DAG-CBOR encode"))?;
+    let plaintext = Zeroizing::new(
+        serde_ipld_dagcbor::to_vec(&EraLinkPlaintextWire {
+            prev_generation: prev.prev_generation,
+            prev_era_id: prev.prev_era_id,
+            prev_opening_epoch: prev.prev_opening_epoch,
+            prev_era_root: prev.prev_era_root.as_bytes().to_vec(),
+        })
+        .map_err(|_| Error::Malformed("eraLink plaintext DAG-CBOR encode"))?,
+    );
     let body = dndk_gcm::encrypt_with_nonce(
         key.as_bytes(),
         &ERA_LINK_DETERMINISTIC_NONCE,
         &aad,
-        &plaintext,
+        plaintext.as_slice(),
     )?;
     let mut out = Vec::with_capacity(1 + ERA_LINK_DETERMINISTIC_NONCE.len() + body.len());
     out.push(Suite::DndkGcm as u8);
@@ -657,8 +679,13 @@ pub fn open_era_link(
     }
     let key = derive_era_link_key(current_era_root);
     let aad = era_link_aad(conversation_id, generation, era_id)?;
-    let plaintext = dndk_gcm::decrypt_with_nonce(key.as_bytes(), nonce, &aad, body)?;
-    let wire: EraLinkPlaintextWire = serde_ipld_dagcbor::from_slice(&plaintext)
+    let plaintext = Zeroizing::new(dndk_gcm::decrypt_with_nonce(
+        key.as_bytes(),
+        nonce,
+        &aad,
+        body,
+    )?);
+    let wire: EraLinkPlaintextWire = serde_ipld_dagcbor::from_slice(plaintext.as_slice())
         .map_err(|_| Error::Malformed("eraLink plaintext DAG-CBOR decode"))?;
     let prev_root_arr: [u8; 32] = wire
         .prev_era_root
@@ -666,8 +693,10 @@ pub fn open_era_link(
         .try_into()
         .map_err(|_| Error::Malformed("eraLink prevEraRoot must be 32 bytes"))?;
     // Enforce strict canonical DAG-CBOR plaintext encoding.
-    let canonical = serde_ipld_dagcbor::to_vec(&wire)
-        .map_err(|_| Error::Malformed("eraLink plaintext DAG-CBOR re-encode"))?;
+    let canonical = Zeroizing::new(
+        serde_ipld_dagcbor::to_vec(&wire)
+            .map_err(|_| Error::Malformed("eraLink plaintext DAG-CBOR re-encode"))?,
+    );
     if canonical.as_slice() != plaintext.as_slice() {
         return Err(Error::Malformed("non-canonical eraLink plaintext DAG-CBOR"));
     }
@@ -757,6 +786,7 @@ where
         era_id: start_era.era_id,
         opening_epoch: start_era.opening_epoch,
         era_root: start_root.clone(),
+        last_activity_ms: 0,
     }];
     let mut visited: BTreeSet<(u64, u64)> = BTreeSet::new();
     visited.insert((start_generation, start_era.era_id));
@@ -787,6 +817,7 @@ where
             era_id: prev.prev_era_id,
             opening_epoch: prev.prev_opening_epoch,
             era_root: prev.prev_era_root.clone(),
+            last_activity_ms: 0,
         });
         cur_gen = prev.prev_generation;
         cur_era = EraState {

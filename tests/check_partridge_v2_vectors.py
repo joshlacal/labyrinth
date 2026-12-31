@@ -211,12 +211,14 @@ def main() -> int:
                 "eraId": era1["eraId"],
                 "openingEpoch": era1["openingEpoch"],
                 "eraRoot": era1_root,
+                "lastActivityMs": era1["lastActivityMs"],
             },
             {
                 "generation": gen,
                 "eraId": era0["eraId"],
                 "openingEpoch": era0["openingEpoch"],
                 "eraRoot": era0_root,
+                "lastActivityMs": era0["lastActivityMs"],
             },
         ],
     })

@@ -1,5 +1,5 @@
 {
-  "description": "Cross-language golden test vectors for Partridge v2 O(1) channel archive eras, one-way era chain, Mode A / Mode B epoch keys, senderBatchKey, mekId, deterministic eraLink, 0xFF01 / 0xFF03 Welcome extensions, per-era shard capability derivation, and deterministic k=2 recent-sender witness sampling (Spec §7.1–§7.3).",
+  "description": "Cross-language golden test vectors for Partridge v2 O(1) channel archive eras, one-way era chain, Mode A / Mode B epoch keys, senderBatchKey, mekId, deterministic eraLink, 0xFF01 / 0xFF03 Welcome extensions, per-era shard capability derivation, and deterministic k=2 recent-sender witness sampling (Spec \u00a77.1\u2013\u00a77.3).",
   "era0": {
     "chainKeysHex": [
       "365843e7de94cb343d5374c9a700cf39d2ceee6cce2d98826eceec62762c2ec2",
@@ -38,17 +38,19 @@
       },
       "openingEpoch": 0
     },
-    "ff03CborHex": "a2617601646572617382a46565726149640167657261526f6f7458202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f406a67656e65726174696f6e036c6f70656e696e6745706f636804a46565726149640067657261526f6f7458200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f206a67656e65726174696f6e036c6f70656e696e6745706f636800"
+    "ff03CborHex": "a2617601646572617382a56565726149640167657261526f6f7458202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f406a67656e65726174696f6e036c6f70656e696e6745706f6368046e6c61737441637469766974794d731b000001a192b15e60a56565726149640067657261526f6f7458200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f206a67656e65726174696f6e036c6f70656e696e6745706f6368006e6c61737441637469766974794d731b000001a192b07400"
   },
   "inputs": {
     "conversationId": "11111111-2222-4333-8444-555555555555",
     "conversationIdBytes16Hex": "11111111222243338444555555555555",
     "era0": {
       "eraId": 0,
+      "lastActivityMs": 1793462400000,
       "openingEpoch": 0
     },
     "era1": {
       "eraId": 1,
+      "lastActivityMs": 1793462460000,
       "openingEpoch": 4
     },
     "generation": 3,
