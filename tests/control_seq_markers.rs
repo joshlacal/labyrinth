@@ -670,3 +670,53 @@ fn legacy_batches_without_control_markers_still_decode_cleanly() {
     assert!(page.history.missing_receipt_seqs.is_empty());
     assert_eq!(page.history.messages.len(), 2);
 }
+
+#[test]
+fn an_owner_marker_cannot_cross_a_sibling_rotation_before_flush() {
+    let net = MemoryBackend::new();
+    let host = MemorySpaceHost::new();
+    let space = SpaceRef::parse(&format!(
+        "at:space/{SEQUENCER_DID}/blue.catbird.partridge.conversation/{CONVO_ID}"
+    ))
+    .unwrap();
+    let (sk, key) = sequencer_keys(0x41);
+    net.set_sequencer_receipt_key(CONVO_ID, key);
+    let mut phone = make_client(ALICE_DID, ALICE_DEV_ID, 1, &net, &host, &space);
+    let mut offer = phone.otc_offer().unwrap();
+    let (init, hello) = Labyrinth::otc_start(ALICE_DID, offer.code().as_str()).unwrap();
+    let reply = block_on(phone.otc_respond(&mut offer, &hello)).unwrap();
+    let second = transport(2);
+    net.register_chat_device(ALICE_DID, second.transport_public_key());
+    let (mut sibling, _) = block_on(Labyrinth::enroll_via_otc(
+        ALICE_DID,
+        init,
+        &reply.message,
+        &reply.sealed_payload,
+        Box::new(second),
+        space_backends(ALICE_DID, &net, &host, &space),
+    ))
+    .unwrap();
+    block_on(phone.sync_epochs()).unwrap();
+
+    let marker = signed_control_marker(
+        &sk,
+        CONVO_ID,
+        "blue.catbird.chat.defs#commitEntry",
+        1,
+        1,
+        1,
+        1_791_200_001_000,
+    );
+    block_on(phone.archive_owner_control_marker(CONVO_ID, &marker)).unwrap();
+    assert_eq!(phone.pending(CONVO_ID), 1);
+    block_on(sibling.rotate_epoch()).unwrap();
+
+    assert_eq!(
+        block_on(phone.flush_owner(CONVO_ID)).unwrap_err(),
+        Error::WrongEpoch
+    );
+    assert_eq!(phone.latest_epoch(), sibling.latest_epoch());
+    assert_eq!(phone.pending(CONVO_ID), 1);
+    let history = block_on(phone.load_owner_thread(CONVO_ID)).unwrap();
+    assert!(history.messages.is_empty() && history.control_markers.is_empty());
+}
