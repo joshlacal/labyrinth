@@ -16,7 +16,8 @@ use labyrinth::mailbox::EpochPublic;
 use labyrinth::sign::Ed25519Transport;
 use labyrinth::store::memory::{MemoryBackend, MemoryDirectory};
 use labyrinth::store::{
-    ChatDeviceKey, KeyPublisher, MailboxDirectory, MemberDeviceKey, SequencerReceiptKey,
+    ChatDeviceKey, EpochHeadRead, KeyPublisher, MailboxDirectory, MemberDeviceKey,
+    SequencerReceiptKey,
 };
 use labyrinth::{Error, Result};
 use labyrinth_protocol::EpochPublicHeader;
@@ -117,6 +118,7 @@ enum RpcKind {
     PdsLatest,
     DsEpochChain,
     DsLatest,
+    DsPairedHead,
     DeviceTransportKeys,
     PdsEpoch,
     DsEpoch,
@@ -250,6 +252,7 @@ struct InstrumentedDir {
     epoch_overrides: Arc<Mutex<HashMap<(String, u64), EpochPublic>>>,
     /// When true, `epoch_chain` returns `Ok(None)` (legacy DS mode) vs empty/real chain.
     return_chain: Arc<AtomicBool>,
+    paired_read: Option<Arc<Mutex<Option<EpochHeadRead>>>>,
 }
 
 impl InstrumentedDir {
@@ -262,6 +265,7 @@ impl InstrumentedDir {
             ignore_did: Some(ALICE.to_owned()),
             epoch_overrides: Arc::new(Mutex::new(HashMap::new())),
             return_chain: Arc::new(AtomicBool::new(false)),
+            paired_read: None,
         }
     }
 
@@ -325,6 +329,20 @@ impl MailboxDirectory for InstrumentedDir {
         };
         self.tracker.exit(RpcKind::DsEpochChain, did, None, track);
         res
+    }
+
+    async fn epoch_chain_and_latest(&self, did: &str) -> Option<EpochHeadRead> {
+        let response = self.paired_read.as_ref()?;
+        self.tracker.enter(RpcKind::DsPairedHead, did, None, false);
+        YieldN::new(self.yields).await;
+        self.tracker.exit(RpcKind::DsPairedHead, did, None, false);
+        Some(
+            response
+                .lock()
+                .unwrap()
+                .take()
+                .expect("unexpected witness retry"),
+        )
     }
 
     async fn device_transport_keys(&self, did: &str) -> Result<Vec<ChatDeviceKey>> {
@@ -399,6 +417,171 @@ fn latest_strict_and_peer_addressing_overlap_all_four_directory_rpcs() {
             "peer resolution must overlap device_transport_keys with latest_strict (4-way overlap)"
         );
         assert!(g.max_simultaneous_rpcs >= 4);
+    }
+}
+
+struct PairedDirectory {
+    directory: CompositeDirectory,
+    next: Arc<Mutex<Option<EpochHeadRead>>>,
+    tracker: ConcurrencyTracker,
+}
+
+impl PairedDirectory {
+    fn new(net: &MemoryBackend) -> Self {
+        let tracker = ConcurrencyTracker::default();
+        let pds = InstrumentedDir::new(net.directory(), tracker.clone(), true);
+        let mut witness = InstrumentedDir::new(net.directory(), tracker.clone(), false);
+        let next = Arc::new(Mutex::new(None));
+        witness.paired_read = Some(next.clone());
+        let directory = CompositeDirectory::new(Box::new(pds), Box::new(witness))
+            .with_offline_own_chain_fallback(ALICE, None);
+        Self {
+            directory,
+            next,
+            tracker,
+        }
+    }
+
+    fn read(&self, response: EpochHeadRead, strict: bool) -> Result<Option<EpochPublic>> {
+        self.tracker.reset();
+        *self.next.lock().unwrap() = Some(response);
+        let result = if strict {
+            block_on(self.directory.latest_two_source(ALICE))
+        } else {
+            block_on(self.directory.latest(ALICE))
+        };
+        let g = self.tracker.0.lock().unwrap();
+        assert_eq!(g.total_rpc_calls.get(&RpcKind::PdsLatest), Some(&1));
+        assert_eq!(g.total_rpc_calls.get(&RpcKind::DsPairedHead), Some(&1));
+        assert!(!g.total_rpc_calls.contains_key(&RpcKind::DsLatest));
+        assert!(!g.total_rpc_calls.contains_key(&RpcKind::DsEpochChain));
+        if strict {
+            assert_eq!(g.max_simultaneous_rpcs, 2);
+        }
+        result
+    }
+}
+
+fn witness_response(net: &MemoryBackend) -> EpochHeadRead {
+    let ds = net.ds_directory();
+    EpochHeadRead {
+        chain: block_on(ds.epoch_chain(ALICE)),
+        latest: block_on(ds.latest(ALICE)),
+    }
+}
+
+#[test]
+fn paired_witness_reads_once_per_lookup_and_observes_rotation() {
+    let net = MemoryBackend::new();
+    let mut alice = init_member_with_dir(
+        &net,
+        &ManualClock::new(1_791_000_000_000),
+        ALICE,
+        1,
+        Box::new(net.directory()),
+        vec![Box::new(net.ds_publisher(ALICE))],
+    );
+    let paired = PairedDirectory::new(&net);
+    for seq in 0..=1 {
+        if seq > 0 {
+            block_on(alice.rotate_epoch()).unwrap();
+        }
+        for strict in [true, false] {
+            let head = paired
+                .read(witness_response(&net), strict)
+                .unwrap()
+                .unwrap();
+            assert_eq!(head.seq, seq);
+            assert_eq!(head.head, alice.latest_public().unwrap().head);
+        }
+    }
+}
+
+#[test]
+fn paired_witness_preserves_chain_checks_and_independent_pds_evidence() {
+    let net = MemoryBackend::new();
+    let alice = init_member(&net, &ManualClock::new(1_791_000_000_000), ALICE, 1);
+    let head = alice.latest_public().unwrap();
+    let paired = PairedDirectory::new(&net);
+    let response = |latest, floor| EpochHeadRead {
+        chain: Ok(Some((vec![head.to_protocol_header()], floor))),
+        latest,
+    };
+    let other = init_member(
+        &MemoryBackend::new(),
+        &ManualClock::new(1_791_000_000_000),
+        ALICE,
+        2,
+    )
+    .latest_public()
+    .unwrap();
+    for strict in [true, false] {
+        assert_eq!(
+            paired
+                .read(response(Ok(Some(other.clone())), 0), strict)
+                .unwrap_err(),
+            Error::Malformed("ds latest diverges from ds epoch_chain")
+        );
+        assert_eq!(
+            paired.read(response(Ok(None), 0), strict).unwrap_err(),
+            Error::Malformed("ds epoch_chain non-empty without latest")
+        );
+        assert!(matches!(
+            paired.read(response(Err(Error::Backend("latest".into())), 1), strict),
+            Err(Error::EpochRollback { .. })
+        ));
+        let fork = EpochHeadRead {
+            chain: Ok(Some((vec![other.to_protocol_header()], 0))),
+            latest: Ok(Some(other.clone())),
+        };
+        assert!(matches!(
+            paired.read(fork, strict),
+            Err(Error::DirectoryFork { .. })
+        ));
+    }
+}
+
+#[test]
+fn paired_witness_errors_and_absence_do_not_retry_or_implicitly_fall_back() {
+    let net = MemoryBackend::new();
+    let alice = init_member(&net, &ManualClock::new(1_791_000_000_000), ALICE, 1);
+    let head = alice.latest_public().unwrap();
+    let paired = PairedDirectory::new(&net);
+    let offline = Error::Backend("witness offline".into());
+    assert_eq!(
+        paired
+            .read(EpochHeadRead::failed(offline.clone()), true)
+            .unwrap_err(),
+        offline
+    );
+    // The explicitly enabled own-account fallback is still available.
+    let own = paired
+        .read(EpochHeadRead::failed(offline), false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(own.head, head.head);
+    for strict in [true, false] {
+        assert!(matches!(
+            paired.read(EpochHeadRead::missing(), strict),
+            Err(Error::DirectoryIncomplete {
+                pds_present: true,
+                ds_present: false
+            })
+        ));
+        assert_eq!(
+            paired
+                .read(EpochHeadRead::failed(Error::BadSignature), strict)
+                .unwrap_err(),
+            Error::BadSignature
+        );
+        let recovered = EpochHeadRead {
+            chain: Ok(None),
+            latest: Ok(Some(head.clone())),
+        };
+        assert_eq!(
+            paired.read(recovered, strict).unwrap().unwrap().head,
+            head.head
+        );
     }
 }
 

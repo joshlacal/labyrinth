@@ -27,9 +27,11 @@
 //! needs the mailbox host and the other directory to collude.
 
 use super::pins::MAX_PIN_ADVANCE;
-use crate::async_util::{DEFAULT_CONCURRENCY, join2, join3, map_bounded_all};
+use crate::async_util::{DEFAULT_CONCURRENCY, join2, map_bounded_all};
 use crate::mailbox::EpochPublic;
-use crate::store::{ChatDeviceKey, MailboxDirectory, MemberDeviceKey, SequencerReceiptKey};
+use crate::store::{
+    ChatDeviceKey, EpochHeadRead, MailboxDirectory, MemberDeviceKey, SequencerReceiptKey,
+};
 use crate::{Error, Result};
 
 fn map_protocol_error(err: labyrinth_protocol::ProtocolError) -> Error {
@@ -112,14 +114,16 @@ impl CompositeDirectory {
     }
 
     async fn latest_strict(&self, did: &str) -> Result<Option<EpochPublic>> {
-        let (pds_res, chain_res, ds_latest_res) = join3(
-            self.pds.latest(did),
-            self.ds.epoch_chain(did),
-            self.ds.latest(did),
-        )
-        .await;
+        let witness = async {
+            if let Some(read) = self.ds.epoch_chain_and_latest(did).await {
+                return read;
+            }
+            let (chain, latest) = join2(self.ds.epoch_chain(did), self.ds.latest(did)).await;
+            EpochHeadRead { chain, latest }
+        };
+        let (pds_res, read) = join2(self.pds.latest(did), witness).await;
         let pds_opt = pds_res?;
-        if let Some((headers, floor_seq)) = chain_res? {
+        if let Some((headers, floor_seq)) = read.chain? {
             if headers.is_empty() {
                 if floor_seq > 0 {
                     return Err(Error::EpochRollback {
@@ -134,7 +138,8 @@ impl CompositeDirectory {
             }
             let verified = labyrinth_protocol::verify_epoch_public_chain(did, &headers, floor_seq)
                 .map_err(map_protocol_error)?;
-            let ds_latest = ds_latest_res?
+            let ds_latest = read
+                .latest?
                 .ok_or(Error::Malformed("ds epoch_chain non-empty without latest"))?;
             if ds_latest.seq != verified.latest.seq || ds_latest.head != verified.latest.head {
                 return Err(Error::Malformed("ds latest diverges from ds epoch_chain"));
@@ -153,7 +158,7 @@ impl CompositeDirectory {
             };
         }
 
-        match (pds_opt, ds_latest_res?) {
+        match (pds_opt, read.latest?) {
             (Some(p), Some(d)) => self.reconcile(did, p, d).await.map(Some),
             (None, None) => Ok(None),
             (p, d) => self.one_source(did, None, p, d),
@@ -171,7 +176,19 @@ impl CompositeDirectory {
         trusted_root_epoch_public: Option<&EpochPublic>,
     ) -> Result<Option<EpochPublic>> {
         let pds_opt = self.pds.latest(did).await?;
-        let witness_reachable = match self.ds.epoch_chain(did).await {
+        let (chain, paired_latest) = match self.ds.epoch_chain_and_latest(did).await {
+            Some(read) => (read.chain, Some(read.latest)),
+            None => (self.ds.epoch_chain(did).await, None),
+        };
+        // Keep the separate latest read lazy. An offline witness or a
+        // rejected chain must not trigger another request.
+        let latest = async {
+            match paired_latest {
+                Some(result) => result,
+                None => self.ds.latest(did).await,
+            }
+        };
+        let witness_reachable = match chain {
             Ok(Some((headers, floor_seq))) => {
                 if headers.is_empty() {
                     if floor_seq > 0 {
@@ -188,9 +205,7 @@ impl CompositeDirectory {
                 let verified =
                     labyrinth_protocol::verify_epoch_public_chain(did, &headers, floor_seq)
                         .map_err(map_protocol_error)?;
-                let ds_latest = self
-                    .ds
-                    .latest(did)
+                let ds_latest = latest
                     .await?
                     .ok_or(Error::Malformed("ds epoch_chain non-empty without latest"))?;
                 if ds_latest.seq != verified.latest.seq || ds_latest.head != verified.latest.head {
@@ -209,7 +224,7 @@ impl CompositeDirectory {
                     None => self.one_source(did, None, None, Some(ds_latest)),
                 };
             }
-            Ok(None) => match self.ds.latest(did).await {
+            Ok(None) => match latest.await {
                 Ok(Some(d)) => {
                     return match pds_opt {
                         Some(p) => self.reconcile(did, p, d).await.map(Some),
