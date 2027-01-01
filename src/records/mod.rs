@@ -23,12 +23,12 @@ pub use defs::{
 };
 pub(crate) use mailbox::should_replace_device_revocation;
 pub use mailbox::{
-    CircleOwnerStateRecord, Device, Epoch, EpochMember, MailboxKeysRecord, OtcSession, OwnerBatch,
-    ReadStateRecord, VirtualDevice,
+    ChannelKeyringRecord, CircleOwnerStateRecord, Device, Epoch, EpochMember, MailboxKeysRecord,
+    OtcSession, OwnerBatch, ReadStateRecord, VirtualDevice,
 };
 pub use thread::{
-    AttachmentManifest, AuthorRedaction, Batch, BatchEntry, LabyrinthSenderDef, MekDistribution,
-    MekSenderDef, TransportSenderDef,
+    AttachmentManifest, AuthorRedaction, Batch, BatchEntry, EraLinkRecord, LabyrinthSenderDef,
+    MekDistribution, MekSenderDef, TransportSenderDef,
 };
 
 use base64::Engine as _;
@@ -52,6 +52,8 @@ pub mod nsid {
     pub const ATTACHMENT_MANIFEST: &str = "blue.catbird.partridge.attachmentManifest";
     pub const READ_STATE: &str = "blue.catbird.partridge.readState";
     pub const CIRCLE_OWNER_STATE: &str = "blue.catbird.partridge.circleOwnerState";
+    pub const CHANNEL_KEYRING: &str = "blue.catbird.partridge.channelKeyring";
+    pub const ERA_LINK: &str = "blue.catbird.partridge.eraLink";
 }
 
 /// Most messages per `batch` / `ownerBatch` record ([CB-20]).

@@ -13,8 +13,8 @@ use labyrinth::client::{
     Labyrinth, ReadState, ResealOutcome, RosterConfirmation, VerifiedOwnerState,
 };
 use labyrinth::records::{
-    Bytes, CircleOwnerStateRecord, Device, DeviceRevocationDef, Epoch, EpochMember,
-    MailboxKeysRecord, OwnerBatch, ReadStateRecord, VirtualDevice,
+    Bytes, ChannelKeyringRecord, CircleOwnerStateRecord, Device, DeviceRevocationDef, Epoch,
+    EpochMember, MailboxKeysRecord, OwnerBatch, ReadStateRecord, VirtualDevice, datetime_from_ms,
 };
 use labyrinth::sign::XVerifyingKey;
 use labyrinth::store::memory::MemoryBackend;
@@ -197,6 +197,46 @@ fn conflict_mailbox_wrapper(
             &self,
         ) -> labyrinth::Result<Vec<(String, CircleOwnerStateRecord, Option<String>, u64)>> {
             self.inner.list_circle_owner_states_versioned().await
+        }
+        async fn get_channel_keyring_versioned(
+            &self,
+            rkey: &str,
+        ) -> labyrinth::Result<Option<(ChannelKeyringRecord, Option<String>, u64)>> {
+            self.inner.get_channel_keyring_versioned(rkey).await
+        }
+        async fn get_channel_keyring(
+            &self,
+            rkey: &str,
+        ) -> labyrinth::Result<Option<(ChannelKeyringRecord, Option<String>)>> {
+            self.inner.get_channel_keyring(rkey).await
+        }
+        async fn put_channel_keyring(
+            &self,
+            rkey: &str,
+            record: &ChannelKeyringRecord,
+            expected_cid: Option<&str>,
+        ) -> labyrinth::Result<String> {
+            self.put_calls.fetch_add(1, Ordering::SeqCst);
+            if self
+                .remaining_conflicts
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+                .is_ok()
+            {
+                return Err(Error::Conflict);
+            }
+            self.inner
+                .put_channel_keyring(rkey, record, expected_cid)
+                .await
+        }
+        async fn list_channel_keyrings_versioned(
+            &self,
+        ) -> labyrinth::Result<Vec<(String, ChannelKeyringRecord, Option<String>, u64)>> {
+            self.inner.list_channel_keyrings_versioned().await
+        }
+        async fn list_channel_keyrings(
+            &self,
+        ) -> labyrinth::Result<Vec<(String, ChannelKeyringRecord, Option<String>)>> {
+            self.inner.list_channel_keyrings().await
         }
         fn seed_owner_state_version_floors(&self, floors: &BTreeMap<(String, String), u64>) {
             self.inner.seed_owner_state_version_floors(floors);
@@ -683,6 +723,46 @@ fn owner_state_kdf_legacy_v1_epoch_sync_list_and_cas_boundary_killers() {
         ) -> labyrinth::Result<Vec<(String, CircleOwnerStateRecord, Option<String>, u64)>> {
             self.inner.list_circle_owner_states_versioned().await
         }
+        async fn get_channel_keyring_versioned(
+            &self,
+            rkey: &str,
+        ) -> labyrinth::Result<Option<(ChannelKeyringRecord, Option<String>, u64)>> {
+            self.inner.get_channel_keyring_versioned(rkey).await
+        }
+        async fn get_channel_keyring(
+            &self,
+            rkey: &str,
+        ) -> labyrinth::Result<Option<(ChannelKeyringRecord, Option<String>)>> {
+            self.inner.get_channel_keyring(rkey).await
+        }
+        async fn put_channel_keyring(
+            &self,
+            rkey: &str,
+            record: &ChannelKeyringRecord,
+            expected_cid: Option<&str>,
+        ) -> labyrinth::Result<String> {
+            self.put_calls.fetch_add(1, Ordering::SeqCst);
+            if self
+                .remaining_conflicts
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+                .is_ok()
+            {
+                return Err(Error::Conflict);
+            }
+            self.inner
+                .put_channel_keyring(rkey, record, expected_cid)
+                .await
+        }
+        async fn list_channel_keyrings_versioned(
+            &self,
+        ) -> labyrinth::Result<Vec<(String, ChannelKeyringRecord, Option<String>, u64)>> {
+            self.inner.list_channel_keyrings_versioned().await
+        }
+        async fn list_channel_keyrings(
+            &self,
+        ) -> labyrinth::Result<Vec<(String, ChannelKeyringRecord, Option<String>)>> {
+            self.inner.list_channel_keyrings().await
+        }
         fn seed_owner_state_version_floors(&self, floors: &BTreeMap<(String, String), u64>) {
             self.inner.seed_owner_state_version_floors(floors);
         }
@@ -814,5 +894,250 @@ fn owner_state_kdf_legacy_v1_epoch_sync_list_and_cas_boundary_killers() {
             .unwrap()
             .read_through_seq,
         99
+    );
+}
+
+#[test]
+fn owner_state_channel_keyring_crud_filtering_cas_retry_and_rkey_mismatch() {
+    use labyrinth::channel_archive::{
+        ChannelKeyringEntry, EraKeyMaterial, EraRoot, derive_era_read_secret,
+    };
+
+    fn era_entry(generation: u64, era_id: u64) -> ChannelKeyringEntry {
+        let seed = ((era_id
+            .wrapping_mul(37)
+            .wrapping_add(generation.wrapping_mul(13)))
+            & 0xff) as u8;
+        let root = EraRoot::from_bytes([seed.wrapping_add(1); 32]);
+        let secret = derive_era_read_secret(&root);
+        ChannelKeyringEntry::Era {
+            generation,
+            era_id,
+            opening_epoch: era_id,
+            key_material: EraKeyMaterial::EraRoot { era_root: root },
+            era_read_secret: secret,
+            opened_at: datetime_from_ms(1_793_462_400_000 + era_id * 1_000),
+        }
+    }
+
+    let cid_a = "11111111-1111-4111-8111-111111111111";
+    let cid_b = "22222222-2222-4222-8222-222222222222";
+    let cid_c = "33333333-3333-4333-8333-333333333333";
+
+    let net = MemoryBackend::new();
+    let clock = net::TestClock::default();
+    let mut alice = net::init(&net, &clock, net::A, 1);
+    let conflict_budget = Arc::new(AtomicUsize::new(0));
+    let (mb_wrapped, put_calls) =
+        conflict_mailbox_wrapper(net.mailbox(net::A), conflict_budget.clone());
+    let mut dev = net::sibling_with(&net, &clock, &mut alice, 2, mb_wrapped);
+
+    // 1. Seed entries across two conversations and two generations to kill filter mutants.
+    let e_a0_1 = era_entry(0, 1);
+    let e_a1_10 = era_entry(1, 10);
+    let e_b0_20 = era_entry(0, 20);
+    assert_eq!(
+        block_on(dev.upsert_channel_keyring_entries(cid_a, 0, vec![e_a0_1.clone()]))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        block_on(dev.upsert_channel_keyring_entries(cid_a, 1, vec![e_a1_10.clone()]))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        block_on(dev.upsert_channel_keyring_entries(cid_b, 0, vec![e_b0_20.clone()]))
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let got_a0 = block_on(dev.get_channel_keyring(cid_a, 0)).unwrap();
+    assert_eq!(got_a0, vec![e_a0_1.clone()]);
+    assert_eq!(
+        block_on(dev.get_channel_keyring(cid_a, 1)).unwrap(),
+        vec![e_a1_10.clone()]
+    );
+    assert_eq!(
+        block_on(dev.get_channel_keyring(cid_b, 0)).unwrap(),
+        vec![e_b0_20.clone()]
+    );
+
+    // Upsert second entry into (cid_a, gen 0) while other convo/gen rows coexist.
+    let e_a0_2 = era_entry(0, 2);
+    let upserted =
+        block_on(dev.upsert_channel_keyring_entries(cid_a, 0, vec![e_a0_2.clone()])).unwrap();
+    assert_eq!(upserted.len(), 1);
+    assert_eq!(upserted[0].entry_count, 2);
+    assert_eq!(
+        block_on(dev.get_channel_keyring(cid_a, 0)).unwrap(),
+        vec![e_a0_1, e_a0_2]
+    );
+    assert_eq!(
+        block_on(dev.get_channel_keyring(cid_a, 1)).unwrap(),
+        vec![e_a1_10]
+    );
+    assert_eq!(
+        block_on(dev.get_channel_keyring(cid_b, 0)).unwrap(),
+        vec![e_b0_20]
+    );
+
+    // 2. Multi-shard unchanged-shard skip (kills `==` -> `!=` at line 757).
+    let batch_257: Vec<_> = (1..=257).map(|era| era_entry(0, era)).collect();
+    let recs_257 = block_on(dev.upsert_channel_keyring_entries(cid_a, 0, batch_257)).unwrap();
+    assert_eq!(recs_257.len(), 2);
+    assert_eq!(recs_257[0].entry_count, 256);
+    assert_eq!(recs_257[1].entry_count, 1);
+
+    let puts_before_incremental = put_calls.load(Ordering::SeqCst);
+    let recs_258 =
+        block_on(dev.upsert_channel_keyring_entries(cid_a, 0, vec![era_entry(0, 258)])).unwrap();
+    assert_eq!(recs_258.len(), 2);
+    assert_eq!(
+        put_calls.load(Ordering::SeqCst) - puts_before_incremental,
+        1,
+        "unchanged shard 0000 must be skipped on O(1) incremental upsert"
+    );
+    assert_eq!(
+        block_on(dev.get_channel_keyring(cid_a, 0)).unwrap().len(),
+        258
+    );
+
+    // 3. CAS conflict retry & exhaustion (kills `!` deletion and `+` -> `-` underflow).
+    let puts_before_retry = put_calls.load(Ordering::SeqCst);
+    conflict_budget.store(1, Ordering::SeqCst);
+    let recs_259 =
+        block_on(dev.upsert_channel_keyring_entries(cid_a, 0, vec![era_entry(0, 259)])).unwrap();
+    assert_eq!(recs_259.len(), 2);
+    assert_eq!(put_calls.load(Ordering::SeqCst) - puts_before_retry, 2);
+    assert_eq!(
+        block_on(dev.get_channel_keyring(cid_a, 0)).unwrap().len(),
+        259
+    );
+
+    conflict_budget.store(10, Ordering::SeqCst);
+    assert_eq!(
+        block_on(dev.upsert_channel_keyring_entries(cid_a, 0, vec![era_entry(0, 260)])),
+        Err(Error::Conflict)
+    );
+    conflict_budget.store(0, Ordering::SeqCst);
+
+    // 4. list_channel_keyrings returns all 4 chunks across (cid_a, 0), (cid_a, 1), (cid_b, 0).
+    let all_chunks = block_on(dev.list_channel_keyrings()).unwrap();
+    assert_eq!(all_chunks.len(), 4);
+
+    // 5. decrypt_channel_keyring_record rejects mismatched rkey (kills `!=` -> `==` at line 636).
+    struct MismatchedKeyringMailbox {
+        inner: labyrinth::store::memory::MemoryMailbox,
+        spoof_rkey: String,
+        spoof_record: ChannelKeyringRecord,
+    }
+    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+    impl MailboxStore for MismatchedKeyringMailbox {
+        fn owner(&self) -> &str {
+            self.inner.owner()
+        }
+        async fn create_device(&self, d: &Device) -> labyrinth::Result<()> {
+            self.inner.create_device(d).await
+        }
+        async fn set_device_revoked(&self, k: &XVerifyingKey, at: &str) -> labyrinth::Result<()> {
+            self.inner.set_device_revoked(k, at).await
+        }
+        async fn set_device_revocation(
+            &self,
+            k: &XVerifyingKey,
+            at: &str,
+            rev: &DeviceRevocationDef,
+        ) -> labyrinth::Result<()> {
+            self.inner.set_device_revocation(k, at, rev).await
+        }
+        async fn get_device(&self, k: &XVerifyingKey) -> labyrinth::Result<Option<Device>> {
+            self.inner.get_device(k).await
+        }
+        async fn list_devices(&self) -> labyrinth::Result<Vec<Device>> {
+            self.inner.list_devices().await
+        }
+        async fn create_epoch(&self, e: &Epoch, m: &[EpochMember]) -> labyrinth::Result<String> {
+            self.inner.create_epoch(e, m).await
+        }
+        async fn atomic_enroll(&self, bundle: &AtomicEnrollBundle) -> labyrinth::Result<String> {
+            self.inner.atomic_enroll(bundle).await
+        }
+        async fn get_epoch(&self, s: u64) -> labyrinth::Result<Option<Stored<Epoch>>> {
+            self.inner.get_epoch(s).await
+        }
+        async fn list_epochs(&self) -> labyrinth::Result<Vec<Stored<Epoch>>> {
+            self.inner.list_epochs().await
+        }
+        async fn create_epoch_member(&self, m: &EpochMember) -> labyrinth::Result<()> {
+            self.inner.create_epoch_member(m).await
+        }
+        async fn list_epoch_members(&self, s: u64) -> labyrinth::Result<Vec<EpochMember>> {
+            self.inner.list_epoch_members(s).await
+        }
+        async fn create_virtual_device(&self, v: &VirtualDevice) -> labyrinth::Result<()> {
+            self.inner.create_virtual_device(v).await
+        }
+        async fn get_virtual_device(
+            &self,
+            id: &[u8; 16],
+        ) -> labyrinth::Result<Option<VirtualDevice>> {
+            self.inner.get_virtual_device(id).await
+        }
+        async fn list_virtual_devices(&self) -> labyrinth::Result<Vec<VirtualDevice>> {
+            self.inner.list_virtual_devices().await
+        }
+        async fn list_virtual_device_records(
+            &self,
+        ) -> labyrinth::Result<Vec<labyrinth::Result<VirtualDevice>>> {
+            self.inner.list_virtual_device_records().await
+        }
+        async fn touch_virtual_device(&self, id: &[u8; 16]) -> labyrinth::Result<()> {
+            self.inner.touch_virtual_device(id).await
+        }
+        async fn delete_virtual_device(&self, id: &[u8; 16]) -> labyrinth::Result<()> {
+            self.inner.delete_virtual_device(id).await
+        }
+        async fn append_owner_batch(&self, b: &OwnerBatch) -> labyrinth::Result<String> {
+            self.inner.append_owner_batch(b).await
+        }
+        async fn list_owner_batches(
+            &self,
+            t: &str,
+            r: TimeRange,
+        ) -> labyrinth::Result<Vec<Stored<OwnerBatch>>> {
+            self.inner.list_owner_batches(t, r).await
+        }
+        async fn publish_mailbox_keys(&self, r: &MailboxKeysRecord) -> labyrinth::Result<()> {
+            self.inner.publish_mailbox_keys(r).await
+        }
+        async fn delete_squatted_epoch(&self, seq: u64) -> labyrinth::Result<()> {
+            self.inner.delete_squatted_epoch(seq).await
+        }
+        async fn list_channel_keyrings_versioned(
+            &self,
+        ) -> labyrinth::Result<Vec<(String, ChannelKeyringRecord, Option<String>, u64)>> {
+            Ok(vec![(
+                self.spoof_rkey.clone(),
+                self.spoof_record.clone(),
+                None,
+                1,
+            )])
+        }
+    }
+
+    let spoof_mb = Box::new(MismatchedKeyringMailbox {
+        inner: net.mailbox(net::A),
+        spoof_rkey: format!("{cid_c}-0-0000"),
+        spoof_record: recs_259[0].clone(),
+    });
+    let mut dev_spoof = net::sibling_with(&net, &clock, &mut alice, 3, spoof_mb);
+    assert_eq!(
+        block_on(dev_spoof.get_channel_keyring(cid_c, 0)),
+        Err(Error::Malformed("channelKeyring rkey mismatch"))
     );
 }

@@ -31,8 +31,9 @@ use crate::attachment::AttachmentCiphertextMeta;
 use crate::deletion::Redaction;
 use crate::mailbox::EpochPublic;
 use crate::records::{
-    AttachmentManifest, Batch, CircleOwnerStateRecord, Device, Epoch, EpochMember,
-    MailboxKeysRecord, MekDistribution, OtcSession, OwnerBatch, ReadStateRecord, VirtualDevice,
+    AttachmentManifest, Batch, ChannelKeyringRecord, CircleOwnerStateRecord, Device, Epoch,
+    EpochMember, MailboxKeysRecord, MekDistribution, OtcSession, OwnerBatch, ReadStateRecord,
+    VirtualDevice,
 };
 use crate::sign::XVerifyingKey;
 use crate::{Error, Result};
@@ -477,6 +478,52 @@ pub trait MailboxStore: MaybeSend + MaybeSync {
         &self,
     ) -> Result<Vec<(String, CircleOwnerStateRecord, Option<String>)>> {
         Err(Error::NotSupported("listCircleOwnerStates"))
+    }
+
+    /// Encrypted sharded Partridge v2 channel archive keyring (`blue.catbird.partridge.channelKeyring`),
+    /// keyed by `<conversationId>-<generation>-<chunk4>`, returning `(record, cid, cas_version)`.
+    async fn get_channel_keyring_versioned(
+        &self,
+        rkey: &str,
+    ) -> Result<Option<(ChannelKeyringRecord, Option<String>, u64)>> {
+        Ok(self
+            .get_channel_keyring(rkey)
+            .await?
+            .map(|(rec, cid)| (rec, cid, 1)))
+    }
+    /// Encrypted sharded Partridge v2 channel archive keyring (`blue.catbird.partridge.channelKeyring`).
+    async fn get_channel_keyring(
+        &self,
+        rkey: &str,
+    ) -> Result<Option<(ChannelKeyringRecord, Option<String>)>> {
+        let _ = rkey;
+        Err(Error::NotSupported("getChannelKeyring"))
+    }
+    /// Writes `blue.catbird.partridge.channelKeyring/<rkey>` with optimistic CAS (`None` = create
+    /// if absent, `Some(cid)` = `swapRecord` CAS update).
+    async fn put_channel_keyring(
+        &self,
+        rkey: &str,
+        record: &ChannelKeyringRecord,
+        expected_cid: Option<&str>,
+    ) -> Result<String> {
+        let _ = (rkey, record, expected_cid);
+        Err(Error::NotSupported("putChannelKeyring"))
+    }
+    async fn list_channel_keyrings_versioned(
+        &self,
+    ) -> Result<Vec<(String, ChannelKeyringRecord, Option<String>, u64)>> {
+        Ok(self
+            .list_channel_keyrings()
+            .await?
+            .into_iter()
+            .map(|(id, rec, cid)| (id, rec, cid, 1))
+            .collect())
+    }
+    async fn list_channel_keyrings(
+        &self,
+    ) -> Result<Vec<(String, ChannelKeyringRecord, Option<String>)>> {
+        Err(Error::NotSupported("listChannelKeyrings"))
     }
 
     /// Install persisted `(space_uri, author_did) -> rev` floors restored from client state.
