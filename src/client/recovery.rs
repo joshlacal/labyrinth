@@ -16,6 +16,7 @@ use super::members::{
     DeviceIndex, check_signed_revocation, valid_revoker_keys, verified_physical_member_keys,
 };
 use super::{Labyrinth, RotationReport};
+use crate::async_util::{join2, join3};
 use crate::epoch::{verify_member, verify_public};
 use crate::records::ms_from_datetime;
 use crate::sign::XVerifyingKey;
@@ -90,13 +91,20 @@ impl Labyrinth {
         verify_public(epoch, &latest_rec.public)?;
         latest_rec.verify_revocations(&self.did)?;
         let now_ms = self.b.clock.now_ms();
-        let all_devices = mb.list_devices().await?;
+        // Only start the independent reads after authenticating the epoch.
+        // Directory failure remains advisory here, unlike an epoch audit.
+        let (devices, transport, (members, virtual_devices)) = join3(
+            mb.list_devices(),
+            self.b.directory.device_transport_keys(&self.did),
+            join2(
+                mb.list_epoch_members(self.latest),
+                mb.list_virtual_device_records(),
+            ),
+        )
+        .await;
+        let all_devices = devices?;
         let devices = DeviceIndex::from_devices(&all_devices);
-        let current_transport: BTreeSet<[u8; 32]> = self
-            .b
-            .directory
-            .device_transport_keys(&self.did)
-            .await
+        let current_transport: BTreeSet<[u8; 32]> = transport
             .map(|keys| {
                 keys.into_iter()
                     .filter(|k| k.is_current())
@@ -104,7 +112,7 @@ impl Labyrinth {
                     .collect()
             })
             .unwrap_or_default();
-        let raw_members = mb.list_epoch_members(self.latest).await?;
+        let raw_members = members?;
         let epoch_physical = verified_physical_member_keys(epoch, &raw_members);
         let mut all_revoked = self.all_revoked_keys();
         all_revoked.extend(latest_rec.revocations.iter().map(|k| k.0));
@@ -117,7 +125,7 @@ impl Labyrinth {
         );
 
         let mut bundles = BTreeMap::new();
-        for entry in mb.list_virtual_device_records().await? {
+        for entry in virtual_devices? {
             let Ok(v) = entry else { continue };
             let Ok((rec, _)) = v.to_bundle_for_did(&self.did) else {
                 continue;
