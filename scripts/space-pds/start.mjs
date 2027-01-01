@@ -1,7 +1,7 @@
 // Starts the upstream atproto dev network (PLC + one PDS, no AppView) from a
-// built checkout of bluesky-social/atproto (the November 12, 2026 Spaces
-// alpha, d4def6e9, or later),
-// creates test accounts with a personal Labyrinth mailbox Space each, and
+// built checkout of bluesky-social/atproto (permissioned-data-alpha,
+// 1f510f8e36a973f6fd055da349b586918805ae66). See docs/book/src/guide/building.md.
+// It creates test accounts with a personal Labyrinth mailbox Space each and
 // writes their sessions to a JSON file for `tests/live_space_pds.rs`.
 //
 //   node scripts/space-pds/start.mjs <atproto checkout> <out.json>
@@ -60,6 +60,13 @@ for (const name of NAMES) {
     },
     s.accessJwt,
   )
+  if (space.space !== `at:space/${s.did}/${SPACE_TYPE}/${SKEY}`) {
+    await network.close()
+    throw new Error(
+      'The test PDS returned an incompatible mailbox URI. Build the ' +
+        'November 24 Spaces alpha (1f510f8e) and rerun the helper.',
+    )
+  }
   accounts[name] = { did: s.did, accessJwt: s.accessJwt, space: space.space }
 }
 
