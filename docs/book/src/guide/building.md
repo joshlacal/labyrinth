@@ -81,6 +81,22 @@ cargo test --release --locked -p labyrinth --test live_space_pds -- --ignored --
 Check that one test passed. Stop the helper with Ctrl-C after each run and start a fresh network before repeating the lifecycle. The default suite skips this test.
 
 
+### The local Swan test
+
+The separate `live_swan_space` target exercises the same four-account lifecycle through a disposable local Swan OAuth bridge. The bridge is an external test prerequisite. This repository does not start Swan or handle its OAuth credentials. Keep the reference server and Swan in separate runs.
+
+Use fresh synthetic accounts named `alice`, `bob`, `carol` and `dave`, each with its own canonical mailbox Space. The bridge supplies the same JSON session shape as the reference helper, with these additional requirements.
+
+- Set the top-level `fixture` field to `swan-disposable` and `pds` to the bridge URL under `http://127.0.0.1` with an explicit port.
+- Each `accounts` entry supplies `did`, `space` and an opaque, single-run bridge selector in `accessJwt`. Keep the actual OAuth credentials in the bridge. Use only synthetic local accounts because the test purges Alice’s mailbox.
+- The bridge must forward the provider’s status and response body unchanged. Set `LABYRINTH_SWAN_SPACE_PDS` to its private session file or pipe.
+
+```sh
+cargo test --release --locked -p labyrinth --test live_swan_space -- --ignored --exact lifecycle_on_a_local_swan_space
+```
+
+Check that one test passed and discard the disposable server. The Swan fixture requires HTTP 404 `SpaceNotFound` for both the cross-account listing and write. It checks that the owner can still read the same nonempty device records after each attempt. The upstream fixture still requires an empty list and a forbidden write at the store interface.
+
 ## WebAssembly
 
 `labyrinth` and `labyrinth-protocol` build cleanly for `wasm32-unknown-unknown`. On `wasm32`, every store trait is `async_trait(?Send)` (`MaybeSend`/`MaybeSync` become empty), and randomness comes from the browser through `getrandom`'s `wasm_js` backend. `catbird-mls-web` consumes both directly in its dedicated worker.
