@@ -20,6 +20,7 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::Labyrinth;
+use crate::async_util::{join2, join3};
 use crate::device::DevicePublic;
 use crate::epoch::{EpochMemberRecord, EpochRecord, EpochSecret, verify_member};
 use crate::mailbox::EpochPublic;
@@ -327,19 +328,27 @@ impl AuditSnapshot {
         from_seq: u64,
         to_seq_inclusive: u64,
     ) -> Result<Self> {
-        let all_transport = dir.device_transport_keys(did).await?;
-        let current: BTreeSet<[u8; 32]> = all_transport
-            .iter()
+        // These four reads depend only on the verified epoch range. Keep
+        // pagination within each collection sequential and resolve errors
+        // in the original order, independent of response timing.
+        let (transport, (devices, members, bundles)) = join2(
+            dir.device_transport_keys(did),
+            join3(
+                mb.list_devices(),
+                mb.list_epoch_members_in_range(from_seq, to_seq_inclusive),
+                mb.list_virtual_device_records(),
+            ),
+        )
+        .await;
+        let current = transport?
+            .into_iter()
             .filter(|k| k.is_current())
             .map(|k| k.key)
             .collect();
-        let all_devices = mb.list_devices().await?;
+        let all_devices = devices?;
         let devices = DeviceIndex::from_devices(&all_devices);
-        let epoch_members = mb
-            .list_epoch_members_in_range(from_seq, to_seq_inclusive)
-            .await?;
-        let (bundles, saw_unkeyed_malformed_bundle) =
-            index_virtual_bundles(did, mb.list_virtual_device_records().await?);
+        let epoch_members = members?;
+        let (bundles, saw_unkeyed_malformed_bundle) = index_virtual_bundles(did, bundles?);
         Ok(Self {
             current,
             all_devices,

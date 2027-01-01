@@ -47,6 +47,10 @@ struct Counters {
     list_records_by_collection: BTreeMap<String, usize>,
     list_records_first_page_by_collection: BTreeMap<String, usize>,
     device_transport_keys: usize,
+    active_reads: usize,
+    peak_reads: usize,
+    fail_directory: bool,
+    fail_lists: bool,
 }
 
 impl Counters {
@@ -56,6 +60,7 @@ impl Counters {
         self.list_records_by_collection.clear();
         self.list_records_first_page_by_collection.clear();
         self.device_transport_keys = 0;
+        self.peak_reads = 0;
     }
 
     fn get_count(&self, collection: &str) -> usize {
@@ -78,6 +83,27 @@ impl Counters {
             .copied()
             .unwrap_or(0)
     }
+}
+
+// Make each directory or collection read pending for exactly one poll. This
+// detects concurrent requests without timers or assumptions about the machine.
+async fn pending_read(counters: &Mutex<Counters>) {
+    {
+        let mut counts = counters.lock().unwrap();
+        counts.active_reads += 1;
+        counts.peak_reads = counts.peak_reads.max(counts.active_reads);
+    }
+    let mut first_poll = true;
+    std::future::poll_fn(|cx| {
+        if std::mem::take(&mut first_poll) {
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(())
+        }
+    })
+    .await;
+    counters.lock().unwrap().active_reads -= 1;
 }
 
 struct CountingRpc {
@@ -118,6 +144,12 @@ impl SpaceRpc for CountingRpc {
                         .entry(collection.to_owned())
                         .or_default() += 1;
                 }
+            }
+        }
+        if nsid == endpoint::LIST_RECORDS {
+            pending_read(&self.counters).await;
+            if self.counters.lock().unwrap().fail_lists {
+                return Err(SpaceError::named(403, "NotAuthorized", "fixture"));
             }
         }
         self.inner.query(nsid, params).await
@@ -174,6 +206,10 @@ impl MailboxDirectory for CountingDirectory {
 
     async fn device_transport_keys(&self, did: &str) -> Result<Vec<ChatDeviceKey>> {
         self.counters.lock().unwrap().device_transport_keys += 1;
+        pending_read(&self.counters).await;
+        if self.counters.lock().unwrap().fail_directory {
+            return Err(labyrinth::Error::Backend("directory offline".into()));
+        }
         self.inner.device_transport_keys(did).await
     }
 
@@ -300,6 +336,57 @@ fn unique_devices_issue_zero_get_device_calls_across_audit_sync_and_recovery() {
         assert_eq!(c.get_count(nsid::DEVICE), 0);
         assert_eq!(c.list_starts(nsid::DEVICE), 1);
     }
+}
+
+#[test]
+fn audit_and_recovery_overlap_reads_without_reusing_a_previous_snapshot() {
+    let h = Harness::new(50);
+    let mut phone = h.init(ALICE, 1);
+    let setup = block_on(phone.create_recovery_code(Mechanism::Code)).unwrap();
+
+    for _ in 0..2 {
+        h.reset_counters();
+        assert!(
+            block_on(phone.sync_epochs())
+                .unwrap()
+                .invalid_members
+                .is_empty()
+        );
+        assert_eq!(h.counters.lock().unwrap().peak_reads, 4);
+
+        h.reset_counters();
+        let methods = block_on(phone.list_recovery_methods()).unwrap();
+        assert_eq!(methods.len(), 1);
+        assert_eq!(methods[0].vdevice_id, setup.vdevice_id);
+        let counts = h.counters.lock().unwrap();
+        assert_eq!(counts.active_reads, 0);
+        assert_eq!(counts.peak_reads, 4);
+        assert_eq!(counts.device_transport_keys, 1);
+        for collection in [nsid::DEVICE, nsid::EPOCH_MEMBER, nsid::VIRTUAL_DEVICE] {
+            assert_eq!(counts.list_pages(collection), 1);
+        }
+    }
+}
+
+#[test]
+fn audit_and_recovery_keep_distinct_directory_failure_policies() {
+    let h = Harness::new(50);
+    let mut phone = h.init(ALICE, 1);
+    let setup = block_on(phone.create_recovery_code(Mechanism::Code)).unwrap();
+    h.counters.lock().unwrap().fail_directory = true;
+    // Recovery listing may tolerate an unavailable directory, but an audit
+    // must still surface the directory error before any collection error.
+    let methods = block_on(phone.list_recovery_methods()).unwrap();
+    assert_eq!(methods[0].vdevice_id, setup.vdevice_id);
+    h.counters.lock().unwrap().fail_lists = true;
+    assert_eq!(
+        block_on(phone.audit_members()).unwrap_err(),
+        labyrinth::Error::Backend("directory offline".into())
+    );
+    assert_eq!(
+        block_on(phone.list_recovery_methods()).unwrap_err(),
+        labyrinth::Error::Forbidden
+    );
 }
 
 #[test]
