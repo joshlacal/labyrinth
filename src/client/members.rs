@@ -213,17 +213,14 @@ fn index_virtual_bundles(did: &str, records: Vec<Result<VirtualDevice>>) -> Bund
     (map, saw_unkeyed_malformed)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn check_member_for_did(
-    did: &str,
+/// Authenticate this exact record once, before considering current account
+/// policy. A later exclusion must not remove an authentic initial member from
+/// the epoch's historical membership commitment.
+fn verify_member_device<'a>(
     epoch: &EpochSecret,
     record: &EpochMemberRecord,
-    device: Option<&Device>,
-    current: &BTreeSet<[u8; 32]>,
-    valid_revokers: &BTreeSet<[u8; 32]>,
-    bundles: &BTreeMap<[u8; 32], core::result::Result<VirtualDeviceRecord, ExclusionReason>>,
-    saw_unkeyed_malformed_bundle: bool,
-) -> core::result::Result<CheckedMember, ExclusionReason> {
+    device: Option<&'a Device>,
+) -> core::result::Result<(&'a Device, DevicePublic), ExclusionReason> {
     let device = device.ok_or(ExclusionReason::MissingDeviceRecord)?;
     let public = device
         .to_public()
@@ -231,6 +228,16 @@ fn check_member_for_did(
         .filter(|p| p.verify().is_ok() && p.device_key_pub == record.device_key_pub)
         .ok_or(ExclusionReason::InvalidDeviceRecord)?;
     verify_member(epoch, record, public.is_virtual).map_err(|_| ExclusionReason::InvalidMac)?;
+    Ok((device, public))
+}
+
+fn check_member_binding(
+    did: &str,
+    device: &Device,
+    public: DevicePublic,
+    snapshot: &AuditSnapshot,
+    valid_revokers: &BTreeSet<[u8; 32]>,
+) -> core::result::Result<CheckedMember, ExclusionReason> {
     let vdevice_meta = if !public.is_virtual {
         let binding = device
             .chat_binding()
@@ -238,7 +245,7 @@ fn check_member_for_did(
             .flatten()
             .filter(|b| b.verify(did, &public.device_key_pub).is_ok())
             .ok_or(ExclusionReason::Unbound)?;
-        if !current.contains(&binding.transport_public_key) {
+        if !snapshot.current.contains(&binding.transport_public_key) {
             return Err(ExclusionReason::ChatDeviceNotCurrent);
         }
         None
@@ -246,11 +253,11 @@ fn check_member_for_did(
         if device.chat_binding.is_some() {
             return Err(ExclusionReason::InvalidRecoveryBundle);
         }
-        match bundles.get(&public.device_key_pub.0) {
+        match snapshot.bundles.get(&public.device_key_pub.0) {
             Some(Ok(vrec)) if vrec.public == public => Some((vrec.vdevice_id, vrec.mechanism)),
             Some(Ok(_)) => return Err(ExclusionReason::InvalidRecoveryBundle),
             Some(Err(reason)) => return Err(*reason),
-            None if saw_unkeyed_malformed_bundle => {
+            None if snapshot.saw_unkeyed_malformed_bundle => {
                 return Err(ExclusionReason::InvalidRecoveryBundle);
             }
             None => return Err(ExclusionReason::MissingRecoveryBundle),
@@ -446,31 +453,19 @@ pub(super) async fn audit_epoch_with_snapshot(
         }
         let key = record.device_key_pub;
         let device = snapshot.devices.resolve(mb, &key).await?;
-        if let Some(ref dev) = device
-            && let Ok(dev_pub) = dev.to_public()
-            && dev_pub.device_key_pub == key
-            && dev_pub.verify().is_ok()
-            && verify_member(epoch, &record, dev_pub.is_virtual).is_ok()
-        {
-            let is_initial = if is_genesis {
-                !dev_pub.is_virtual && record.encrypted_entropy.is_none()
-            } else {
-                record.encrypted_entropy.is_some()
-            };
-            if is_initial {
-                out.initial_publics.push(dev_pub);
-            }
-        }
-        match check_member_for_did(
-            did,
-            epoch,
-            &record,
-            device.as_ref(),
-            &snapshot.current,
-            &valid_revokers,
-            &snapshot.bundles,
-            snapshot.saw_unkeyed_malformed_bundle,
-        ) {
+        let checked =
+            verify_member_device(epoch, &record, device.as_ref()).and_then(|(dev, public)| {
+                let is_initial = if is_genesis {
+                    !public.is_virtual && record.encrypted_entropy.is_none()
+                } else {
+                    record.encrypted_entropy.is_some()
+                };
+                if is_initial {
+                    out.initial_publics.push(public.clone());
+                }
+                check_member_binding(did, dev, public, snapshot, &valid_revokers)
+            });
+        match checked {
             Ok((public, revoked, vdevice_meta)) => out.valid.push(ValidMember {
                 record,
                 public,
