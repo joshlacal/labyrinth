@@ -1,5 +1,5 @@
 //! The Space mailbox store against a real atproto PDS from the upstream
-//! `permissioned-data` branch (`Swan`). Opt-in: runs only when
+//! `permissioned-data-alpha` branch (1f510f8e). Runs only when
 //! `LABYRINTH_SPACE_PDS` names the session file written by
 //! `scripts/space-pds/start.mjs`. Explicitly ignored without a live test run.
 

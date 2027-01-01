@@ -52,7 +52,34 @@ The suite includes:
 
 ### The live Space test
 
-`tests/live_space_pds.rs` runs against a real PDS that serves `com.atproto.space.*`. It is ignored by default. Start the helper in `scripts/space-pds/` (`node start.mjs`), point `LABYRINTH_SPACE_PDS` at the session file it writes, and run the test with `--ignored`.
+The opt-in `tests/live_space_pds.rs` exercises mailbox creation, device enrollment, archive reads and recovery against a local personal data server (PDS). Use the [November 24 Spaces alpha](https://github.com/bluesky-social/atproto/tree/1f510f8e36a973f6fd055da349b586918805ae66) from `bluesky-social/atproto`. Its `createSpace` returns the `at:space/{did}/{type}/{key}` form that the mailbox uses. The November 12 revision returns a different URI and fails before the first archive write.
+
+Start with an isolated copy of that revision. From its root, use Node 24 and the pinned pnpm version to build the test services.
+
+```sh
+pnpm install --frozen-lockfile
+pnpm run build:tooling
+pnpm --filter '@atproto/dev-env...' --workspace-concurrency=2 --if-present run prebuild
+pnpm exec tsc --build packages/dev-env/tsconfig.build.json
+pnpm --filter @atproto/oauth-provider-ui run build:ui
+```
+
+From the Labyrinth repository, set `ATPROTO_DIR` to the absolute path of that checkout. Start the helper in one terminal. It uses SQLite and creates four disposable accounts. Keep the session file private and outside the repository.
+
+```sh
+umask 077
+export LABYRINTH_SPACE_PDS="$(mktemp -d)/sessions.json"
+node scripts/space-pds/start.mjs "$ATPROTO_DIR" "$LABYRINTH_SPACE_PDS"
+```
+
+Once the helper prints its session path, set `LABYRINTH_SPACE_PDS` in a second terminal to that path. Run the test from the Labyrinth root.
+
+```sh
+cargo test --release --locked -p labyrinth --test live_space_pds -- --ignored --exact lifecycle_on_a_live_space_pds
+```
+
+Check that one test passed. Stop the helper with Ctrl-C after each run and start a fresh network before repeating the lifecycle. The default suite skips this test.
+
 
 ## WebAssembly
 
