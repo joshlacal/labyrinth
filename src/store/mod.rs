@@ -979,6 +979,35 @@ pub trait ThreadStore: MaybeSend + MaybeSync {
     }
 }
 
+/// The chain and latest epoch decoded from one directory response. The two
+/// results stay separate so callers can validate the chain and floor before
+/// examining the latest epoch, just as with separate reads.
+#[derive(Debug)]
+pub struct EpochHeadRead {
+    /// Same result as [`MailboxDirectory::epoch_chain`].
+    pub chain: Result<Option<(Vec<labyrinth_protocol::EpochPublicHeader>, u64)>>,
+    /// Same result as [`MailboxDirectory::latest`].
+    pub latest: Result<Option<EpochPublic>>,
+}
+
+impl EpochHeadRead {
+    /// Neither view exists for this account.
+    pub fn missing() -> Self {
+        Self {
+            chain: Ok(None),
+            latest: Ok(None),
+        }
+    }
+
+    /// The request failed before either view could be decoded.
+    pub fn failed(error: Error) -> Self {
+        Self {
+            chain: Err(error.clone()),
+            latest: Err(error),
+        }
+    }
+}
+
 /// Read-only discovery of other accounts (public `mailboxKeys` records,
 /// DS epoch head chains, and MLS group device views).
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
@@ -1002,6 +1031,14 @@ pub trait MailboxDirectory: MaybeSend + MaybeSync {
     ) -> Result<Option<(Vec<labyrinth_protocol::EpochPublicHeader>, u64)>> {
         let _ = did;
         Ok(None)
+    }
+    /// Optional single-response form of [`Self::epoch_chain`] and [`Self::latest`].
+    /// Only implement this when the same fresh request supplies both views,
+    /// with all the checks each method normally performs. Return `None` before
+    /// doing any I/O to keep the separate reads. Once attempted, return
+    /// `Some` even on absence or failure so the caller does not retry implicitly.
+    async fn epoch_chain_and_latest(&self, _did: &str) -> Option<EpochHeadRead> {
+        None
     }
     /// Every MLS chat device transport key ([CB-3]) the DID has registered.
     async fn device_transport_keys(&self, did: &str) -> Result<Vec<ChatDeviceKey>>;
