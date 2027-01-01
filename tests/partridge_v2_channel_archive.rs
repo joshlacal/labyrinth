@@ -1273,6 +1273,23 @@ fn test_space_mailbox_store_channel_keyring_roundtrip_and_purge() {
 #[test]
 #[ignore]
 fn print_partridge_v2_golden_vectors() {
+    print!("{}", partridge_v2_golden_vector_json());
+}
+
+#[test]
+fn printed_golden_vectors_match_checked_in_file() {
+    let expected = include_str!("../vectors/partridge_v2_channel_eras.json");
+    let actual = partridge_v2_golden_vector_json();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&actual).unwrap(),
+        serde_json::from_str::<serde_json::Value>(expected).unwrap()
+    );
+    assert_eq!(actual, expected, "canonical formatting and final newline");
+}
+
+fn partridge_v2_golden_vector_json() -> String {
+    use std::fmt::Write as _;
+
     let cid = CID;
     let generation = 3u64;
     let sender_did = ALICE;
@@ -1339,6 +1356,8 @@ fn print_partridge_v2_golden_vectors() {
     let ff01_shared = secrets0
         .attestation_for_join(ChannelArchiveMode::Shared, mode_b_epoch)
         .unwrap();
+    let era0_activity_ms = 1_793_462_400_000;
+    let era1_activity_ms = 1_793_462_460_000;
     let ff03 = HistoryKeyringTransfer::from_eras_bounded(
         vec![
             TransferredEraEntry {
@@ -1346,14 +1365,14 @@ fn print_partridge_v2_golden_vectors() {
                 era_id: era0.era_id,
                 opening_epoch: era0.opening_epoch,
                 era_root: era0_root.clone(),
-                last_activity_ms: 1_793_462_400_000,
+                last_activity_ms: era0_activity_ms,
             },
             TransferredEraEntry {
                 generation,
                 era_id: era1.era_id,
                 opening_epoch: era1.opening_epoch,
                 era_root: era1_root.clone(),
-                last_activity_ms: 1_793_462_460_000,
+                last_activity_ms: era1_activity_ms,
             },
         ],
         generation,
@@ -1383,7 +1402,7 @@ fn print_partridge_v2_golden_vectors() {
         })
         .collect();
 
-    let doc = serde_json::json!({
+    let mut doc = serde_json::json!({
         "schemaVersion": 1,
         "description": "Cross-language golden test vectors for Partridge v2 O(1) channel archive eras, one-way era chain, Mode A / Mode B epoch keys, senderBatchKey, mekId, deterministic eraLink, 0xFF01 / 0xFF03 Welcome extensions, per-era shard capability derivation, and deterministic k=2 recent-sender witness sampling (Spec §7.1–§7.3).",
         "referenceChecker": "tests/check_partridge_v2_vectors.py",
@@ -1404,8 +1423,16 @@ fn print_partridge_v2_golden_vectors() {
             "conversationIdBytes16Hex": hex::encode(cid_bytes16),
             "generation": generation,
             "senderDid": sender_did,
-            "era0": { "eraId": era0.era_id, "openingEpoch": era0.opening_epoch },
-            "era1": { "eraId": era1.era_id, "openingEpoch": era1.opening_epoch }
+            "era0": {
+                "eraId": era0.era_id,
+                "openingEpoch": era0.opening_epoch,
+                "lastActivityMs": era0_activity_ms
+            },
+            "era1": {
+                "eraId": era1.era_id,
+                "openingEpoch": era1.opening_epoch,
+                "lastActivityMs": era1_activity_ms
+            }
         },
         "era0": {
             "exporterContextCborHex": hex::encode(&era0_ctx),
@@ -1465,7 +1492,21 @@ fn print_partridge_v2_golden_vectors() {
             "selectedWitnesses": w_selected
         }
     });
-    println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+    doc.sort_all_objects();
+    // The checked-in JSON escapes non-ASCII text, including punctuation in
+    // the description. JSON Unicode escapes represent UTF-16 code units.
+    let mut json = String::new();
+    for ch in serde_json::to_string_pretty(&doc).unwrap().chars() {
+        if ch.is_ascii() {
+            json.push(ch);
+        } else {
+            for unit in ch.encode_utf16(&mut [0; 2]) {
+                write!(json, "\\u{unit:04x}").unwrap();
+            }
+        }
+    }
+    json.push('\n');
+    json
 }
 
 // =========================================================================
