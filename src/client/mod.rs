@@ -70,7 +70,10 @@ pub use read::{
     ShardReadStatus, ShreddedMessage, ThreadHistory, Undecryptable,
 };
 pub use recovery::{AUTO_RECOVERY_TTL_MS, RecoveryMethod, recovery_stale_at};
-pub use send::{ArchiveOutcome, FlushedBatch, ResolvedRoster, RosterExclusion};
+pub use send::{
+    ArchiveOutcome, FlushFailureKind, FlushReport, FlushedBatch, OutboxLane, ResolvedRoster,
+    RosterExclusion, ThreadFlushFailure,
+};
 pub use state::ThreadBindings;
 
 use crate::device::{DevicePublic, DeviceSecrets};

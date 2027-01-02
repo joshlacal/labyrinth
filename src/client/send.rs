@@ -1,7 +1,7 @@
 //! Sender path: MEK reuse or minting, sealing, batching (SPEC §7.2–7.3,
 //! [CB-15], [CB-16], [CB-20]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::Labyrinth;
 use crate::async_util::{DEFAULT_CONCURRENCY, join2, map_bounded_all};
@@ -106,6 +106,186 @@ pub struct FlushedBatch {
     /// True for an `ownerBatch` in the personal mailbox, false for a
     /// sender `batch` in the conversation space.
     pub owner: bool,
+}
+
+/// Which outbox lane a flush result or failure belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum OutboxLane {
+    /// Conversation Space sender batch (`outbox`).
+    Sender,
+    /// Personal mailbox owner batch (`owner_outbox`).
+    Owner,
+}
+
+/// Classification of a per-thread flush failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlushFailureKind {
+    /// Cryptographic, attestation, pinning, or integrity verification failure
+    /// (such as [`Error::Unattested`], [`Error::BadSignature`],
+    /// [`Error::EpochRollback`], [`Error::DirectoryFork`],
+    /// [`Error::WriterRollback`], [`Error::WrongEpoch`], or
+    /// [`Error::RosterMismatch`]). Callers must surface or quarantine these
+    /// rather than blindly retrying them as transient transport errors.
+    Verification,
+    /// Persistent operational, quota, or policy failure (such as
+    /// [`Error::RecoveryShareLimitReached`],
+    /// [`Error::RecoveryTombstoneLimitReached`],
+    /// [`Error::StorageLimitExceeded`], [`Error::HostStorageFull`],
+    /// [`Error::Forbidden`], or [`Error::NotSupported`]) that will not
+    /// self-heal on an automatic timed retry and requires caller or operator
+    /// intervention.
+    NonRetryable,
+    /// Transient or operational failure (such as [`Error::Backend`],
+    /// [`Error::Conflict`], [`Error::DirectoryIncomplete`], or
+    /// [`Error::RecoveryShareRateLimited`]) that may succeed on a subsequent
+    /// timed flush attempt.
+    Retryable,
+}
+
+/// A single per-thread, per-lane flush failure recorded in [`FlushReport`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadFlushFailure {
+    pub thread_id: String,
+    pub lane: OutboxLane,
+    pub kind: FlushFailureKind,
+    pub error: Error,
+}
+
+/// Structured, deterministic outcome of [`Labyrinth::flush_report`] or
+/// [`Labyrinth::flush_thread_report`].
+///
+/// Preserves every [`FlushedBatch`] receipt that succeeded even when other
+/// threads fail, records results in deterministic sorted `(lane, thread_id)`
+/// order (sender batches in sorted `thread_id` order, then owner batches in
+/// sorted `thread_id` order), and separates [`Self::verification_errors`],
+/// [`Self::non_retryable_errors`], and [`Self::retryable_errors`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FlushReport {
+    /// Every batch that was durably written, in deterministic sorted
+    /// `(lane, thread_id)` order.
+    pub flushed: Vec<FlushedBatch>,
+    /// Verification/trust failures, in deterministic sorted
+    /// `(lane, thread_id)` order.
+    pub verification_errors: Vec<ThreadFlushFailure>,
+    /// Persistent non-retryable operational, quota, or policy failures, in
+    /// deterministic sorted `(lane, thread_id)` order. Callers must not treat
+    /// these as automatic timed retries.
+    pub non_retryable_errors: Vec<ThreadFlushFailure>,
+    /// Transient retryable failures, in deterministic sorted
+    /// `(lane, thread_id)` order.
+    pub retryable_errors: Vec<ThreadFlushFailure>,
+}
+
+impl FlushReport {
+    /// True if every attempted thread/lane flushed without error.
+    pub fn is_ok(&self) -> bool {
+        self.verification_errors.is_empty()
+            && self.non_retryable_errors.is_empty()
+            && self.retryable_errors.is_empty()
+    }
+
+    /// True if at least one verification/trust failure occurred.
+    pub fn has_verification_errors(&self) -> bool {
+        !self.verification_errors.is_empty()
+    }
+
+    /// True if at least one persistent non-retryable failure occurred.
+    pub fn has_non_retryable_errors(&self) -> bool {
+        !self.non_retryable_errors.is_empty()
+    }
+
+    /// True if at least one transient retryable failure occurred.
+    pub fn has_retryable_errors(&self) -> bool {
+        !self.retryable_errors.is_empty()
+    }
+
+    /// Collapses this report into a single [`Result`], deterministically
+    /// preferring the first verification error, then the first persistent
+    /// non-retryable error, then the first retryable error regardless of
+    /// thread ordering.
+    ///
+    /// Callers that need the completed [`FlushedBatch`] receipts alongside
+    /// per-thread failures should inspect [`FlushReport`] directly via
+    /// [`Labyrinth::flush_report`] or [`Labyrinth::flush_thread_report`].
+    pub fn into_result(self) -> Result<Vec<FlushedBatch>> {
+        if let Some(failure) = self.verification_errors.into_iter().next() {
+            return Err(failure.error);
+        }
+        if let Some(failure) = self.non_retryable_errors.into_iter().next() {
+            return Err(failure.error);
+        }
+        if let Some(failure) = self.retryable_errors.into_iter().next() {
+            return Err(failure.error);
+        }
+        Ok(self.flushed)
+    }
+
+    fn record_failure(&mut self, thread_id: &str, lane: OutboxLane, error: Error) {
+        let kind = classify_flush_error(&error);
+        let failure = ThreadFlushFailure {
+            thread_id: thread_id.to_owned(),
+            lane,
+            kind,
+            error,
+        };
+        match kind {
+            FlushFailureKind::Verification => self.verification_errors.push(failure),
+            FlushFailureKind::NonRetryable => self.non_retryable_errors.push(failure),
+            FlushFailureKind::Retryable => self.retryable_errors.push(failure),
+        }
+    }
+}
+
+fn classify_flush_error(error: &Error) -> FlushFailureKind {
+    match error {
+        Error::Decrypt
+        | Error::BadSignature
+        | Error::BadPublicKey
+        | Error::Malformed(_)
+        | Error::NotEpochMember
+        | Error::BadRecoveryCode
+        | Error::DeviceTampered
+        | Error::Unsupported(_)
+        | Error::EpochTruncated { .. }
+        | Error::EpochRollback { .. }
+        | Error::DirectoryFork { .. }
+        | Error::Unattested
+        | Error::NotRecipient
+        | Error::RosterMismatch
+        | Error::WrongEpoch
+        | Error::MekMismatch
+        | Error::EpochSquatted { .. }
+        | Error::MemberTampered { .. }
+        | Error::ReceiptCommitmentMismatch
+        | Error::WriterRollback { .. }
+        | Error::Unauthenticated(_)
+        | Error::WriterWithheld { .. }
+        | Error::UnsupportedCodeVersion
+        | Error::RosterUnconfirmed
+        | Error::Shredded
+        | Error::RecoveryCodeWrongLength { .. }
+        | Error::RecoveryCodeTooManyInvalidChars { .. }
+        | Error::RecoveryCodeUncorrectable
+        | Error::OtcInvalidFormat
+        | Error::OtcCodeMismatch
+        | Error::OtcAttemptsExhausted => FlushFailureKind::Verification,
+        Error::PendingWrites
+        | Error::Forbidden
+        | Error::RecoveryRekeyRequired
+        | Error::NotSupported(_)
+        | Error::RecoveryShareLimitReached
+        | Error::RecoveryTombstoneLimitReached
+        | Error::StorageLimitExceeded(_)
+        | Error::HostStorageFull(_) => FlushFailureKind::NonRetryable,
+        Error::Conflict
+        | Error::Backend(_)
+        | Error::DirectoryIncomplete { .. }
+        | Error::NotFound(_)
+        | Error::Rng
+        | Error::EpochUnanchored { .. }
+        | Error::RecoveryShareUnavailable
+        | Error::RecoveryShareRateLimited { .. } => FlushFailureKind::Retryable,
+    }
 }
 
 /// What [`Labyrinth::archive_outgoing`] wrote.
@@ -815,7 +995,14 @@ impl Labyrinth {
         Ok(out)
     }
 
-    /// Write every buffered sender and owner batch.
+    /// Write every buffered sender and owner batch, stopping at the first
+    /// failing thread or lane.
+    ///
+    /// Preserves stop-on-error semantics so callers that discard or retry all
+    /// supplied batches on `Err` do not silently commit later threads without
+    /// receipts. Callers that want independent per-thread flush handling with
+    /// preserved [`FlushedBatch`] receipts and separated error buckets should
+    /// call [`Self::flush_report`].
     pub async fn flush(&mut self) -> Result<Vec<FlushedBatch>> {
         self.flush_cache.clear();
         let mut out = Vec::new();
@@ -841,7 +1028,42 @@ impl Labyrinth {
         Ok(out)
     }
 
-    /// Write the buffered sender and owner batches of `thread_id` only.
+    /// Write every buffered sender and owner batch in deterministic sorted
+    /// `(lane, thread_id)` order (sender batches first, then owner batches),
+    /// isolating per-thread failures and returning a [`FlushReport`] that
+    /// preserves all completed [`FlushedBatch`] receipts and separates
+    /// verification, non-retryable, and retryable errors.
+    pub async fn flush_report(&mut self) -> FlushReport {
+        self.flush_cache.clear();
+        let mut report = FlushReport::default();
+        let sender_threads: Vec<String> = self.outbox.keys().cloned().collect();
+        for t in sender_threads {
+            if self.outbox.get(&t).is_some_and(|v| !v.is_empty()) {
+                match self.flush_sender_with_cache(&t).await {
+                    Ok(batch) => report.flushed.extend(batch),
+                    Err(err) => report.record_failure(&t, OutboxLane::Sender, err),
+                }
+            }
+        }
+        let owner_threads: Vec<String> = self.owner_outbox.keys().cloned().collect();
+        for t in owner_threads {
+            if self.owner_outbox.get(&t).is_some_and(|v| !v.is_empty()) {
+                match self.flush_owner(&t).await {
+                    Ok(batch) => report.flushed.extend(batch),
+                    Err(err) => report.record_failure(&t, OutboxLane::Owner, err),
+                }
+            }
+        }
+        self.flush_cache.clear();
+        report
+    }
+
+    /// Write the buffered sender and owner batches of `thread_id` only,
+    /// stopping if the sender lane fails before attempting the owner lane.
+    ///
+    /// Callers that want independent sender/owner lane handling with preserved
+    /// [`FlushedBatch`] receipts and separated error buckets should call
+    /// [`Self::flush_thread_report`].
     pub async fn flush_thread(&mut self, thread_id: &str) -> Result<Vec<FlushedBatch>> {
         self.flush_cache.clear();
         let mut out = Vec::new();
@@ -861,6 +1083,33 @@ impl Labyrinth {
         Ok(out)
     }
 
+    /// Write the buffered sender and owner batches of `thread_id` only,
+    /// returning a [`FlushReport`] that preserves any completed
+    /// [`FlushedBatch`] receipt and separates verification, non-retryable, and
+    /// retryable errors.
+    pub async fn flush_thread_report(&mut self, thread_id: &str) -> FlushReport {
+        self.flush_cache.clear();
+        let mut report = FlushReport::default();
+        if self.outbox.get(thread_id).is_some_and(|v| !v.is_empty()) {
+            match self.flush_sender_with_cache(thread_id).await {
+                Ok(batch) => report.flushed.extend(batch),
+                Err(err) => report.record_failure(thread_id, OutboxLane::Sender, err),
+            }
+        }
+        if self
+            .owner_outbox
+            .get(thread_id)
+            .is_some_and(|v| !v.is_empty())
+        {
+            match self.flush_owner(thread_id).await {
+                Ok(batch) => report.flushed.extend(batch),
+                Err(err) => report.record_failure(thread_id, OutboxLane::Owner, err),
+            }
+        }
+        self.flush_cache.clear();
+        report
+    }
+
     /// Drop every buffered, unwritten message of `thread_id`.
     pub fn discard_pending(&mut self, thread_id: &str) -> usize {
         self.flush_cache.clear();
@@ -873,6 +1122,23 @@ impl Labyrinth {
     pub fn pending(&self, thread_id: &str) -> usize {
         self.outbox.get(thread_id).map_or(0, Vec::len)
             + self.owner_outbox.get(thread_id).map_or(0, Vec::len)
+    }
+
+    /// Thread IDs that currently have buffered, unwritten sender or owner
+    /// messages, in deterministic sorted order.
+    pub fn pending_threads(&self) -> Vec<String> {
+        let mut threads: BTreeSet<&str> = BTreeSet::new();
+        for (t, items) in &self.outbox {
+            if !items.is_empty() {
+                threads.insert(t.as_str());
+            }
+        }
+        for (t, items) in &self.owner_outbox {
+            if !items.is_empty() {
+                threads.insert(t.as_str());
+            }
+        }
+        threads.into_iter().map(str::to_owned).collect()
     }
 
     /// Writes the sender buffer of one thread, always performing a fresh
@@ -1070,5 +1336,85 @@ impl Labyrinth {
             count,
             owner: true,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_flush_error_treats_persistent_quota_failures_as_non_retryable() {
+        for err in [
+            Error::RecoveryShareLimitReached,
+            Error::RecoveryTombstoneLimitReached,
+            Error::StorageLimitExceeded("account quota".into()),
+            Error::HostStorageFull("host full".into()),
+        ] {
+            assert_eq!(
+                classify_flush_error(&err),
+                FlushFailureKind::NonRetryable,
+                "expected {err:?} to be NonRetryable"
+            );
+        }
+        assert_eq!(
+            classify_flush_error(&Error::RecoveryShareRateLimited {
+                retry_after_secs: 30,
+            }),
+            FlushFailureKind::Retryable
+        );
+        assert_eq!(
+            classify_flush_error(&Error::Backend("transient".into())),
+            FlushFailureKind::Retryable
+        );
+        assert_eq!(
+            classify_flush_error(&Error::Unattested),
+            FlushFailureKind::Verification
+        );
+    }
+
+    #[test]
+    fn flush_report_separates_non_retryable_quota_errors_from_retryable_and_verification() {
+        let mut report = FlushReport::default();
+        report.record_failure(
+            "t-1-retry",
+            OutboxLane::Sender,
+            Error::Backend("outage".into()),
+        );
+        report.record_failure(
+            "t-2-share-quota",
+            OutboxLane::Sender,
+            Error::RecoveryShareLimitReached,
+        );
+        report.record_failure(
+            "t-3-tombstone-quota",
+            OutboxLane::Owner,
+            Error::RecoveryTombstoneLimitReached,
+        );
+
+        assert!(!report.is_ok());
+        assert!(!report.has_verification_errors());
+        assert!(report.has_non_retryable_errors());
+        assert!(report.has_retryable_errors());
+        assert_eq!(report.retryable_errors.len(), 1);
+        assert_eq!(report.non_retryable_errors.len(), 2);
+        assert_eq!(
+            report.non_retryable_errors[0].error,
+            Error::RecoveryShareLimitReached
+        );
+        assert_eq!(
+            report.non_retryable_errors[1].error,
+            Error::RecoveryTombstoneLimitReached
+        );
+        // Non-retryable quota error takes precedence over retryable error.
+        assert_eq!(
+            report.clone().into_result(),
+            Err(Error::RecoveryShareLimitReached)
+        );
+
+        // Verification error takes precedence over both non-retryable and retryable errors.
+        report.record_failure("t-4-trust", OutboxLane::Sender, Error::Unattested);
+        assert!(report.has_verification_errors());
+        assert_eq!(report.into_result(), Err(Error::Unattested));
     }
 }
