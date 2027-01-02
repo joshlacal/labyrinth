@@ -81,6 +81,16 @@ impl Labyrinth {
         if epoch.seq == pin.seq {
             return Ok(());
         }
+        if epoch.is_genesis() {
+            return Err(rollback);
+        }
+        if let Some((headers, _)) = self.b.directory.epoch_chain(did).await?
+            && let Some(first) = headers.first()
+            && first.is_genesis()
+            && (first.seq > pin.seq || (first.seq == pin.seq && first.head != pin.head))
+        {
+            return Err(rollback);
+        }
         if epoch.seq - pin.seq > MAX_PIN_ADVANCE {
             return Err(Error::Malformed("peer epoch chain gap too long"));
         }
@@ -93,6 +103,33 @@ impl Labyrinth {
                     .ok_or(Error::NotFound("intermediate peer epoch"))
             })
             .await;
+        // If the peer reset its mailbox on a directory without `epoch_chain`,
+        // pre-reset epochs below the restarted genesis may have been purged.
+        // Detect a verified restarted genesis chain walking backward from
+        // `epoch` before surfacing operational errors on purged lower slots.
+        if fetched
+            .iter()
+            .any(|res| matches!(res, Ok(e) if e.is_genesis()))
+        {
+            let mut next = epoch;
+            for (prev_seq, res) in (pin.seq + 1..epoch.seq).rev().zip(fetched.iter().rev()) {
+                let Ok(prev) = res else {
+                    break;
+                };
+                if prev.seq != prev_seq
+                    || prev.verify(did, None).is_err()
+                    || next
+                        .verify_link(prev.seq, &prev.head, &prev.keys.sig)
+                        .is_err()
+                {
+                    break;
+                }
+                if prev.is_genesis() {
+                    return Err(rollback);
+                }
+                next = prev;
+            }
+        }
         let mut prev = pin;
         for (seq, res) in (prev.seq + 1..epoch.seq).zip(fetched) {
             let e = res?;
@@ -100,6 +137,9 @@ impl Labyrinth {
                 return Err(Error::Malformed("directory epoch under the wrong number"));
             }
             e.verify(did, None)?;
+            if e.is_genesis() {
+                return Err(rollback);
+            }
             e.verify_link(prev.seq, &prev.head, &prev.sig_key)?;
             prev = PeerPin::of(&e);
         }

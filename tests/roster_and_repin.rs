@@ -10,6 +10,8 @@ use labyrinth::client::Labyrinth;
 use labyrinth::store::memory::{MemoryBackend, MemoryDirectory};
 use net::{A, B, TestClock, backends, init, sibling, signer, tpub};
 
+const C: &str = "did:plc:carol";
+
 /// Bob purges his account and starts a new mailbox with chat key `seed`.
 fn reset(net: &MemoryBackend, clock: &TestClock, bob: &mut Labyrinth, seed: u8) -> Labyrinth {
     block_on(bob.purge_account()).unwrap();
@@ -326,4 +328,325 @@ fn propose_repin_and_repin_peer_sync_own_epochs_first() {
         Error::NotEpochMember
     );
     assert_eq!(alice.peer_pin(B), Some(&old_pin));
+}
+
+/// Directory wrapper that hides epochs below `min_seq` for `B` (simulating
+/// purged pre-reset epochs on a directory that does not expose `epoch_chain`).
+struct PurgedBelow {
+    inner: MemoryDirectory,
+    min_seq: u64,
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl labyrinth::store::MailboxDirectory for PurgedBelow {
+    async fn latest(
+        &self,
+        did: &str,
+    ) -> labyrinth::Result<Option<labyrinth::mailbox::EpochPublic>> {
+        self.inner.latest(did).await
+    }
+
+    async fn epoch(
+        &self,
+        did: &str,
+        seq: u64,
+    ) -> labyrinth::Result<Option<labyrinth::mailbox::EpochPublic>> {
+        if did == B && seq < self.min_seq {
+            return Ok(None);
+        }
+        self.inner.epoch(did, seq).await
+    }
+
+    async fn device_transport_keys(
+        &self,
+        did: &str,
+    ) -> labyrinth::Result<Vec<labyrinth::store::ChatDeviceKey>> {
+        self.inner.device_transport_keys(did).await
+    }
+}
+
+#[test]
+fn monotonic_restart_at_n_plus_1_and_n_plus_k_without_epoch_chain_excludes_only_reset_peer() {
+    let (net, clock) = (MemoryBackend::new(), TestClock::default());
+    let mut alice = init(&net, &clock, A, 1);
+    let mut bob = init(&net, &clock, B, 2);
+    let _carol = init(&net, &clock, C, 3);
+    block_on(bob.rotate_epoch()).unwrap();
+    assert_eq!(bob.latest_epoch(), 1);
+
+    // Alice pins Bob at seq 1 and Carol at seq 0.
+    block_on(alice.resolve_roster(&[A, B, C])).unwrap();
+    assert_eq!(alice.peer_pin(B).unwrap().seq, 1);
+
+    // Bob purges and restarts monotonically at N + 1 = 2.
+    block_on(bob.purge_account()).unwrap();
+    net.register_chat_device(B, tpub(2));
+    let mut bob_restarted = block_on(Labyrinth::initialize_at(
+        B,
+        2,
+        Box::new(signer(2)),
+        backends(&net, &clock, B),
+    ))
+    .unwrap();
+    assert_eq!(bob_restarted.latest_epoch(), 2);
+
+    assert_eq!(
+        block_on(alice.resolve_roster(&[A, B, C])).unwrap_err(),
+        Error::EpochRollback {
+            pinned: 1,
+            offered: 2,
+        }
+    );
+    let r = block_on(alice.resolve_roster_report(&[A, B, C])).unwrap();
+    assert_eq!(
+        r.roster.iter().map(|(d, _)| d.as_str()).collect::<Vec<_>>(),
+        [C, A]
+    );
+    assert_eq!(r.excluded.len(), 1);
+    assert_eq!(r.excluded[0].did, B);
+    assert_eq!(
+        r.excluded[0].error,
+        Error::EpochRollback {
+            pinned: 1,
+            offered: 2,
+        }
+    );
+
+    // Bob rotates further to N + k = 4 on the restarted chain (2 -> 3 -> 4).
+    block_on(bob_restarted.rotate_epoch()).unwrap();
+    block_on(bob_restarted.rotate_epoch()).unwrap();
+    assert_eq!(bob_restarted.latest_epoch(), 4);
+
+    assert_eq!(
+        block_on(alice.resolve_roster(&[A, B, C])).unwrap_err(),
+        Error::EpochRollback {
+            pinned: 1,
+            offered: 4,
+        }
+    );
+    let r = block_on(alice.resolve_roster_report(&[A, B, C])).unwrap();
+    assert_eq!(
+        r.roster.iter().map(|(d, _)| d.as_str()).collect::<Vec<_>>(),
+        [C, A]
+    );
+    assert_eq!(r.excluded.len(), 1);
+    assert_eq!(r.excluded[0].did, B);
+    assert_eq!(
+        r.excluded[0].error,
+        Error::EpochRollback {
+            pinned: 1,
+            offered: 4,
+        }
+    );
+
+    // Now simulate a second monotonic restart at seq = 6 with pre-reset epochs
+    // (< 6) purged from the directory and rotated to 7: the backward walk must
+    // stop at restarted genesis 6 without querying purged epochs 2..=5.
+    block_on(bob_restarted.purge_account()).unwrap();
+    net.register_chat_device(B, tpub(2));
+    let mut bob_restarted_2 = block_on(Labyrinth::initialize_at(
+        B,
+        6,
+        Box::new(signer(2)),
+        backends(&net, &clock, B),
+    ))
+    .unwrap();
+    block_on(bob_restarted_2.rotate_epoch()).unwrap();
+    assert_eq!(bob_restarted_2.latest_epoch(), 7);
+
+    let saved = alice.export_state().unwrap();
+    let mut b = backends(&net, &clock, A);
+    b.directory = Box::new(PurgedBelow {
+        inner: net.directory(),
+        min_seq: 6,
+    });
+    let mut alice_reloaded =
+        block_on(Labyrinth::from_state(&saved, A, Box::new(signer(1)), b)).unwrap();
+
+    let r = block_on(alice_reloaded.resolve_roster_report(&[A, B, C])).unwrap();
+    assert_eq!(
+        r.roster.iter().map(|(d, _)| d.as_str()).collect::<Vec<_>>(),
+        [C, A]
+    );
+    assert_eq!(r.excluded.len(), 1);
+    assert_eq!(r.excluded[0].did, B);
+    assert_eq!(
+        r.excluded[0].error,
+        Error::EpochRollback {
+            pinned: 1,
+            offered: 7,
+        }
+    );
+}
+
+/// Directory wrapper that fails `epoch(B, fail_seq)` with a chosen operational
+/// error while delegating all other calls to `MemoryDirectory`.
+struct FailEpoch {
+    inner: MemoryDirectory,
+    fail_seq: u64,
+    error: Error,
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl labyrinth::store::MailboxDirectory for FailEpoch {
+    async fn latest(
+        &self,
+        did: &str,
+    ) -> labyrinth::Result<Option<labyrinth::mailbox::EpochPublic>> {
+        self.inner.latest(did).await
+    }
+
+    async fn epoch(
+        &self,
+        did: &str,
+        seq: u64,
+    ) -> labyrinth::Result<Option<labyrinth::mailbox::EpochPublic>> {
+        if did == B && seq == self.fail_seq {
+            return Err(self.error.clone());
+        }
+        self.inner.epoch(did, seq).await
+    }
+
+    async fn device_transport_keys(
+        &self,
+        did: &str,
+    ) -> labyrinth::Result<Vec<labyrinth::store::ChatDeviceKey>> {
+        self.inner.device_transport_keys(did).await
+    }
+}
+
+#[test]
+fn operational_intermediate_epoch_errors_on_unbroken_chain_abort_roster() {
+    for expected in [
+        Error::NotFound("intermediate peer epoch"),
+        Error::Malformed("corrupted intermediate epoch"),
+    ] {
+        let (net, clock) = (MemoryBackend::new(), TestClock::default());
+        let mut alice = init(&net, &clock, A, 1);
+        let mut bob = init(&net, &clock, B, 2);
+        block_on(alice.resolve_roster(&[A, B])).unwrap();
+        assert_eq!(alice.peer_pin(B).unwrap().seq, 0);
+
+        // Bob advances along an unbroken chain 0 -> 1 -> 2.
+        block_on(bob.rotate_epoch()).unwrap();
+        block_on(bob.rotate_epoch()).unwrap();
+        assert_eq!(bob.latest_epoch(), 2);
+
+        let saved = alice.export_state().unwrap();
+        let mut b = backends(&net, &clock, A);
+        b.directory = Box::new(FailEpoch {
+            inner: net.directory(),
+            fail_seq: 1,
+            error: expected.clone(),
+        });
+        let mut alice_reloaded =
+            block_on(Labyrinth::from_state(&saved, A, Box::new(signer(1)), b)).unwrap();
+
+        assert_eq!(
+            block_on(alice_reloaded.resolve_roster_report(&[A, B])).unwrap_err(),
+            expected
+        );
+    }
+}
+
+/// Directory wrapper that serves `B`'s epochs at `seq >= 1` (and `latest(B)`)
+/// from `override_dir` while leaving `B`'s epoch 0 and transport keys on
+/// `inner`. Used to test non-genesis first-link failures without an
+/// established restart.
+struct OverrideNonGenesisEpochs {
+    inner: MemoryDirectory,
+    override_dir: MemoryDirectory,
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl labyrinth::store::MailboxDirectory for OverrideNonGenesisEpochs {
+    async fn latest(
+        &self,
+        did: &str,
+    ) -> labyrinth::Result<Option<labyrinth::mailbox::EpochPublic>> {
+        if did == B {
+            self.override_dir.latest(did).await
+        } else {
+            self.inner.latest(did).await
+        }
+    }
+
+    async fn epoch(
+        &self,
+        did: &str,
+        seq: u64,
+    ) -> labyrinth::Result<Option<labyrinth::mailbox::EpochPublic>> {
+        if did == B && seq >= 1 {
+            self.override_dir.epoch(did, seq).await
+        } else {
+            self.inner.epoch(did, seq).await
+        }
+    }
+
+    async fn device_transport_keys(
+        &self,
+        did: &str,
+    ) -> labyrinth::Result<Vec<labyrinth::store::ChatDeviceKey>> {
+        self.inner.device_transport_keys(did).await
+    }
+}
+
+#[test]
+fn first_link_failure_without_established_restart_preserves_malformed_error() {
+    let (net, clock) = (MemoryBackend::new(), TestClock::default());
+    let mut alice = init(&net, &clock, A, 1);
+    let _bob = init(&net, &clock, B, 2);
+    let _carol = init(&net, &clock, C, 3);
+    block_on(alice.resolve_roster(&[A, B, C])).unwrap();
+    let pinned_bob = alice.peer_pin(B).unwrap().clone();
+    assert_eq!(pinned_bob.seq, 0);
+
+    // Mint a separate chain for B signed by the same current chat device so
+    // epochs 1 and 2 are valid, attested, non-genesis epochs whose first link
+    // does not match Alice's pinned epoch 0 head.
+    let (other_net, other_clock) = (MemoryBackend::new(), TestClock::default());
+    let mut bob_other = init(&other_net, &other_clock, B, 2);
+    block_on(bob_other.rotate_epoch()).unwrap();
+    assert_eq!(bob_other.latest_epoch(), 1);
+
+    let saved = alice.export_state().unwrap();
+    let mut b = backends(&net, &clock, A);
+    b.directory = Box::new(OverrideNonGenesisEpochs {
+        inner: net.directory(),
+        override_dir: other_net.directory(),
+    });
+    let mut alice_reloaded =
+        block_on(Labyrinth::from_state(&saved, A, Box::new(signer(1)), b)).unwrap();
+
+    // Direct-next-epoch case (epoch.seq == pin.seq + 1): must preserve
+    // Error::Malformed("epoch chain broken") and abort resolve_roster_report
+    // instead of excluding B with Error::EpochRollback.
+    assert_eq!(
+        block_on(alice_reloaded.resolve_roster(&[A, B, C])).unwrap_err(),
+        Error::Malformed("epoch chain broken")
+    );
+    assert_eq!(
+        block_on(alice_reloaded.resolve_roster_report(&[A, B, C])).unwrap_err(),
+        Error::Malformed("epoch chain broken")
+    );
+    assert_eq!(alice_reloaded.peer_pin(B), Some(&pinned_bob));
+
+    // Intermediate-epoch case (epoch.seq == pin.seq + 2, failing at pin.seq + 1):
+    // must likewise preserve Error::Malformed("epoch chain broken") and abort
+    // resolve_roster_report instead of excluding B with Error::EpochRollback.
+    block_on(bob_other.rotate_epoch()).unwrap();
+    assert_eq!(bob_other.latest_epoch(), 2);
+
+    assert_eq!(
+        block_on(alice_reloaded.resolve_roster(&[A, B, C])).unwrap_err(),
+        Error::Malformed("epoch chain broken")
+    );
+    assert_eq!(
+        block_on(alice_reloaded.resolve_roster_report(&[A, B, C])).unwrap_err(),
+        Error::Malformed("epoch chain broken")
+    );
+    assert_eq!(alice_reloaded.peer_pin(B), Some(&pinned_bob));
 }

@@ -542,3 +542,147 @@ fn recent_mailbox_keys_stop_at_a_restarted_genesis() {
         assert_eq!(window.iter().map(|p| p.0).collect::<Vec<_>>(), vec![2, 1]);
     });
 }
+
+#[test]
+fn monotonic_restart_with_composite_directory_excludes_only_reset_peer_and_repins() {
+    const CAROL: &str = "did:plc:carol-peer";
+    block_on(async {
+        let net = MemoryBackend::new();
+        let clock = TestClock::default();
+
+        net.register_chat_device(ALICE, signer(1).transport_public_key());
+        net.register_chat_device(BOB, signer(9).transport_public_key());
+        net.register_chat_device(CAROL, signer(10).transport_public_key());
+
+        // 1. Alice builds [0, 1], Carol initializes at 0, and Bob pins both.
+        let mut alice = Labyrinth::initialize(
+            ALICE,
+            Box::new(signer(1)),
+            backends_for(&net, ALICE, &clock, None),
+        )
+        .await
+        .expect("alice initial genesis");
+        alice.rotate_epoch().await.expect("alice rotate 0 -> 1");
+        assert_eq!(alice.latest_epoch(), 1);
+
+        let _carol = Labyrinth::initialize(
+            CAROL,
+            Box::new(signer(10)),
+            backends_for(&net, CAROL, &clock, None),
+        )
+        .await
+        .expect("carol genesis");
+
+        let mut bob = Labyrinth::initialize(
+            BOB,
+            Box::new(signer(9)),
+            backends_for(&net, BOB, &clock, None),
+        )
+        .await
+        .expect("bob genesis");
+
+        let initial = bob
+            .resolve_roster_report(&[BOB, ALICE, CAROL])
+            .await
+            .expect("initial group roster");
+        assert!(initial.excluded.is_empty());
+        assert_eq!(bob.peer_pin(ALICE).unwrap().seq, 1);
+
+        // 2. Alice purges monotonically (restartEpochNumber = 2) and starts fresh at N + 1 = 2.
+        let restart_epoch = net.purge_ds_heads_monotonic(ALICE);
+        assert_eq!(restart_epoch, 2);
+        net.clear_mailbox_for_start_fresh_test(ALICE);
+        let (mut fresh_alice, unfinished) = Labyrinth::initialize_at_with_report(
+            ALICE,
+            restart_epoch,
+            Box::new(signer(1)),
+            backends_for(&net, ALICE, &clock, None),
+        )
+        .await
+        .expect("alice restarted genesis at 2");
+        assert!(unfinished.is_none());
+
+        // Strict resolve_roster fails closed; resolve_roster_report excludes only Alice.
+        assert_eq!(
+            bob.resolve_roster(&[BOB, ALICE, CAROL]).await.unwrap_err(),
+            Error::EpochRollback {
+                pinned: 1,
+                offered: 2,
+            }
+        );
+        let report_at_2 = bob
+            .resolve_roster_report(&[BOB, ALICE, CAROL])
+            .await
+            .expect("group roster excludes only reset peer at N + 1");
+        assert_eq!(
+            report_at_2
+                .roster
+                .iter()
+                .map(|(d, _)| d.as_str())
+                .collect::<Vec<_>>(),
+            vec![CAROL, BOB]
+        );
+        assert_eq!(report_at_2.excluded.len(), 1);
+        assert_eq!(report_at_2.excluded[0].did, ALICE);
+        assert_eq!(
+            report_at_2.excluded[0].error,
+            Error::EpochRollback {
+                pinned: 1,
+                offered: 2,
+            }
+        );
+
+        // 3. Alice rotates further on the restarted chain (2 -> 3 -> 4) while DS
+        //    has purged pre-reset epochs 0 and 1. CompositeDirectory's epoch_chain
+        //    starts at genesis 2 > pin.seq (1), so Bob still gets EpochRollback.
+        fresh_alice.rotate_epoch().await.expect("rotate 2 -> 3");
+        fresh_alice.rotate_epoch().await.expect("rotate 3 -> 4");
+        assert_eq!(fresh_alice.latest_epoch(), 4);
+
+        let report_at_4 = bob
+            .resolve_roster_report(&[BOB, ALICE, CAROL])
+            .await
+            .expect("group roster excludes only reset peer at N + k");
+        assert_eq!(
+            report_at_4
+                .roster
+                .iter()
+                .map(|(d, _)| d.as_str())
+                .collect::<Vec<_>>(),
+            vec![CAROL, BOB]
+        );
+        assert_eq!(report_at_4.excluded.len(), 1);
+        assert_eq!(report_at_4.excluded[0].did, ALICE);
+        assert_eq!(
+            report_at_4.excluded[0].error,
+            Error::EpochRollback {
+                pinned: 1,
+                offered: 4,
+            }
+        );
+
+        // 4. Bob can propose_repin and repin_peer onto Alice's restarted chain
+        //    while its genesis and latest epochs are attested by current device 1.
+        let proposal = bob
+            .propose_repin(ALICE)
+            .await
+            .expect("propose_repin succeeds on restarted chain");
+        assert_eq!(proposal.pinned_seq, Some(1));
+        assert_eq!(proposal.offered_seq, 4);
+        assert_eq!(
+            proposal.offered_head,
+            fresh_alice.latest_public().unwrap().head
+        );
+
+        bob.repin_peer(ALICE, &proposal.offered_head)
+            .await
+            .expect("repin_peer succeeds on restarted chain");
+
+        let recovered = bob
+            .resolve_roster_report(&[BOB, ALICE, CAROL])
+            .await
+            .expect("group roster succeeds after repin");
+        assert!(recovered.excluded.is_empty());
+        assert_eq!(recovered.roster.len(), 3);
+    });
+}
