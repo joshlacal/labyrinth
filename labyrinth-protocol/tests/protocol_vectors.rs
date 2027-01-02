@@ -363,3 +363,174 @@ fn es256_comb_verifier_matches_reference_and_survives_cache_eviction() {
         );
     }
 }
+
+#[test]
+fn witness_epoch_signing_bytes_compatibility_fixture() {
+    use labyrinth_protocol::{WITNESS_EPOCH_DOMAIN_V1, witness_epoch_signing_bytes};
+    use sha2::{Digest as _, Sha256};
+
+    assert_eq!(
+        WITNESS_EPOCH_DOMAIN_V1,
+        b"CATBIRD-LABYRINTH-WITNESS-EPOCH-V1\0"
+    );
+
+    let witness_did = "did:web:witness.catbird.blue";
+    let account_did = "did:plc:ewvi7nxzyoun6zhxrhs64oiz";
+    let witness_sk = ed25519_dalek::SigningKey::from_bytes(&[0x42u8; 32]);
+
+    let cases = [
+        (
+            "genesis",
+            EpochPublicHeader {
+                seq: 0,
+                auth_pubkey: [0x11u8; 32],
+                encryption_pubkey: vec![0x22u8; HAWK_ENC_PUBKEY_LEN],
+                signing_pubkey: [0x33u8; 32],
+                members_hash: [0x44u8; 32],
+                prev_head: None,
+                head: [0x66u8; 32],
+                self_sig: [0x77u8; 64],
+                prev_sig: None,
+                attestation_pubkey: [0x99u8; 32],
+                attestation_sig: [0xaau8; 64],
+            },
+            1625usize,
+            "936abe67626a68b70aa87394d856a5d3cc3d17efb0bf805b85473fae5a8cc50a",
+        ),
+        (
+            "chained",
+            EpochPublicHeader {
+                seq: 7,
+                auth_pubkey: [0x11u8; 32],
+                encryption_pubkey: vec![0x22u8; HAWK_ENC_PUBKEY_LEN],
+                signing_pubkey: [0x33u8; 32],
+                members_hash: [0x44u8; 32],
+                prev_head: Some([0x55u8; 32]),
+                head: [0x66u8; 32],
+                self_sig: [0x77u8; 64],
+                prev_sig: Some([0x88u8; 64]),
+                attestation_pubkey: [0x99u8; 32],
+                attestation_sig: [0xaau8; 64],
+            },
+            1721usize,
+            "d6a8a2f6a53103192200b81b6c25b72f105bb6d34ce994854bbd5158ed68fc33",
+        ),
+    ];
+
+    for (label, header, expected_len, expected_sha256_hex) in cases {
+        let actual = witness_epoch_signing_bytes(witness_did, account_did, &header);
+
+        // Byte-for-byte reference construction matching pre-consolidation
+        // `catbird-mls::labyrinth::decoupled` and `labyrinth-witness`.
+        let canonical = header.canonical_bytes();
+        let mut expected = Vec::new();
+        expected.extend_from_slice(b"CATBIRD-LABYRINTH-WITNESS-EPOCH-V1\0");
+        expected.extend_from_slice(&(witness_did.len() as u32).to_be_bytes());
+        expected.extend_from_slice(witness_did.as_bytes());
+        expected.extend_from_slice(&(account_did.len() as u32).to_be_bytes());
+        expected.extend_from_slice(account_did.as_bytes());
+        expected.extend_from_slice(&(canonical.len() as u32).to_be_bytes());
+        expected.extend_from_slice(&canonical);
+
+        assert_eq!(actual, expected, "{label} transcript bytes drifted");
+        assert_eq!(
+            actual.len(),
+            expected_len,
+            "{label} transcript length drifted"
+        );
+
+        let digest_hex = hex::encode(Sha256::digest(&actual));
+        assert_eq!(
+            digest_hex, expected_sha256_hex,
+            "{label} transcript sha256 drifted"
+        );
+
+        let sig = witness_sk.sign(&actual);
+        witness_sk
+            .verifying_key()
+            .verify_strict(&expected, &sig)
+            .expect("witness Ed25519 signature must verify over legacy bytes");
+    }
+}
+
+#[test]
+fn witness_custodian_signing_bytes_compatibility_fixture() {
+    use labyrinth_protocol::{
+        RecoveryCustodianBinding, WITNESS_CUSTODIAN_DOMAIN_V1, witness_custodian_signing_bytes,
+    };
+    use sha2::{Digest as _, Sha256};
+
+    assert_eq!(
+        WITNESS_CUSTODIAN_DOMAIN_V1,
+        b"CATBIRD-LABYRINTH-WITNESS-CUSTODIAN-V1\0"
+    );
+
+    let witness_did = "did:web:witness.catbird.blue";
+    let witness_sk = ed25519_dalek::SigningKey::from_bytes(&[0x43u8; 32]);
+
+    let cases = [
+        (
+            "initial",
+            RecoveryCustodianBinding {
+                account_did: "did:plc:ewvi7nxzyoun6zhxrhs64oiz".to_string(),
+                custodian_did: "did:web:recovery.catbird.blue".to_string(),
+                share_generation: 1,
+                prev_custodian_did: None,
+                epoch_number: 0,
+                signer_device_id: "device-alpha".to_string(),
+                signature: vec![0x33u8; 64],
+            },
+            284usize,
+            "8ca8ee80d23f3b794faaeb2664daf438d0d0c0032dd9889897abac7e6d80bda0",
+        ),
+        (
+            "rotated",
+            RecoveryCustodianBinding {
+                account_did: "did:plc:ewvi7nxzyoun6zhxrhs64oiz".to_string(),
+                custodian_did: "did:web:recovery-v2.catbird.blue".to_string(),
+                share_generation: 2,
+                prev_custodian_did: Some("did:web:recovery.catbird.blue".to_string()),
+                epoch_number: 4,
+                signer_device_id: "device-beta".to_string(),
+                signature: vec![0x44u8; 64],
+            },
+            319usize,
+            "64a49475bc7adf5be2e77703e8b1587c22aa68e84d39bd3c2ade05723bf0e475",
+        ),
+    ];
+
+    for (label, binding, expected_len, expected_sha256_hex) in cases {
+        let actual = witness_custodian_signing_bytes(witness_did, &binding);
+
+        // Byte-for-byte reference construction matching pre-consolidation
+        // `catbird-mls::labyrinth::recovery_shares` and `labyrinth-witness`.
+        let canonical = binding.canonical_signable_bytes();
+        let mut expected = Vec::new();
+        expected.extend_from_slice(b"CATBIRD-LABYRINTH-WITNESS-CUSTODIAN-V1\0");
+        expected.extend_from_slice(&(witness_did.len() as u32).to_be_bytes());
+        expected.extend_from_slice(witness_did.as_bytes());
+        expected.extend_from_slice(&(canonical.len() as u32).to_be_bytes());
+        expected.extend_from_slice(&canonical);
+        expected.extend_from_slice(&(binding.signature.len() as u32).to_be_bytes());
+        expected.extend_from_slice(&binding.signature);
+
+        assert_eq!(actual, expected, "{label} transcript bytes drifted");
+        assert_eq!(
+            actual.len(),
+            expected_len,
+            "{label} transcript length drifted"
+        );
+
+        let digest_hex = hex::encode(Sha256::digest(&actual));
+        assert_eq!(
+            digest_hex, expected_sha256_hex,
+            "{label} transcript sha256 drifted"
+        );
+
+        let sig = witness_sk.sign(&actual);
+        witness_sk
+            .verifying_key()
+            .verify_strict(&expected, &sig)
+            .expect("witness Ed25519 signature must verify over legacy bytes");
+    }
+}

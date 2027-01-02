@@ -25,7 +25,10 @@ pub use leaf_extension::*;
 pub use limits::*;
 pub use receipt::*;
 pub use recovery_transit::*;
-pub use transcripts::fmt_u64_stack;
+pub use transcripts::{
+    WITNESS_CUSTODIAN_DOMAIN_V1, WITNESS_EPOCH_DOMAIN_V1, fmt_u64_stack,
+    witness_custodian_signing_bytes, witness_epoch_signing_bytes,
+};
 pub use xeddsa::XeddsaKeyPair;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
