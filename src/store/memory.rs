@@ -926,11 +926,28 @@ impl MailboxStore for MemoryMailbox {
     ) -> Result<String> {
         verify_attachment_ciphertext(ciphertext, meta)?;
         let mut s = self.backend.lock();
+        if s.mailboxes
+            .get(&self.did)
+            .is_some_and(|m| m.attachments.contains_key(rkey))
+        {
+            return Err(Error::Conflict);
+        }
         let cid = s.store_blob(&self.did, ciphertext);
         let manifest = AttachmentManifest::from_meta(&cid, meta, created_at.to_owned());
         let m = s.mailboxes.entry(self.did.clone()).or_default();
         m.attachments.insert(rkey.to_owned(), manifest);
         Ok(cid)
+    }
+
+    async fn get_owner_attachment_manifest(
+        &self,
+        rkey: &str,
+    ) -> Result<Option<AttachmentManifest>> {
+        let s = self.backend.lock();
+        Ok(s.mailboxes
+            .get(&self.did)
+            .and_then(|m| m.attachments.get(rkey))
+            .cloned())
     }
 
     async fn get_owner_attachment_verified(&self, rkey: &str) -> Result<Vec<u8>> {

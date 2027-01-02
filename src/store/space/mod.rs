@@ -2058,6 +2058,13 @@ impl MailboxStore for SpaceMailboxStore {
         Ok(cid)
     }
 
+    async fn get_owner_attachment_manifest(
+        &self,
+        rkey: &str,
+    ) -> Result<Option<AttachmentManifest>> {
+        self.get(nsid::ATTACHMENT_MANIFEST, rkey).await
+    }
+
     async fn get_owner_attachment_verified(&self, rkey: &str) -> Result<Vec<u8>> {
         let manifest: AttachmentManifest = self
             .get(nsid::ATTACHMENT_MANIFEST, rkey)

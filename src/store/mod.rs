@@ -572,6 +572,22 @@ pub trait MailboxStore: MaybeSend + MaybeSync {
         Err(Error::NotSupported("uploadAndCommitOwnerAttachment"))
     }
 
+    /// Read an `attachmentManifest` record from the personal mailbox Space (`Gate 5`).
+    ///
+    /// Forwarding adapters should override this alongside
+    /// [`Self::upload_and_commit_owner_attachment`] and
+    /// [`Self::get_owner_attachment_verified`] so leave retries can skip
+    /// already-archived attachments via manifest metadata without downloading
+    /// the stored ciphertext. If left unimplemented (`Error::NotSupported`),
+    /// `rearchive_before_leave` falls back to [`Self::get_owner_attachment_verified`].
+    async fn get_owner_attachment_manifest(
+        &self,
+        rkey: &str,
+    ) -> Result<Option<AttachmentManifest>> {
+        let _ = rkey;
+        Err(Error::NotSupported("getOwnerAttachmentManifest"))
+    }
+
     /// Fetch and SHA-256-verify a re-archived encrypted attachment from the
     /// personal mailbox Space (`Gate 5`).
     async fn get_owner_attachment_verified(&self, rkey: &str) -> Result<Vec<u8>> {
@@ -957,6 +973,26 @@ pub trait ThreadStore: MaybeSend + MaybeSync {
     ) -> Result<Vec<(String, AttachmentManifest)>> {
         let _ = thread_id;
         Ok(Vec::new())
+    }
+
+    /// List `attachmentManifest` records across all writers in `thread_id`
+    /// (`(author_did, rkey, manifest)`).
+    ///
+    /// The default implementation delegates to
+    /// [`Self::list_own_attachment_manifests`] for backward compatibility;
+    /// forwarding adapters and multi-writer stores should override this to
+    /// expose peer-authored attachment manifests.
+    async fn list_attachment_manifests(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<(String, String, AttachmentManifest)>> {
+        let author = self.author().to_owned();
+        Ok(self
+            .list_own_attachment_manifests(thread_id)
+            .await?
+            .into_iter()
+            .map(|(rkey, manifest)| (author.clone(), rkey, manifest))
+            .collect())
     }
 
     /// Account cleanup: purge the erasable records this caller authored in

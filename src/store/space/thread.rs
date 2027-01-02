@@ -2016,6 +2016,24 @@ impl ThreadStore for SpaceThreadStore {
             .await
     }
 
+    async fn list_attachment_manifests(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<(String, String, AttachmentManifest)>> {
+        let space = self.space_for(thread_id)?;
+        let repos = self.list_repos(&space).await?;
+        let mut out = Vec::new();
+        for author_did in repos {
+            let manifests: Vec<(String, AttachmentManifest)> = self
+                .list_repo(&space, &author_did, nsid::ATTACHMENT_MANIFEST)
+                .await?;
+            for (rkey, manifest) in manifests {
+                out.push((author_did.clone(), rkey, manifest));
+            }
+        }
+        Ok(out)
+    }
+
     /// Account cleanup: deletes this account's ciphertext and key material.
     /// Immutable `authorRedaction` records survive. Leaving a conversation
     /// never calls this: remaining members may hold no other copy.

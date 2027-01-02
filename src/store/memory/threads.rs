@@ -476,6 +476,21 @@ impl ThreadStore for MemoryThreads {
         })
     }
 
+    async fn list_attachment_manifests(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<(String, String, AttachmentManifest)>> {
+        self.space(thread_id, |t| {
+            let mut out = Vec::new();
+            for (author_did, repo) in &t.repos {
+                for (rkey, manifest) in &repo.attachments {
+                    out.push((author_did.clone(), rkey.clone(), manifest.clone()));
+                }
+            }
+            Ok(out)
+        })
+    }
+
     async fn clear_records(&self, thread_id: &str) -> Result<()> {
         let mut s = self.backend.lock();
         if let Some(t) = s.threads.get_mut(thread_id) {
