@@ -10,7 +10,8 @@ use std::io::{BufRead as _, BufReader, ErrorKind, Write as _};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use aes_gcm::{
@@ -592,13 +593,28 @@ impl RecoveryCrypto {
     }
 }
 
-/// Append-only HMAC-authenticated external tombstone journal replayed on startup
-/// so deleted shares never resurrect even if SQLite is restored from backup.
-struct TombstoneJournal {
-    file: File,
-    mac_key: Zeroizing<[u8; 32]>,
+/// In-memory tombstone lookup index, guarded separately from disk I/O so
+/// `fsync` in `record_and_fsync` never blocks tombstone reads.
+struct TombstoneIndex {
     entries: HashMap<(String, [u8; 16]), String>,
     counts_by_did: HashMap<String, usize>,
+}
+
+/// Append-only tombstone file writer and HMAC key, serialized independently of
+/// the in-memory index.
+struct TombstoneWriter {
+    file: File,
+    mac_key: Zeroizing<[u8; 32]>,
+}
+
+/// Append-only HMAC-authenticated external tombstone journal replayed on startup
+/// so deleted shares never resurrect even if SQLite is restored from backup.
+///
+/// Lock order: `writer` before `index` (and SQLite before `index`). `index` is
+/// never held across disk I/O.
+struct TombstoneJournal {
+    index: RwLock<TombstoneIndex>,
+    writer: Mutex<TombstoneWriter>,
 }
 
 impl TombstoneJournal {
@@ -698,37 +714,53 @@ impl TombstoneJournal {
             }
         }
         Ok(Self {
-            file,
-            mac_key,
-            entries,
-            counts_by_did,
+            index: RwLock::new(TombstoneIndex {
+                entries,
+                counts_by_did,
+            }),
+            writer: Mutex::new(TombstoneWriter { file, mac_key }),
         })
     }
 
-    fn get(&self, did: &str, vid: &[u8; 16]) -> Option<&str> {
-        self.entries
-            .get(&(did.to_owned(), *vid))
-            .map(String::as_str)
+    fn get(&self, did: &str, vid: &[u8; 16]) -> Result<Option<String>> {
+        let index = self.index.read().map_err(|_| RecoveryError::internal())?;
+        Ok(index.entries.get(&(did.to_owned(), *vid)).cloned())
     }
 
-    fn contains(&self, did: &str, vid: &[u8; 16]) -> bool {
-        self.entries.contains_key(&(did.to_owned(), *vid))
+    fn contains(&self, did: &str, vid: &[u8; 16]) -> Result<bool> {
+        let index = self.index.read().map_err(|_| RecoveryError::internal())?;
+        Ok(index.entries.contains_key(&(did.to_owned(), *vid)))
     }
 
-    fn count_for_did(&self, did: &str) -> usize {
-        self.counts_by_did.get(did).copied().unwrap_or(0)
+    fn count_for_did(&self, did: &str) -> Result<usize> {
+        let index = self.index.read().map_err(|_| RecoveryError::internal())?;
+        Ok(index.counts_by_did.get(did).copied().unwrap_or(0))
     }
 
-    fn total_count(&self) -> usize {
-        self.entries.len()
+    fn total_count(&self) -> Result<usize> {
+        let index = self.index.read().map_err(|_| RecoveryError::internal())?;
+        Ok(index.entries.len())
     }
 
     /// Append and `fsync` the tombstone BEFORE wiping SQLite ciphertext.
     /// Returns the recorded `deleted_at` timestamp (existing if already tombstoned).
-    fn record_and_fsync(&mut self, did: &str, vid: &[u8; 16], deleted_at: &str) -> Result<String> {
+    ///
+    /// Performs file I/O while holding only `writer` (never `index`), so
+    /// concurrent tombstone reads and SQLite writes are never stalled by `fsync`.
+    fn record_and_fsync(&self, did: &str, vid: &[u8; 16], deleted_at: &str) -> Result<String> {
         let key = (did.to_owned(), *vid);
-        if let Some(existing) = self.entries.get(&key) {
-            return Ok(existing.clone());
+        {
+            let index = self.index.read().map_err(|_| RecoveryError::internal())?;
+            if let Some(existing) = index.entries.get(&key) {
+                return Ok(existing.clone());
+            }
+        }
+        let mut writer = self.writer.lock().map_err(|_| RecoveryError::internal())?;
+        {
+            let index = self.index.read().map_err(|_| RecoveryError::internal())?;
+            if let Some(existing) = index.entries.get(&key) {
+                return Ok(existing.clone());
+            }
         }
         let body = format!(
             "del|{}|{}|{}",
@@ -736,13 +768,18 @@ impl TombstoneJournal {
             hex::encode(vid),
             deleted_at
         );
-        let mac = Self::compute_mac(&self.mac_key, &body);
+        let mac = Self::compute_mac(&writer.mac_key, &body);
         // One write per line, so a copy taken while the service runs does not
         // catch half of an entry.
-        self.file.write_all(format!("{body}|{mac}\n").as_bytes())?;
-        self.file.sync_all()?;
-        self.entries.insert(key, deleted_at.to_owned());
-        *self.counts_by_did.entry(did.to_owned()).or_insert(0) += 1;
+        writer
+            .file
+            .write_all(format!("{body}|{mac}\n").as_bytes())?;
+        writer.file.sync_all()?;
+        let mut index = self.index.write().map_err(|_| RecoveryError::internal())?;
+        if let Entry::Vacant(slot) = index.entries.entry(key) {
+            slot.insert(deleted_at.to_owned());
+            *index.counts_by_did.entry(did.to_owned()).or_insert(0) += 1;
+        }
         Ok(deleted_at.to_owned())
     }
 }
@@ -1143,7 +1180,8 @@ pub struct RecoveryState {
     kem_secret: X25519StaticSecret,
     service_endpoint: Mutex<String>,
     crypto: RecoveryCrypto,
-    tombstones: Mutex<TombstoneJournal>,
+    tombstones: TombstoneJournal,
+    live_share_count: AtomicUsize,
     max_tombstones_per_did: usize,
     max_tombstones_total: usize,
     db: DbPool<RecoveryError>,
@@ -1186,6 +1224,7 @@ impl RecoveryState {
         }
         let journal = TombstoneJournal::open(&tombstone_path, crypto.journal_key())?;
 
+        let mut initial_live_shares: usize = 0;
         let db = DbPool::open(db_path.as_deref(), |conn| {
             let legacy_table_exists: bool = conn.query_row(
                 "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'recovery_config')",
@@ -1250,17 +1289,23 @@ impl RecoveryState {
 
             // Replay every external tombstone onto SQLite in a single transaction BEFORE serving
             // any route.
-            if !journal.entries.is_empty() {
-                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                {
-                    let mut stmt = tx.prepare_cached(
-                        "DELETE FROM recovery_shares WHERE did = ?1 AND vdevice_id = ?2",
-                    )?;
-                    for (did, vid) in journal.entries.keys() {
-                        stmt.execute(params![did, vid.as_slice()])?;
+            {
+                let index = journal
+                    .index
+                    .read()
+                    .map_err(|_| RecoveryError::internal())?;
+                if !index.entries.is_empty() {
+                    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    {
+                        let mut stmt = tx.prepare_cached(
+                            "DELETE FROM recovery_shares WHERE did = ?1 AND vdevice_id = ?2",
+                        )?;
+                        for (did, vid) in index.entries.keys() {
+                            stmt.execute(params![did, vid.as_slice()])?;
+                        }
                     }
+                    tx.commit()?;
                 }
-                tx.commit()?;
             }
 
             // Fail startup if SQLite contains shares encrypted under a different KEK key_id.
@@ -1276,6 +1321,12 @@ impl RecoveryState {
                     "database contains shares encrypted with mismatched kek_key_id '{other_id}'"
                 )));
             }
+
+            let live_count: i64 =
+                conn.query_row("SELECT COUNT(*) FROM recovery_shares", [], |row| row.get(0))?;
+            initial_live_shares = usize::try_from(live_count).map_err(|_| {
+                RecoveryError::Config("invalid negative recovery_shares count".into())
+            })?;
 
             Ok(())
         })?;
@@ -1297,7 +1348,8 @@ impl RecoveryState {
             kem_secret,
             service_endpoint: Mutex::new(resolved_endpoint),
             crypto,
-            tombstones: Mutex::new(journal),
+            tombstones: journal,
+            live_share_count: AtomicUsize::new(initial_live_shares),
             max_tombstones_per_did,
             max_tombstones_total,
             db,
@@ -1663,13 +1715,13 @@ fn check_tombstone_quota(
     max_per_did: usize,
     max_total: usize,
 ) -> Result<()> {
-    if tombstones.count_for_did(did).saturating_add(live_for_did) >= max_per_did {
+    if tombstones.count_for_did(did)?.saturating_add(live_for_did) >= max_per_did {
         return Err(RecoveryError::quota_exceeded(
             "RecoveryTombstoneLimitReached",
             "maximum deleted recovery shares per account reached",
         ));
     }
-    if tombstones.total_count().saturating_add(live_total) >= max_total {
+    if tombstones.total_count()?.saturating_add(live_total) >= max_total {
         return Err(RecoveryError::quota_exceeded(
             "RecoveryTombstoneLimitReached",
             "custodian tombstone capacity reached",
@@ -1679,11 +1731,7 @@ fn check_tombstone_quota(
 }
 
 fn refuse_tombstoned(state: &RecoveryState, did: &str, vid: &[u8; 16]) -> Result<()> {
-    let tombstones = state
-        .tombstones
-        .lock()
-        .map_err(|_| RecoveryError::internal())?;
-    if tombstones.contains(did, vid) {
+    if state.tombstones.contains(did, vid)? {
         return Err(RecoveryError::conflict(
             "RecoveryShareConflict",
             "recovery share was deleted",
@@ -1764,22 +1812,15 @@ fn store_share_with_conn(
             "maximum live recovery shares per account reached",
         ));
     }
-    let total_live: i64 =
-        tx.query_row("SELECT COUNT(*) FROM recovery_shares", [], |row| row.get(0))?;
-    {
-        let tombstones = state
-            .tombstones
-            .lock()
-            .map_err(|_| RecoveryError::internal())?;
-        check_tombstone_quota(
-            &tombstones,
-            did,
-            count as usize,
-            total_live as usize,
-            state.max_tombstones_per_did,
-            state.max_tombstones_total,
-        )?;
-    }
+    let total_live = state.live_share_count.load(Ordering::Acquire);
+    check_tombstone_quota(
+        &state.tombstones,
+        did,
+        count as usize,
+        total_live,
+        state.max_tombstones_per_did,
+        state.max_tombstones_total,
+    )?;
 
     tx.execute(
         "INSERT INTO recovery_shares
@@ -1797,6 +1838,7 @@ fn store_share_with_conn(
         ],
     )?;
     tx.commit()?;
+    state.live_share_count.fetch_add(1, Ordering::AcqRel);
 
     Ok(now)
 }
@@ -1855,14 +1897,8 @@ async fn get_recovery_share(
     let ip = client_ip(peer, &headers, &state.trusted_proxies)?;
     let reservation = AttemptReservation::reserve(Arc::clone(&state), did.clone(), ip)?;
 
-    {
-        let tombstones = state
-            .tombstones
-            .lock()
-            .map_err(|_| RecoveryError::internal())?;
-        if tombstones.contains(&did, &vid) {
-            return Err(RecoveryError::unavailable());
-        }
+    if state.tombstones.contains(&did, &vid)? {
+        return Err(RecoveryError::unavailable());
     }
 
     struct StoredShareRow {
@@ -1928,14 +1964,8 @@ async fn get_recovery_share(
         .db
         .write(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            {
-                let tombstones = state_for_write
-                    .tombstones
-                    .lock()
-                    .map_err(|_| RecoveryError::internal())?;
-                if tombstones.contains(&did_for_write, &vid) {
-                    return Err(RecoveryError::unavailable());
-                }
+            if state_for_write.tombstones.contains(&did_for_write, &vid)? {
+                return Err(RecoveryError::unavailable());
             }
             // Both purposes release the share, so both must show in the owner's list.
             let count_fetch = if is_verify {
@@ -1954,15 +1984,9 @@ async fn get_recovery_share(
         })
         .await?;
 
-    // Re-check tombstone under lock before returning decrypted/sealed share.
-    {
-        let tombstones = state
-            .tombstones
-            .lock()
-            .map_err(|_| RecoveryError::internal())?;
-        if tombstones.contains(&did, &vid) {
-            return Err(RecoveryError::unavailable());
-        }
+    // Re-check tombstone before returning decrypted/sealed share.
+    if state.tombstones.contains(&did, &vid)? {
+        return Err(RecoveryError::unavailable());
     }
     reservation.complete_success()?;
 
@@ -1996,17 +2020,11 @@ async fn delete_recovery_share(
     let vid = fixed::<16>(&input.vdevice_id.0, "vdeviceId")?;
 
     // Check tombstone first (idempotent delete).
-    {
-        let tombstones = state
-            .tombstones
-            .lock()
-            .map_err(|_| RecoveryError::internal())?;
-        if let Some(deleted_at) = tombstones.get(&did, &vid) {
-            return Ok(Json(json!({
-                "vdeviceId": AtBytes(vid.to_vec()),
-                "deletedAt": deleted_at,
-            })));
-        }
+    if let Some(deleted_at) = state.tombstones.get(&did, &vid)? {
+        return Ok(Json(json!({
+            "vdeviceId": AtBytes(vid.to_vec()),
+            "deletedAt": deleted_at,
+        })));
     }
 
     let did_for_read = did.clone();
@@ -2024,11 +2042,7 @@ async fn delete_recovery_share(
         .await?;
     if exists.is_none() {
         // Re-check tombstone in case a concurrent delete just completed.
-        let tombstones = state
-            .tombstones
-            .lock()
-            .map_err(|_| RecoveryError::internal())?;
-        if let Some(deleted_at) = tombstones.get(&did, &vid) {
+        if let Some(deleted_at) = state.tombstones.get(&did, &vid)? {
             return Ok(Json(json!({
                 "vdeviceId": AtBytes(vid.to_vec()),
                 "deletedAt": deleted_at,
@@ -2046,26 +2060,27 @@ async fn delete_recovery_share(
     let state_for_fsync = Arc::clone(&state);
     let did_for_fsync = did.clone();
     let deleted_at = tokio::task::spawn_blocking(move || {
-        let mut tombstones = state_for_fsync
+        state_for_fsync
             .tombstones
-            .lock()
-            .map_err(|_| RecoveryError::internal())?;
-        if let Some(existing_deleted_at) = tombstones.get(&did_for_fsync, &vid) {
-            return Ok(existing_deleted_at.to_owned());
-        }
-        tombstones.record_and_fsync(&did_for_fsync, &vid, &deleted_at)
+            .record_and_fsync(&did_for_fsync, &vid, &deleted_at)
     })
     .await
     .map_err(|_| RecoveryError::internal())??;
 
+    let state_for_delete = Arc::clone(&state);
     let did_for_delete = did.clone();
     state
         .db
         .write(move |conn| {
-            conn.execute(
+            let deleted = conn.execute(
                 "DELETE FROM recovery_shares WHERE did = ?1 AND vdevice_id = ?2",
                 params![&did_for_delete, vid.as_slice()],
             )?;
+            if deleted > 0 {
+                state_for_delete
+                    .live_share_count
+                    .fetch_sub(deleted, Ordering::AcqRel);
+            }
             Ok(())
         })
         .await?;
@@ -2142,18 +2157,13 @@ async fn list_recovery_shares(
         })
         .await?;
 
-    // Acquire tombstones only AFTER releasing the database connection so list never holds
-    // tombstones while waiting for SQLite.
-    let tombstones = state
-        .tombstones
-        .lock()
-        .map_err(|_| RecoveryError::internal())?;
-
+    // Check tombstones only AFTER releasing the database connection so list never holds
+    // tombstone locks while waiting for SQLite.
     let mut shares = Vec::new();
     let mut next_cursor: Option<String> = None;
     for row in rows {
         if let Ok(vid) = <[u8; 16]>::try_from(row.vid.as_slice())
-            && tombstones.contains(&did, &vid)
+            && state.tombstones.contains(&did, &vid)?
         {
             continue;
         }
@@ -2459,8 +2469,6 @@ mod tests {
         fixture
             .state
             .tombstones
-            .lock()
-            .unwrap()
             .record_and_fsync(VICTIM_DID, &vid, "2026-12-22T00:00:00.000Z")
             .unwrap();
         let before = fixture.snapshot();
@@ -2508,7 +2516,8 @@ mod tests {
             }
         });
         std::thread::sleep(Duration::from_millis(300));
-        let tombstones_free = fixture.state.tombstones.try_lock().is_ok();
+        let tombstones_free = fixture.state.tombstones.index.try_write().is_ok()
+            && fixture.state.tombstones.writer.try_lock().is_ok();
         drop(database);
         assert_eq!(listing.join().unwrap().0, 200);
         assert!(tombstones_free);
@@ -2649,6 +2658,33 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn delete_fsyncs_tombstone_before_acquiring_sqlite_write_lock() {
+        struct WriterLockGuard {
+            release_tx: Option<std::sync::mpsc::Sender<()>>,
+            writer_thread: Option<std::thread::JoinHandle<()>>,
+        }
+
+        impl WriterLockGuard {
+            fn release(mut self) {
+                if let Some(tx) = self.release_tx.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(handle) = self.writer_thread.take() {
+                    handle.join().unwrap();
+                }
+            }
+        }
+
+        impl Drop for WriterLockGuard {
+            fn drop(&mut self) {
+                if let Some(tx) = self.release_tx.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(handle) = self.writer_thread.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("recovery-tombstone-order.db");
         let tombstone_path = dir.path().join("tombstones.log");
@@ -2656,7 +2692,8 @@ mod tests {
         let initial_tombstone_len = std::fs::read_to_string(&tombstone_path).unwrap().len();
 
         // Hold the SQLite writer connection inside an open BEGIN IMMEDIATE transaction on a
-        // dedicated thread.
+        // dedicated thread. Use an RAII guard so the writer is always rolled back and released
+        // even if an assertion or timeout fires.
         let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let state_for_writer = Arc::clone(&fixture.state);
@@ -2664,9 +2701,13 @@ mod tests {
             let conn = state_for_writer.db.writer_lock();
             conn.execute_batch("BEGIN IMMEDIATE").unwrap();
             locked_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
-            conn.execute_batch("ROLLBACK").unwrap();
+            let _ = release_rx.recv();
+            let _ = conn.execute_batch("ROLLBACK");
         });
+        let writer_guard = WriterLockGuard {
+            release_tx: Some(release_tx),
+            writer_thread: Some(writer_thread),
+        };
         locked_rx.recv().unwrap();
 
         // Trigger delete_recovery_share while the SQLite writer lock is held.
@@ -2680,51 +2721,65 @@ mod tests {
             }
         });
 
-        // The tombstone MUST be appended and fsynced to disk BEFORE delete_recovery_share can
-        // acquire the SQLite write lock to execute DELETE.
-        let deadline = Instant::now() + Duration::from_secs(3);
+        // The tombstone MUST be appended, fsynced to disk, and published to the in-memory index
+        // BEFORE delete_recovery_share can acquire the SQLite write lock to execute DELETE.
+        // Because `record_and_fsync` publishes the in-memory index only after `sync_all` completes,
+        // wait for both file persistence and index publication before issuing the concurrent GET.
+        let deadline = Instant::now() + Duration::from_secs(5);
         loop {
+            let published = fixture
+                .state
+                .tombstones
+                .contains(VICTIM_DID, &STORED_VID)
+                .unwrap();
             let contents = std::fs::read_to_string(&tombstone_path).unwrap();
-            if contents.len() > initial_tombstone_len && contents.contains(&hex::encode(STORED_VID))
-            {
+            let persisted = contents.len() > initial_tombstone_len
+                && contents.contains(&hex::encode(STORED_VID));
+            if published && persisted {
                 break;
             }
             assert!(
                 Instant::now() < deadline,
-                "tombstone was not fsynced before SQLite write lock release"
+                "tombstone was not fsynced and published before SQLite write lock release (published={published}, persisted={persisted})"
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
         // While the write lock is still held:
         // 1. The SQLite row has NOT been deleted yet (proving DELETE waited for the write lock).
-        let row_still_in_sqlite: i64 = fixture
-            .state
-            .db
-            .read(|conn| {
+        let row_still_in_sqlite: i64 = tokio::time::timeout(
+            Duration::from_secs(5),
+            fixture.state.db.read(|conn| {
                 conn.query_row(
                     "SELECT COUNT(*) FROM recovery_shares WHERE did = ?1 AND vdevice_id = ?2",
                     params![VICTIM_DID, STORED_VID.as_slice()],
                     |r| r.get(0),
                 )
                 .map_err(Into::into)
-            })
-            .await
-            .unwrap();
+            }),
+        )
+        .await
+        .expect("SQLite read timed out while writer lock was held")
+        .unwrap();
         assert_eq!(row_still_in_sqlite, 1);
 
         // 2. Concurrent getRecoveryShare already sees the tombstone and returns 404.
         let get_headers = fixture.token(&fixture.victim, GET_RECOVERY_SHARE);
-        let (get_status, _) = fixture
-            .send(GET_RECOVERY_SHARE, None, STORED_VID, &get_headers)
-            .await;
+        let (get_status, _) = tokio::time::timeout(
+            Duration::from_secs(5),
+            fixture.send(GET_RECOVERY_SHARE, None, STORED_VID, &get_headers),
+        )
+        .await
+        .expect("getRecoveryShare timed out while SQLite writer lock was held");
         assert_eq!(get_status, 404);
 
         // Release the SQLite writer lock; delete_recovery_share now finishes the SQLite DELETE.
-        release_tx.send(()).unwrap();
-        writer_thread.join().unwrap();
+        writer_guard.release();
 
-        let (del_status, del_body) = delete_task.await.unwrap();
+        let (del_status, del_body) = tokio::time::timeout(Duration::from_secs(5), delete_task)
+            .await
+            .expect("delete_recovery_share timed out after releasing SQLite writer lock")
+            .unwrap();
         assert_eq!(del_status, 200, "{del_body}");
 
         let rows_after_delete: i64 = fixture
@@ -2763,8 +2818,6 @@ mod tests {
             fixture
                 .state
                 .tombstones
-                .lock()
-                .unwrap()
                 .record_and_fsync(VICTIM_DID, &vid, "2026-12-22T00:00:00.000Z")
                 .unwrap();
         }
@@ -3855,17 +3908,13 @@ mod tests {
         );
 
         // Verify Bob's tombstone was recorded and his SQLite row was deleted.
-        assert_eq!(
-            restarted.state().tombstones.lock().unwrap().total_count(),
-            3
-        );
+        assert_eq!(restarted.state().tombstones.total_count().unwrap(), 3);
         assert!(
             restarted
                 .state()
                 .tombstones
-                .lock()
-                .unwrap()
                 .contains(bob.did(), &[10; 16])
+                .unwrap()
         );
         restarted.shutdown().await;
     }
@@ -3995,11 +4044,13 @@ mod tests {
             original_bytes,
             "restart must preserve pre-existing journal contents byte-for-byte"
         );
-        {
-            let tombstones = restarted_state.tombstones.lock().unwrap();
-            assert_eq!(tombstones.total_count(), 1);
-            assert!(tombstones.contains(alice.did(), &vid1));
-        }
+        assert_eq!(restarted_state.tombstones.total_count().unwrap(), 1);
+        assert!(
+            restarted_state
+                .tombstones
+                .contains(alice.did(), &vid1)
+                .unwrap()
+        );
 
         let restarted = RecoveryServer::serve_on("127.0.0.1:0", restarted_state)
             .await
@@ -4041,10 +4092,7 @@ mod tests {
             std::str::from_utf8(&updated_bytes).unwrap().lines().count(),
             3
         );
-        assert_eq!(
-            restarted.state().tombstones.lock().unwrap().total_count(),
-            2
-        );
+        assert_eq!(restarted.state().tombstones.total_count().unwrap(), 2);
         restarted.shutdown().await;
     }
 
@@ -4620,5 +4668,373 @@ mod tests {
         File::create(&empty).unwrap();
         assert!(open(&empty).is_err());
         assert!(open(&journal).is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn holding_tombstone_writer_does_not_block_get_list_or_put() {
+        let alice = TestCaller::new("did:plc:writerlocktestalice23456");
+        let dir = tempfile::tempdir().unwrap();
+        let state = RecoveryState::open(RecoveryConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: Some(dir.path().join("recovery.db")),
+            tombstone_path: dir.path().join("tombstones.log"),
+            ed_signing_seed: Zeroizing::new([0x11; 32]),
+            kem_secret: Zeroizing::new([0x22; 32]),
+            scrub_legacy_keys: false,
+            kek_id: "test-kek".to_owned(),
+            kek_bytes: Zeroizing::new(vec![0x5a; 32]),
+            max_bad_attempts: MAX_BAD_ATTEMPTS,
+            lockout_secs: DEFAULT_LOCKOUT_SECS,
+            rate_limiter_max_entries: DEFAULT_RATE_LIMITER_MAX_ENTRIES,
+            trusted_proxies: Vec::new(),
+            max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
+            max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        })
+        .unwrap();
+        let server = RecoveryServer::serve_on("127.0.0.1:0", state)
+            .await
+            .unwrap();
+        let base = server.base_url().to_owned();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let token = [0x44u8; 32];
+        let vid1 = [0x01u8; 16];
+        let vid2 = [0x02u8; 16];
+        let vid_deleted = [0x03u8; 16];
+
+        assert_eq!(
+            put_share_http(&client, &base, &alice, vid1, token)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            put_share_http(&client, &base, &alice, vid_deleted, token)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            delete_share_http(&client, &base, &alice, vid_deleted)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+
+        // Hold the tombstone file writer mutex on a blocking thread (simulating a slow fsync).
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let state_for_holder = Arc::clone(server.state());
+        let holder = std::thread::spawn(move || {
+            let _writer_guard = state_for_holder.tombstones.writer.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+
+        let eph_pk = RecoveryTransitKeypair::generate()
+            .unwrap()
+            .public_key_bytes();
+        let get_res = tokio::time::timeout(
+            Duration::from_secs(5),
+            get_share_http(&client, &base, &alice, vid1, token, &eph_pk, None),
+        )
+        .await
+        .expect("get_recovery_share must not block while tombstone writer is held");
+        assert_eq!(get_res.status(), StatusCode::OK);
+
+        let list_res = tokio::time::timeout(
+            Duration::from_secs(5),
+            client
+                .get(format!("{base}/xrpc/{LIST_RECOVERY_SHARES}"))
+                .header(
+                    "authorization",
+                    alice.bearer(SERVICE_DID, LIST_RECOVERY_SHARES),
+                )
+                .send(),
+        )
+        .await
+        .expect("list_recovery_shares must not block while tombstone writer is held")
+        .unwrap();
+        assert_eq!(list_res.status(), StatusCode::OK);
+
+        let put_res = tokio::time::timeout(
+            Duration::from_secs(5),
+            put_share_http(&client, &base, &alice, vid2, token),
+        )
+        .await
+        .expect("put_recovery_share must not block while tombstone writer is held");
+        assert_eq!(put_res.status(), StatusCode::OK);
+
+        let tombstoned_put_res = tokio::time::timeout(
+            Duration::from_secs(5),
+            put_share_http(&client, &base, &alice, vid_deleted, token),
+        )
+        .await
+        .expect("tombstoned put_recovery_share must not block while tombstone writer is held");
+        assert_eq!(tombstoned_put_res.status(), StatusCode::CONFLICT);
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        server.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_deletes_of_same_share_write_one_tombstone_line() {
+        let alice = TestCaller::new("did:plc:concurrentdelalice234567");
+        let dir = tempfile::tempdir().unwrap();
+        let tombstone_path = dir.path().join("tombstones.log");
+        let state = RecoveryState::open(RecoveryConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: Some(dir.path().join("recovery.db")),
+            tombstone_path: tombstone_path.clone(),
+            ed_signing_seed: Zeroizing::new([0x11; 32]),
+            kem_secret: Zeroizing::new([0x22; 32]),
+            scrub_legacy_keys: false,
+            kek_id: "test-kek".to_owned(),
+            kek_bytes: Zeroizing::new(vec![0x5a; 32]),
+            max_bad_attempts: MAX_BAD_ATTEMPTS,
+            lockout_secs: DEFAULT_LOCKOUT_SECS,
+            rate_limiter_max_entries: DEFAULT_RATE_LIMITER_MAX_ENTRIES,
+            trusted_proxies: Vec::new(),
+            max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
+            max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        })
+        .unwrap();
+        let server = RecoveryServer::serve_on("127.0.0.1:0", state)
+            .await
+            .unwrap();
+        let base = server.base_url().to_owned();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let vid = [0x77u8; 16];
+
+        assert_eq!(
+            put_share_http(&client, &base, &alice, vid, [0x44u8; 32])
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(server.state().live_share_count.load(Ordering::Acquire), 1);
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let client = client.clone();
+            let base = base.clone();
+            let bearer = alice.bearer(SERVICE_DID, DELETE_RECOVERY_SHARE);
+            let barrier = Arc::clone(&barrier);
+            set.spawn(async move {
+                barrier.wait().await;
+                let res = client
+                    .post(format!("{base}/xrpc/{DELETE_RECOVERY_SHARE}"))
+                    .header("authorization", bearer)
+                    .json(&json!({ "vdeviceId": AtBytes(vid.to_vec()) }))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(res.status(), StatusCode::OK);
+                let body: Value = res.json().await.unwrap();
+                body["deletedAt"].as_str().unwrap().to_owned()
+            });
+        }
+
+        let mut timestamps = Vec::new();
+        while let Some(ts) = set.join_next().await {
+            timestamps.push(ts.unwrap());
+        }
+        assert_eq!(timestamps.len(), 8);
+        assert!(
+            timestamps.iter().all(|ts| ts == &timestamps[0]),
+            "all concurrent deletes must observe the same deletedAt: {timestamps:?}"
+        );
+
+        let journal_text = std::fs::read_to_string(&tombstone_path).unwrap();
+        assert_eq!(
+            journal_text.lines().count(),
+            2,
+            "journal must contain header plus exactly one tombstone line, got:\n{journal_text}"
+        );
+        assert_eq!(server.state().tombstones.total_count().unwrap(), 1);
+        assert_eq!(
+            server
+                .state()
+                .tombstones
+                .count_for_did(alice.did())
+                .unwrap(),
+            1
+        );
+        assert_eq!(server.state().live_share_count.load(Ordering::Acquire), 0);
+
+        server.shutdown().await;
+    }
+
+    #[test]
+    fn record_and_fsync_io_failure_leaves_index_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal_path = dir.path().join("tombstones.log");
+        let mac_key = Zeroizing::new([0x5au8; 32]);
+        // Create valid journal file first, then wrap a read-only handle so write_all fails.
+        drop(TombstoneJournal::open(&journal_path, mac_key.clone()).unwrap());
+        let ro_file = File::open(&journal_path).unwrap();
+        let journal = TombstoneJournal {
+            index: RwLock::new(TombstoneIndex {
+                entries: HashMap::new(),
+                counts_by_did: HashMap::new(),
+            }),
+            writer: Mutex::new(TombstoneWriter {
+                file: ro_file,
+                mac_key,
+            }),
+        };
+
+        let vid = [0x99u8; 16];
+        let err = journal.record_and_fsync(ALICE_DID, &vid, "2026-12-22T00:00:00.000Z");
+        assert!(matches!(err, Err(RecoveryError::Io(_))), "{err:?}");
+        assert_eq!(journal.total_count().unwrap(), 0);
+        assert_eq!(journal.count_for_did(ALICE_DID).unwrap(), 0);
+        assert!(!journal.contains(ALICE_DID, &vid).unwrap());
+    }
+
+    #[tokio::test]
+    async fn live_share_count_stays_exact_across_lifecycle() {
+        let alice = TestCaller::new("did:plc:livecountalice2345672345");
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("recovery.db");
+        let tombstone_path = dir.path().join("tombstones.log");
+
+        let make_config = || RecoveryConfig {
+            service_did: SERVICE_DID.to_owned(),
+            service_endpoint: None,
+            db_path: Some(db_path.clone()),
+            tombstone_path: tombstone_path.clone(),
+            ed_signing_seed: Zeroizing::new([0x11; 32]),
+            kem_secret: Zeroizing::new([0x22; 32]),
+            scrub_legacy_keys: false,
+            kek_id: "test-kek".to_owned(),
+            kek_bytes: Zeroizing::new(vec![0x5a; 32]),
+            max_bad_attempts: MAX_BAD_ATTEMPTS,
+            lockout_secs: DEFAULT_LOCKOUT_SECS,
+            rate_limiter_max_entries: DEFAULT_RATE_LIMITER_MAX_ENTRIES,
+            trusted_proxies: Vec::new(),
+            max_tombstones_per_did: 10,
+            max_tombstones_total: 3,
+            key_resolver: TestCaller::key_resolver(&[&alice]),
+        };
+
+        let state = RecoveryState::open(make_config()).unwrap();
+        assert_eq!(state.live_share_count.load(Ordering::Acquire), 0);
+
+        let server = RecoveryServer::serve_on("127.0.0.1:0", state)
+            .await
+            .unwrap();
+        let base = server.base_url().to_owned();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let token = [0x44u8; 32];
+        let vid1 = [0x01u8; 16];
+        let vid2 = [0x02u8; 16];
+        let vid3 = [0x03u8; 16];
+        let vid4 = [0x04u8; 16];
+
+        // 1. Insert vid1 -> count = 1.
+        assert_eq!(
+            put_share_http(&client, &base, &alice, vid1, token)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(server.state().live_share_count.load(Ordering::Acquire), 1);
+
+        // 2. Idempotent re-put of vid1 -> count stays 1.
+        assert_eq!(
+            put_share_http(&client, &base, &alice, vid1, token)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(server.state().live_share_count.load(Ordering::Acquire), 1);
+
+        // 3. Conflicting put of vid1 (different verifier/share) -> 409, count stays 1.
+        assert_eq!(
+            put_share_http(&client, &base, &alice, vid1, [0x99u8; 32])
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(server.state().live_share_count.load(Ordering::Acquire), 1);
+
+        // 4. Insert vid2 and vid3 -> count = 3 (hits max_tombstones_total = 3).
+        assert_eq!(
+            put_share_http(&client, &base, &alice, vid2, token)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            put_share_http(&client, &base, &alice, vid3, token)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(server.state().live_share_count.load(Ordering::Acquire), 3);
+
+        // 5. Quota-exceeded put of vid4 -> QUOTA_EXCEEDED_STATUS, count stays 3.
+        assert_eq!(
+            put_share_http(&client, &base, &alice, vid4, token)
+                .await
+                .status(),
+            QUOTA_EXCEEDED_STATUS
+        );
+        assert_eq!(server.state().live_share_count.load(Ordering::Acquire), 3);
+
+        // 6. Delete vid1 -> count = 2.
+        assert_eq!(
+            delete_share_http(&client, &base, &alice, vid1)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(server.state().live_share_count.load(Ordering::Acquire), 2);
+
+        // 7. Idempotent re-delete of vid1 -> 200, count stays 2.
+        assert_eq!(
+            delete_share_http(&client, &base, &alice, vid1)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(server.state().live_share_count.load(Ordering::Acquire), 2);
+
+        // 8. Resurrecting tombstoned vid1 -> 409, count stays 2.
+        assert_eq!(
+            put_share_http(&client, &base, &alice, vid1, token)
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(server.state().live_share_count.load(Ordering::Acquire), 2);
+
+        // 9. Record a tombstone for vid2 without deleting its SQLite row, then reopen:
+        // startup replay deletes vid2 and initializes live_share_count to 1 (vid3 only).
+        server
+            .state()
+            .tombstones
+            .record_and_fsync(alice.did(), &vid2, "2026-12-22T00:00:00.000Z")
+            .unwrap();
+        server.shutdown().await;
+
+        let reopened = RecoveryState::open(make_config()).unwrap();
+        assert_eq!(reopened.live_share_count.load(Ordering::Acquire), 1);
+        let sql_count: i64 = reopened
+            .db
+            .read(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM recovery_shares", [], |r| r.get(0))
+                    .map_err(Into::into)
+            })
+            .await
+            .unwrap();
+        assert_eq!(sql_count, 1);
     }
 }
