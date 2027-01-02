@@ -237,6 +237,11 @@ pub(super) struct ReadDirectoryCache {
     /// rotated device key can fall back to live `directory` once if online.
     leaves_from_archive: HashSet<String>,
     keys_from_archive: HashSet<String>,
+    /// Tracks DIDs whose `transport_keys` entry was synthesized from `archived`
+    /// and has not yet been replaced by a live `device_transport_keys` fetch.
+    keys_archived_only: HashSet<String>,
+    /// Own `EpochPublic` records cached by epoch sequence for this read pass.
+    own_epochs: HashMap<u64, crate::mailbox::EpochPublic>,
 }
 
 impl ReadDirectoryCache {
@@ -310,6 +315,7 @@ impl ReadDirectoryCache {
             if !archived_for_did.is_empty() {
                 self.transport_keys.insert(did.to_owned(), archived_for_did);
                 self.keys_from_archive.insert(did.to_owned());
+                self.keys_archived_only.insert(did.to_owned());
             } else {
                 let fetched = directory.device_transport_keys(did).await?;
                 self.transport_keys.insert(did.to_owned(), fetched);
@@ -335,7 +341,125 @@ impl ReadDirectoryCache {
             && let Ok(live_keys) = directory.device_transport_keys(did).await
         {
             self.transport_keys.insert(did.to_owned(), live_keys);
+            self.keys_archived_only.remove(did);
         }
+    }
+
+    /// Evaluates [`keys_valid_for`] against cached `transport_keys` (and
+    /// cached `leaves` when `with_leaves` is true), preserving the exact
+    /// `[CB-18]`/`[CB-27]`/`[CB-38]` filtering rules of `Labyrinth::transport_keys`.
+    fn eval_transport_keys(&self, did: &str, with_leaves: bool, at: VouchAt) -> Vec<[u8; 32]> {
+        let keys = self.transport_keys.get(did).map_or(&[][..], Vec::as_slice);
+        let leaves = if with_leaves {
+            self.leaves.get(did).and_then(|v| v.as_deref())
+        } else {
+            None
+        };
+        match (with_leaves, at) {
+            (true, VouchAt::Server(o)) => keys_valid_for(keys, leaves, VouchAt::Server(o)),
+            (true, VouchAt::Current) => keys_valid_for(keys, leaves, VouchAt::Current),
+            (true, VouchAt::SenderClaim(claim_ms)) => {
+                let filtered: Vec<_> = match leaves {
+                    Some(l) => keys
+                        .iter()
+                        .filter(|k| {
+                            l.iter()
+                                .any(|m| m.key == k.key && m.removed_chat_seq.is_none())
+                        })
+                        .cloned()
+                        .collect(),
+                    None => keys.to_vec(),
+                };
+                keys_valid_for(&filtered, None, VouchAt::SenderClaim(claim_ms))
+            }
+            (false, VouchAt::Server(mut o)) => {
+                if self.keys_archived_only.contains(did)
+                    && let Some(seq) = o.chat_seq
+                {
+                    return keys
+                        .iter()
+                        .filter(|k| {
+                            self.archived.iter().any(|b| {
+                                b.account_did == did
+                                    && b.signing_public_key == k.key
+                                    && b.active_at(seq)
+                            })
+                        })
+                        .map(|k| k.key)
+                        .collect();
+                }
+                o.chat_seq = None;
+                keys_valid_for(keys, None, VouchAt::Server(o))
+            }
+            (false, VouchAt::Current) if self.keys_archived_only.contains(did) => keys
+                .iter()
+                .filter(|k| {
+                    self.archived.iter().any(|b| {
+                        b.account_did == did
+                            && b.signing_public_key == k.key
+                            && b.removed_seq.is_none()
+                    })
+                })
+                .map(|k| k.key)
+                .collect(),
+            (false, other) => keys_valid_for(keys, None, other),
+        }
+    }
+
+    /// Returns whether `key` is a valid transport key for `did` at `at` using
+    /// cached `device_transport_keys` (and `member_device_keys` when
+    /// `check_thread_leaves` is true), falling back to a single
+    /// [`try_refresh_live`](Self::try_refresh_live) when archived bindings miss
+    /// a newly rotated device key.
+    async fn has_valid_transport_key(
+        &mut self,
+        directory: &dyn crate::store::MailboxDirectory,
+        thread_id: &str,
+        did: &str,
+        check_thread_leaves: bool,
+        at: VouchAt,
+        key: &[u8; 32],
+    ) -> Result<bool> {
+        let _ = self.device_keys(directory, did).await?;
+        if check_thread_leaves {
+            let _ = self.member_leaves(directory, thread_id, did).await?;
+        }
+        if self
+            .eval_transport_keys(did, check_thread_leaves, at)
+            .contains(key)
+        {
+            return Ok(true);
+        }
+        if self.has_archived_for(did) {
+            let explicitly_removed = check_thread_leaves
+                && self.archived.iter().any(|b| {
+                    b.account_did == did
+                        && b.signing_public_key == *key
+                        && match at {
+                            VouchAt::Server(ServerOrder {
+                                chat_seq: Some(seq),
+                                ..
+                            }) => !b.active_at(seq),
+                            VouchAt::Current => b.removed_seq.is_some(),
+                            _ => false,
+                        }
+                });
+            if !explicitly_removed {
+                self.try_refresh_live(directory, thread_id, did).await;
+                return Ok(self
+                    .eval_transport_keys(did, check_thread_leaves, at)
+                    .contains(key));
+            }
+        }
+        Ok(false)
+    }
+
+    fn own_epoch_public(&self, seq: u64) -> Option<&crate::mailbox::EpochPublic> {
+        self.own_epochs.get(&seq)
+    }
+
+    fn insert_own_epoch_public(&mut self, seq: u64, public: crate::mailbox::EpochPublic) {
+        self.own_epochs.insert(seq, public);
     }
 }
 
@@ -954,7 +1078,13 @@ impl Labyrinth {
                         redaction,
                     } => {
                         if self
-                            .verify_redaction(thread_id, &b_author, &message_id, &redaction)
+                            .verify_redaction(
+                                thread_id,
+                                &b_author,
+                                &message_id,
+                                &redaction,
+                                dir_cache,
+                            )
                             .await
                         {
                             h.redacted.push(RedactedMessage {
@@ -1080,10 +1210,11 @@ impl Labyrinth {
         author: &str,
         message_id: &str,
         redaction: &StoredRedaction,
+        dir_cache: &mut ReadDirectoryCache,
     ) -> bool {
         match redaction {
             StoredRedaction::Author(r) => {
-                self.redaction_by_author(thread_id, author, message_id, r)
+                self.redaction_by_author(thread_id, author, message_id, r, dir_cache)
                     .await
             }
             StoredRedaction::Unsigned { .. } => false,
@@ -1098,6 +1229,7 @@ impl Labyrinth {
         author: &str,
         message_id: &str,
         r: &crate::deletion::Redaction,
+        dir_cache: &mut ReadDirectoryCache,
     ) -> bool {
         if r.verify(author, thread_id, message_id).is_err() {
             return false;
@@ -1110,9 +1242,17 @@ impl Labyrinth {
         if self.has_archived_member_key(Some(thread_id), author, &r.transport_public_key, at) {
             return true;
         }
-        self.transport_keys(author, None, at)
+        dir_cache
+            .has_valid_transport_key(
+                self.b.directory.as_ref(),
+                thread_id,
+                author,
+                false,
+                at,
+                &r.transport_public_key,
+            )
             .await
-            .is_ok_and(|k| k.contains(&r.transport_public_key))
+            .unwrap_or(false)
     }
 
     fn has_archived_member_key(
@@ -1480,6 +1620,7 @@ impl Labyrinth {
                     &s.mek_id,
                     issued_ms,
                     Some(receipt_order),
+                    dir_cache,
                     mek_lookups,
                     quarantined,
                 )
@@ -1549,6 +1690,7 @@ impl Labyrinth {
                     &s.mek_id,
                     s.timestamp,
                     Some(receipt_order),
+                    dir_cache,
                     mek_lookups,
                     quarantined,
                 )
@@ -1569,7 +1711,19 @@ impl Labyrinth {
             return Ok(OpenedSealed::ControlMarker(marker));
         }
 
-        verify_sender_device(s, &self.transport_keys(author, Some(thread_id), at).await?)?;
+        if !dir_cache
+            .has_valid_transport_key(
+                self.b.directory.as_ref(),
+                thread_id,
+                author,
+                true,
+                at,
+                &s.sender_transport_pub,
+            )
+            .await?
+        {
+            return Err(Error::BadPublicKey);
+        }
         let mek = self
             .mek_for_bounded(
                 thread_id,
@@ -1577,6 +1731,7 @@ impl Labyrinth {
                 &s.mek_id,
                 s.timestamp,
                 None,
+                dir_cache,
                 mek_lookups,
                 quarantined,
             )
@@ -1700,6 +1855,28 @@ impl Labyrinth {
         Ok(sender_did.to_owned())
     }
 
+    /// Insert a newly opened MEK into `self.meks` and durably checkpoint state
+    /// before any subsequent network I/O (§9.3). If `checkpoint_state()` fails,
+    /// roll back the in-memory insertion so a subsequent load retries opening
+    /// and persisting the key instead of serving an uncheckpointed cache hit.
+    fn retain_and_checkpoint_mek(&mut self, thread_id: &str, mek: Mek) -> Result<Mek> {
+        let had_thread = self.meks.contains_key(thread_id);
+        self.meks
+            .entry(thread_id.to_owned())
+            .or_default()
+            .push(mek.clone());
+        if let Err(err) = self.checkpoint_state() {
+            if let Some(v) = self.meks.get_mut(thread_id) {
+                v.pop();
+                if !had_thread && v.is_empty() {
+                    self.meks.remove(thread_id);
+                }
+            }
+            return Err(err);
+        }
+        Ok(mek)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn mek_for_bounded(
         &mut self,
@@ -1708,6 +1885,7 @@ impl Labyrinth {
         mek_id: &[u8; 12],
         claim_ms: u64,
         receipt_order: Option<ServerOrder>,
+        dir_cache: &mut ReadDirectoryCache,
         mek_lookups: &mut MekLookups,
         quarantined: &mut Vec<AuthorQuarantine>,
     ) -> Result<Mek> {
@@ -1751,14 +1929,9 @@ impl Labyrinth {
             {
                 candidate_seen = true;
                 let at = VouchAt::of(c.order.or(receipt_order), claim_ms);
-                match self.open_mek_record(thread_id, &c, at).await {
+                match self.open_mek_record(thread_id, &c, at, dir_cache).await {
                     Ok(m) => {
-                        self.meks
-                            .entry(thread_id.to_owned())
-                            .or_default()
-                            .push(m.clone());
-                        self.checkpoint_state()?;
-                        return Ok(m);
+                        return self.retain_and_checkpoint_mek(thread_id, m);
                     }
                     Err(e) => {
                         all_unaddressed &= matches!(e, Error::NotRecipient | Error::Shredded);
@@ -1775,14 +1948,9 @@ impl Labyrinth {
             for c in candidates {
                 candidate_seen = true;
                 let at = VouchAt::of(c.order.or(receipt_order), claim_ms);
-                match self.open_mek_record(thread_id, &c, at).await {
+                match self.open_mek_record(thread_id, &c, at, dir_cache).await {
                     Ok(m) => {
-                        self.meks
-                            .entry(thread_id.to_owned())
-                            .or_default()
-                            .push(m.clone());
-                        self.checkpoint_state()?;
-                        return Ok(m);
+                        return self.retain_and_checkpoint_mek(thread_id, m);
                     }
                     Err(e) => {
                         all_unaddressed &= matches!(e, Error::NotRecipient | Error::Shredded);
@@ -1800,14 +1968,9 @@ impl Labyrinth {
             for c in candidates {
                 candidate_seen = true;
                 let at = VouchAt::of(c.order.or(receipt_order), claim_ms);
-                match self.open_mek_record(thread_id, &c, at).await {
+                match self.open_mek_record(thread_id, &c, at, dir_cache).await {
                     Ok(m) => {
-                        self.meks
-                            .entry(thread_id.to_owned())
-                            .or_default()
-                            .push(m.clone());
-                        self.checkpoint_state()?;
-                        return Ok(m);
+                        return self.retain_and_checkpoint_mek(thread_id, m);
                     }
                     Err(e) => {
                         all_unaddressed &= matches!(e, Error::NotRecipient | Error::Shredded);
@@ -1852,6 +2015,7 @@ impl Labyrinth {
         thread_id: &str,
         c: &Stored<MekDistribution>,
         at: VouchAt,
+        dir_cache: &mut ReadDirectoryCache,
     ) -> Result<Mek> {
         let (rec, sender_epoch) = c.value.to_record()?;
         if rec.thread_id != thread_id {
@@ -1873,16 +2037,32 @@ impl Labyrinth {
                     did,
                     &epoch.attestation.transport_public_key,
                     at,
-                ) {
-                    self.check_attested(did, epoch, at).await?;
+                ) && !dir_cache
+                    .has_valid_transport_key(
+                        self.b.directory.as_ref(),
+                        thread_id,
+                        did,
+                        false,
+                        at,
+                        &epoch.attestation.transport_public_key,
+                    )
+                    .await?
+                {
+                    return Err(Error::Unattested);
                 }
             }
             (MekSender::Transport { transport_pub, .. }, _) => {
                 if !self.has_archived_member_key(Some(thread_id), &c.author, transport_pub, at)
-                    && !self
-                        .transport_keys(&c.author, Some(thread_id), at)
+                    && !dir_cache
+                        .has_valid_transport_key(
+                            self.b.directory.as_ref(),
+                            thread_id,
+                            &c.author,
+                            true,
+                            at,
+                            transport_pub,
+                        )
                         .await?
-                        .contains(transport_pub)
                 {
                     return Err(Error::Unattested);
                 }
@@ -1897,7 +2077,17 @@ impl Labyrinth {
             .recipient_epoch_head;
         let seq = self.seq_for_head(&head).await?;
         let (_, keys) = self.my_keys(seq).await?;
-        let my_public = self.epoch_record(seq).await?.1.public;
+        let my_public = if seq == self.latest
+            && let Some(public) = self.own_latest.as_ref().filter(|p| p.seq == seq)
+        {
+            public.clone()
+        } else if let Some(public) = dir_cache.own_epoch_public(seq) {
+            public.clone()
+        } else {
+            let public = self.epoch_record(seq).await?.1.public;
+            dir_cache.insert_own_epoch_public(seq, public.clone());
+            public
+        };
         mek::open(&rec, &self.did, &my_public, &keys, sender_epoch.as_ref())
     }
 

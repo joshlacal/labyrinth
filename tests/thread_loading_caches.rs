@@ -6,10 +6,13 @@
 mod net;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Context;
 
 use futures::executor::block_on;
+use futures::task::noop_waker_ref;
 use labyrinth::client::{Backends, Clock, Labyrinth, MessageSource};
 use labyrinth::deletion::Redaction;
 use labyrinth::mailbox::EpochPublic;
@@ -1186,4 +1189,1104 @@ fn space_readable_reads_recover_quarantined_peer_messages_across_all_apis() {
     assert_eq!(one.messages.len(), 1);
     assert_eq!(one.messages[0].message_id, "m2");
     assert_eq!(one.messages[0].source, MessageSource::Owner);
+}
+
+type EpochCounter = Arc<Mutex<HashMap<u64, usize>>>;
+
+/// Counting wrapper around any `MailboxStore` to assert `get_epoch(seq)` counts.
+struct CountingMailbox {
+    inner: Box<dyn labyrinth::store::MailboxStore>,
+    get_epoch_calls: EpochCounter,
+}
+
+impl CountingMailbox {
+    fn new(inner: Box<dyn labyrinth::store::MailboxStore>) -> (Self, EpochCounter) {
+        let get_epoch_calls = Arc::new(Mutex::new(HashMap::new()));
+        (
+            Self {
+                inner,
+                get_epoch_calls: get_epoch_calls.clone(),
+            },
+            get_epoch_calls,
+        )
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl labyrinth::store::MailboxStore for CountingMailbox {
+    fn owner(&self) -> &str {
+        self.inner.owner()
+    }
+    async fn create_device(&self, d: &labyrinth::records::Device) -> labyrinth::Result<()> {
+        self.inner.create_device(d).await
+    }
+    async fn set_device_revoked(
+        &self,
+        k: &labyrinth::sign::XVerifyingKey,
+        at: &str,
+    ) -> labyrinth::Result<()> {
+        self.inner.set_device_revoked(k, at).await
+    }
+    async fn get_device(
+        &self,
+        k: &labyrinth::sign::XVerifyingKey,
+    ) -> labyrinth::Result<Option<labyrinth::records::Device>> {
+        self.inner.get_device(k).await
+    }
+    async fn list_devices(&self) -> labyrinth::Result<Vec<labyrinth::records::Device>> {
+        self.inner.list_devices().await
+    }
+    async fn create_epoch(
+        &self,
+        e: &labyrinth::records::Epoch,
+        m: &[labyrinth::records::EpochMember],
+    ) -> labyrinth::Result<String> {
+        self.inner.create_epoch(e, m).await
+    }
+    async fn atomic_enroll(
+        &self,
+        bundle: &labyrinth::store::AtomicEnrollBundle,
+    ) -> labyrinth::Result<String> {
+        self.inner.atomic_enroll(bundle).await
+    }
+    async fn get_epoch(
+        &self,
+        seq: u64,
+    ) -> labyrinth::Result<Option<labyrinth::store::Stored<labyrinth::records::Epoch>>> {
+        *self.get_epoch_calls.lock().unwrap().entry(seq).or_insert(0) += 1;
+        self.inner.get_epoch(seq).await
+    }
+    async fn list_epochs(
+        &self,
+    ) -> labyrinth::Result<Vec<labyrinth::store::Stored<labyrinth::records::Epoch>>> {
+        self.inner.list_epochs().await
+    }
+    async fn create_epoch_member(
+        &self,
+        m: &labyrinth::records::EpochMember,
+    ) -> labyrinth::Result<()> {
+        self.inner.create_epoch_member(m).await
+    }
+    async fn list_epoch_members(
+        &self,
+        seq: u64,
+    ) -> labyrinth::Result<Vec<labyrinth::records::EpochMember>> {
+        self.inner.list_epoch_members(seq).await
+    }
+    async fn create_virtual_device(
+        &self,
+        v: &labyrinth::records::VirtualDevice,
+    ) -> labyrinth::Result<()> {
+        self.inner.create_virtual_device(v).await
+    }
+    async fn get_virtual_device(
+        &self,
+        id: &[u8; 16],
+    ) -> labyrinth::Result<Option<labyrinth::records::VirtualDevice>> {
+        self.inner.get_virtual_device(id).await
+    }
+    async fn list_virtual_devices(
+        &self,
+    ) -> labyrinth::Result<Vec<labyrinth::records::VirtualDevice>> {
+        self.inner.list_virtual_devices().await
+    }
+    async fn touch_virtual_device(&self, id: &[u8; 16]) -> labyrinth::Result<()> {
+        self.inner.touch_virtual_device(id).await
+    }
+    async fn delete_virtual_device(&self, id: &[u8; 16]) -> labyrinth::Result<()> {
+        self.inner.delete_virtual_device(id).await
+    }
+    async fn append_owner_batch(&self, b: &OwnerBatch) -> labyrinth::Result<String> {
+        self.inner.append_owner_batch(b).await
+    }
+    async fn list_owner_batches(
+        &self,
+        t: &str,
+        r: TimeRange,
+    ) -> labyrinth::Result<Vec<labyrinth::store::Stored<OwnerBatch>>> {
+        self.inner.list_owner_batches(t, r).await
+    }
+    async fn publish_mailbox_keys(
+        &self,
+        r: &labyrinth::records::MailboxKeysRecord,
+    ) -> labyrinth::Result<()> {
+        self.inner.publish_mailbox_keys(r).await
+    }
+    async fn delete_squatted_epoch(&self, seq: u64) -> labyrinth::Result<()> {
+        self.inner.delete_squatted_epoch(seq).await
+    }
+}
+
+struct CountingStateSink {
+    saves: Arc<AtomicUsize>,
+}
+
+impl labyrinth::client::StateSink for CountingStateSink {
+    fn save_state(&self, _exported_state: &[u8]) -> labyrinth::Result<()> {
+        self.saves.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+type EventLog = Arc<Mutex<Vec<&'static str>>>;
+
+struct RecordingThreadStore {
+    inner: Box<dyn labyrinth::store::ThreadStore>,
+    events: EventLog,
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl labyrinth::store::ThreadStore for RecordingThreadStore {
+    fn author(&self) -> &str {
+        self.inner.author()
+    }
+
+    fn thread_space_uri(&self, thread_id: &str) -> Option<String> {
+        self.inner.thread_space_uri(thread_id)
+    }
+
+    async fn create_mek(&self, mek: &labyrinth::records::MekDistribution) -> labyrinth::Result<()> {
+        self.inner.create_mek(mek).await
+    }
+
+    async fn find_meks(
+        &self,
+        thread_id: &str,
+        mek_id: &[u8; 12],
+    ) -> labyrinth::Result<Vec<labyrinth::store::Stored<labyrinth::records::MekDistribution>>> {
+        self.events.lock().unwrap().push("fetch_mek");
+        self.inner.find_meks(thread_id, mek_id).await
+    }
+
+    fn supports_author_mek_fast_path(&self) -> bool {
+        self.inner.supports_author_mek_fast_path()
+    }
+
+    async fn find_mek_from_author(
+        &self,
+        thread_id: &str,
+        author_did: &str,
+        mek_id: &[u8; 12],
+    ) -> labyrinth::Result<Option<labyrinth::store::Stored<labyrinth::records::MekDistribution>>>
+    {
+        self.events.lock().unwrap().push("fetch_mek");
+        self.inner
+            .find_mek_from_author(thread_id, author_did, mek_id)
+            .await
+    }
+
+    async fn find_meks_excluding_author(
+        &self,
+        thread_id: &str,
+        excluded_author: &str,
+        mek_id: &[u8; 12],
+    ) -> labyrinth::Result<Vec<labyrinth::store::Stored<labyrinth::records::MekDistribution>>> {
+        self.events.lock().unwrap().push("fetch_mek");
+        self.inner
+            .find_meks_excluding_author(thread_id, excluded_author, mek_id)
+            .await
+    }
+
+    async fn find_meks_with_hint(
+        &self,
+        thread_id: &str,
+        mek_id: &[u8; 12],
+        preferred_author: Option<&str>,
+    ) -> labyrinth::Result<Vec<labyrinth::store::Stored<labyrinth::records::MekDistribution>>> {
+        self.events.lock().unwrap().push("fetch_mek");
+        self.inner
+            .find_meks_with_hint(thread_id, mek_id, preferred_author)
+            .await
+    }
+
+    async fn append_batch(&self, batch: &Batch) -> labyrinth::Result<String> {
+        self.inner.append_batch(batch).await
+    }
+
+    async fn list_batches(
+        &self,
+        thread_id: &str,
+        sender: Option<&str>,
+        range: TimeRange,
+    ) -> labyrinth::Result<Vec<labyrinth::store::Stored<Batch>>> {
+        self.inner.list_batches(thread_id, sender, range).await
+    }
+}
+
+struct FailOnceStateSink {
+    fail_next: Arc<AtomicBool>,
+    attempts: Arc<AtomicUsize>,
+    saved: Arc<Mutex<Option<Vec<u8>>>>,
+    events: Option<EventLog>,
+}
+
+impl labyrinth::client::StateSink for FailOnceStateSink {
+    fn save_state(&self, exported_state: &[u8]) -> labyrinth::Result<()> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        if self.fail_next.swap(false, Ordering::SeqCst) {
+            if let Some(ref events) = self.events {
+                events.lock().unwrap().push("save_state_err");
+            }
+            return Err(labyrinth::Error::Backend(
+                "transient state sink failure".into(),
+            ));
+        }
+        if let Some(ref events) = self.events {
+            events.lock().unwrap().push("save_state_ok");
+        }
+        *self.saved.lock().unwrap() = Some(exported_state.to_vec());
+        Ok(())
+    }
+}
+
+/// Directory wrapper that suspends `member_device_keys` for one targeted DID
+/// while `stall` is true, allowing tests to deterministically drop a
+/// `load_thread` future mid-`open_batches` after MEKs have been inserted.
+struct PendingLeavesForDidDirectory {
+    inner: Box<dyn MailboxDirectory>,
+    stall_did: String,
+    stall: Arc<AtomicBool>,
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl MailboxDirectory for PendingLeavesForDidDirectory {
+    async fn latest(&self, did: &str) -> labyrinth::Result<Option<EpochPublic>> {
+        self.inner.latest(did).await
+    }
+    async fn epoch(&self, did: &str, seq: u64) -> labyrinth::Result<Option<EpochPublic>> {
+        self.inner.epoch(did, seq).await
+    }
+    async fn device_transport_keys(&self, did: &str) -> labyrinth::Result<Vec<ChatDeviceKey>> {
+        self.inner.device_transport_keys(did).await
+    }
+    async fn member_device_keys(
+        &self,
+        thread_id: &str,
+        did: &str,
+    ) -> labyrinth::Result<Option<Vec<MemberDeviceKey>>> {
+        if did == self.stall_did && self.stall.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        self.inner.member_device_keys(thread_id, did).await
+    }
+    async fn sequencer_receipt_key(
+        &self,
+        thread_id: &str,
+    ) -> labyrinth::Result<Option<SequencerReceiptKey>> {
+        self.inner.sequencer_receipt_key(thread_id).await
+    }
+    async fn sequencer_receipt_key_by_id(
+        &self,
+        thread_id: &str,
+        sequencer_did: &str,
+        key_id: &str,
+    ) -> labyrinth::Result<Option<SequencerReceiptKey>> {
+        self.inner
+            .sequencer_receipt_key_by_id(thread_id, sequencer_did, key_id)
+            .await
+    }
+}
+
+/// Directory wrapper that fails `member_device_keys` for one targeted DID.
+struct FailLeavesForDidDirectory {
+    inner: Box<dyn MailboxDirectory>,
+    fail_did: String,
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl MailboxDirectory for FailLeavesForDidDirectory {
+    async fn latest(&self, did: &str) -> labyrinth::Result<Option<EpochPublic>> {
+        self.inner.latest(did).await
+    }
+    async fn epoch(&self, did: &str, seq: u64) -> labyrinth::Result<Option<EpochPublic>> {
+        self.inner.epoch(did, seq).await
+    }
+    async fn device_transport_keys(&self, did: &str) -> labyrinth::Result<Vec<ChatDeviceKey>> {
+        self.inner.device_transport_keys(did).await
+    }
+    async fn member_device_keys(
+        &self,
+        thread_id: &str,
+        did: &str,
+    ) -> labyrinth::Result<Option<Vec<MemberDeviceKey>>> {
+        if did == self.fail_did {
+            return Err(labyrinth::Error::Backend("injected leaves failure".into()));
+        }
+        self.inner.member_device_keys(thread_id, did).await
+    }
+    async fn sequencer_receipt_key(
+        &self,
+        thread_id: &str,
+    ) -> labyrinth::Result<Option<SequencerReceiptKey>> {
+        self.inner.sequencer_receipt_key(thread_id).await
+    }
+    async fn sequencer_receipt_key_by_id(
+        &self,
+        thread_id: &str,
+        sequencer_did: &str,
+        key_id: &str,
+    ) -> labyrinth::Result<Option<SequencerReceiptKey>> {
+        self.inner
+            .sequencer_receipt_key_by_id(thread_id, sequencer_did, key_id)
+            .await
+    }
+}
+
+fn send_m_distinct_meks_from_bob(
+    net: &MemoryBackend,
+    clock: &TestClock,
+    bob_initial_state: &[u8],
+    thread_id: &str,
+    count: usize,
+) {
+    for i in 0..count {
+        clock.advance(10);
+        let ts = clock.now_ms();
+        let mut bob_i = block_on(Labyrinth::from_state(
+            bob_initial_state,
+            B,
+            Box::new(signer(2)),
+            Backends {
+                mailbox: Box::new(net.mailbox(B)),
+                threads: Box::new(net.threads(B)),
+                directory: Box::new(net.directory()),
+                publishers: vec![],
+                clock: Box::new(clock.clone()),
+            },
+        ))
+        .unwrap();
+        let roster = block_on(bob_i.resolve_roster(&[A, B])).unwrap();
+        let msg_id = format!("bob-mek-{i}");
+        let body = format!("payload-{i}");
+        block_on(bob_i.archive_outgoing(thread_id, &roster, &msg_id, ts, body.as_bytes())).unwrap();
+        block_on(bob_i.flush()).unwrap();
+    }
+}
+
+#[test]
+fn redactions_from_one_author_cache_device_transport_keys_once() {
+    let net = MemoryBackend::new();
+    let clock = TestClock::default();
+    let thread_id = "thread-redactions-cached";
+
+    let (counting_dir, _leaf_calls, key_calls) = CountingDirectory::new(Box::new(net.directory()));
+    net.register_chat_device(A, tpub(1));
+    net.register_chat_device(B, tpub(2));
+    let mut alice = block_on(Labyrinth::initialize(
+        A,
+        Box::new(signer(1)),
+        Backends {
+            mailbox: Box::new(net.mailbox(A)),
+            threads: Box::new(net.threads(A)),
+            directory: Box::new(counting_dir),
+            publishers: vec![],
+            clock: Box::new(clock.clone()),
+        },
+    ))
+    .unwrap();
+    let _bob = init(&net, &clock, B, 2);
+
+    // Build N=6 author-signed redactions from Bob with no archived member bindings.
+    let n = 6usize;
+    let items: Vec<SealedMessageDef> = (0..n)
+        .map(|i| {
+            let msg_id = format!("redacted-{i}");
+            let redaction = Redaction::sign(B, thread_id, &msg_id, &signer(2));
+            SealedMessageDef {
+                message_id: msg_id,
+                seq: None,
+                timestamp: 1_000 + i as u64,
+                mek_id: Bytes(vec![0; 12]),
+                sender_transport_pubkey: Bytes(tpub(2).to_vec()),
+                signed_enc_message: Bytes(Vec::new()),
+                sequencer_receipt: None,
+                redaction: Some(labyrinth::records::RedactionDef::from_redaction(&redaction)),
+            }
+        })
+        .collect();
+    let batch = Batch {
+        type_: nsid::BATCH.into(),
+        thread_id: thread_id.into(),
+        items,
+        created_at: "2026-01-01T00:00:00Z".into(),
+    };
+    block_on(net.threads(B).append_batch(&batch)).unwrap();
+
+    key_calls.lock().unwrap().clear();
+    let history = block_on(alice.load_thread(thread_id, TimeRange::ALL)).unwrap();
+    assert!(history.quarantined.is_empty());
+    assert!(history.undecryptable.is_empty());
+    assert_eq!(history.redacted.len(), n);
+    assert_eq!(
+        key_calls.lock().unwrap().get(B).copied().unwrap_or(0),
+        1,
+        "N redacted messages from one author must call device_transport_keys exactly once"
+    );
+}
+
+#[test]
+fn multi_mek_load_caches_directory_and_epoch_lookups() {
+    let net = MemoryBackend::new();
+    let clock = TestClock::default();
+
+    let (counting_dir, leaf_calls, key_calls) = CountingDirectory::new(Box::new(net.directory()));
+    let (counting_mb, epoch_calls) = CountingMailbox::new(Box::new(net.mailbox(A)));
+    net.register_chat_device(A, tpub(1));
+    let mut alice = block_on(Labyrinth::initialize(
+        A,
+        Box::new(signer(1)),
+        Backends {
+            mailbox: Box::new(counting_mb),
+            threads: Box::new(net.threads(A)),
+            directory: Box::new(counting_dir),
+            publishers: vec![],
+            clock: Box::new(clock.clone()),
+        },
+    ))
+    .unwrap();
+    let bob = init(&net, &clock, B, 2);
+    let bob_initial_state = bob.export_state().unwrap();
+
+    // Case 1: M=5 distinct MEKs addressed to Alice's current `own_latest` epoch (seq 0).
+    // First load warms `vault_key_table_checked_up_to` (at most 1 `get_epoch(0)` scan);
+    // second thread with 5 more distinct MEKs at `own_latest` (seq 0) issues 0 `get_epoch(0)` RPCs.
+    let thread_warm = "thread-multi-mek-warm";
+    net.add_leaf(thread_warm, A, tpub(1));
+    net.add_leaf(thread_warm, B, tpub(2));
+    send_m_distinct_meks_from_bob(&net, &clock, &bob_initial_state, thread_warm, 1);
+    let _ = block_on(alice.load_thread(thread_warm, TimeRange::ALL)).unwrap();
+
+    let thread_latest = "thread-multi-mek-latest";
+    net.add_leaf(thread_latest, A, tpub(1));
+    net.add_leaf(thread_latest, B, tpub(2));
+    send_m_distinct_meks_from_bob(&net, &clock, &bob_initial_state, thread_latest, 5);
+
+    leaf_calls.lock().unwrap().clear();
+    key_calls.lock().unwrap().clear();
+    epoch_calls.lock().unwrap().clear();
+
+    let h_latest = block_on(alice.load_thread(thread_latest, TimeRange::ALL)).unwrap();
+    assert!(h_latest.undecryptable.is_empty());
+    assert_eq!(h_latest.messages.len(), 5);
+    assert_eq!(alice.cached_meks(thread_latest).len(), 5);
+    assert_eq!(
+        key_calls.lock().unwrap().get(B).copied().unwrap_or(0),
+        1,
+        "device_transport_keys(B) must be called once across M distinct MEKs"
+    );
+    assert!(
+        leaf_calls.lock().unwrap().get(B).copied().unwrap_or(0) <= 1,
+        "member_device_keys(B) must be called at most once across M distinct MEKs"
+    );
+    assert_eq!(
+        epoch_calls.lock().unwrap().get(&0).copied().unwrap_or(0),
+        0,
+        "get_epoch(0) must not be called when self.own_latest already holds seq 0"
+    );
+
+    // Case 2: M=5 distinct MEKs addressed to Alice's historical epoch 0 after Alice rotates to epoch 1.
+    let thread_hist = "thread-multi-mek-historical";
+    net.add_leaf(thread_hist, A, tpub(1));
+    net.add_leaf(thread_hist, B, tpub(2));
+    send_m_distinct_meks_from_bob(&net, &clock, &bob_initial_state, thread_hist, 5);
+
+    clock.advance(10);
+    block_on(alice.rotate_epoch()).unwrap();
+    assert_eq!(alice.latest_epoch(), 1);
+    // Warm `vault_key_table_checked_up_to` for epoch 1 before measuring `open_mek_record`'s `get_epoch(0)`.
+    let thread_warm_e1 = "thread-multi-mek-warm-e1";
+    net.add_leaf(thread_warm_e1, A, tpub(1));
+    net.add_leaf(thread_warm_e1, B, tpub(2));
+    send_m_distinct_meks_from_bob(&net, &clock, &bob_initial_state, thread_warm_e1, 1);
+    let _ = block_on(alice.load_thread(thread_warm_e1, TimeRange::ALL)).unwrap();
+
+    leaf_calls.lock().unwrap().clear();
+    key_calls.lock().unwrap().clear();
+    epoch_calls.lock().unwrap().clear();
+
+    let h_hist = block_on(alice.load_thread(thread_hist, TimeRange::ALL)).unwrap();
+    assert!(h_hist.undecryptable.is_empty());
+    assert_eq!(h_hist.messages.len(), 5);
+    assert_eq!(alice.cached_meks(thread_hist).len(), 5);
+    assert_eq!(
+        key_calls.lock().unwrap().get(B).copied().unwrap_or(0),
+        1,
+        "device_transport_keys(B) must be called once across M distinct MEKs"
+    );
+    assert!(
+        leaf_calls.lock().unwrap().get(B).copied().unwrap_or(0) <= 1,
+        "member_device_keys(B) must be called at most once across M distinct MEKs"
+    );
+    assert_eq!(
+        epoch_calls.lock().unwrap().get(&0).copied().unwrap_or(0),
+        1,
+        "get_epoch(0) must be called at most once across M distinct MEKs for historical epoch 0"
+    );
+}
+
+#[test]
+fn mek_checkpoint_persists_first_key_before_second_remote_fetch_and_zero_when_cached() {
+    let net = MemoryBackend::new();
+    let clock = TestClock::default();
+    let thread_id = "thread-two-key-checkpoint-order";
+
+    let events: EventLog = Arc::new(Mutex::new(Vec::new()));
+    let fail_next = Arc::new(AtomicBool::new(false));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let saved: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+
+    net.register_chat_device(A, tpub(1));
+    let mut alice = block_on(Labyrinth::initialize(
+        A,
+        Box::new(signer(1)),
+        Backends {
+            mailbox: Box::new(net.mailbox(A)),
+            threads: Box::new(RecordingThreadStore {
+                inner: Box::new(net.threads(A)),
+                events: events.clone(),
+            }),
+            directory: Box::new(net.directory()),
+            publishers: vec![],
+            clock: Box::new(clock.clone()),
+        },
+    ))
+    .unwrap()
+    .with_state_sink(Box::new(FailOnceStateSink {
+        fail_next,
+        attempts: attempts.clone(),
+        saved: saved.clone(),
+        events: Some(events.clone()),
+    }));
+    let bob = init(&net, &clock, B, 2);
+    let bob_initial_state = bob.export_state().unwrap();
+
+    net.add_leaf(thread_id, A, tpub(1));
+    net.add_leaf(thread_id, B, tpub(2));
+    send_m_distinct_meks_from_bob(&net, &clock, &bob_initial_state, thread_id, 2);
+
+    // Load 1: opening 2 new MEKs must checkpoint key 1 BEFORE fetching key 2 (§9.3).
+    events.lock().unwrap().clear();
+    attempts.store(0, Ordering::SeqCst);
+    *saved.lock().unwrap() = None;
+    let first = block_on(alice.load_thread(thread_id, TimeRange::ALL)).unwrap();
+    assert!(first.undecryptable.is_empty());
+    assert_eq!(first.messages.len(), 2);
+    assert_eq!(alice.cached_meks(thread_id).len(), 2);
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec!["fetch_mek", "save_state_ok", "fetch_mek", "save_state_ok"],
+        "first retained MEK must be saved before the second remote MEK fetch"
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    let persisted_bytes = saved
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("saved state bytes must be present");
+    let restored = block_on(Labyrinth::from_state(
+        &persisted_bytes,
+        A,
+        Box::new(signer(1)),
+        Backends {
+            mailbox: Box::new(net.mailbox(A)),
+            threads: Box::new(net.threads(A)),
+            directory: Box::new(net.directory()),
+            publishers: vec![],
+            clock: Box::new(clock.clone()),
+        },
+    ))
+    .unwrap();
+    assert_eq!(restored.cached_meks(thread_id).len(), 2);
+
+    // Load 2: both MEKs are already cached -> 0 remote MEK fetches and 0 save_state writes.
+    events.lock().unwrap().clear();
+    attempts.store(0, Ordering::SeqCst);
+    let second = block_on(alice.load_thread(thread_id, TimeRange::ALL)).unwrap();
+    assert!(second.undecryptable.is_empty());
+    assert_eq!(second.messages.len(), 2);
+    assert!(
+        events.lock().unwrap().is_empty(),
+        "reloading when all MEKs are already cached must perform zero fetches and zero saves"
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn mek_checkpoint_persists_opened_meks_before_early_error_exit() {
+    const CAROL: &str = "did:plc:carol";
+    let net = MemoryBackend::new();
+    net.enable_server_order();
+    let clock = TestClock::default();
+    let seq_sk = SigningKey::from_bytes((&[0x77u8; 32]).into()).unwrap();
+    let thread_id = "thread-early-error-checkpoint";
+
+    // Enable sequencer receipts so `compute_receipts_required` returns early
+    // without touching Carol's leaves, deferring Carol's directory failure into `open_batches`.
+    net.set_sequencer_receipt_key(
+        thread_id,
+        SequencerReceiptKey {
+            did: SEQUENCER.to_owned(),
+            public_key_sec1: seq_sk
+                .verifying_key()
+                .to_sec1_point(true)
+                .as_bytes()
+                .to_vec(),
+        },
+    );
+
+    let saves = Arc::new(AtomicUsize::new(0));
+    net.register_chat_device(A, tpub(1));
+    let mut alice = block_on(Labyrinth::initialize(
+        A,
+        Box::new(signer(1)),
+        Backends {
+            mailbox: Box::new(net.mailbox(A)),
+            threads: Box::new(net.threads(A)),
+            directory: Box::new(FailLeavesForDidDirectory {
+                inner: Box::new(net.directory()),
+                fail_did: CAROL.to_owned(),
+            }),
+            publishers: vec![],
+            clock: Box::new(clock.clone()),
+        },
+    ))
+    .unwrap()
+    .with_state_sink(Box::new(CountingStateSink {
+        saves: saves.clone(),
+    }));
+    let bob = init(&net, &clock, B, 2);
+    let bob_initial_state = bob.export_state().unwrap();
+    let _carol = init(&net, &clock, CAROL, 3);
+
+    net.add_leaf(thread_id, A, tpub(1));
+    net.add_leaf(thread_id, B, tpub(2));
+    net.add_leaf(thread_id, CAROL, tpub(3));
+
+    // Latch receipt_trust with an initial committed message from Alice so the
+    // error-path pass measures only the deferred MEK checkpoint.
+    clock.advance(10);
+    let ts0 = clock.now_ms();
+    let seq0 = net.append_chat_entry(thread_id);
+    let r0 = make_receipt(
+        &seq_sk, thread_id, A, 1, "a0", seq0, ts0, &[8u8; 32], b"init",
+    );
+    let roster_a = block_on(alice.resolve_roster(&[A, B])).unwrap();
+    block_on(
+        alice.archive_outgoing_committed(thread_id, &roster_a, "a0", ts0, &[8u8; 32], b"init", &r0),
+    )
+    .unwrap();
+    block_on(alice.flush()).unwrap();
+    let _ = block_on(alice.load_thread(thread_id, TimeRange::ALL)).unwrap();
+
+    // Bob writes 2 batches with 2 distinct new MEKs for Alice.
+    for i in 0..2usize {
+        clock.advance(10);
+        let ts = clock.now_ms();
+        let seq = net.append_chat_entry(thread_id);
+        let msg_id = format!("b-{i}");
+        let body = format!("from-bob-{i}");
+        let mut nonce = [9u8; 32];
+        nonce[0] = i as u8;
+        let receipt = make_receipt(
+            &seq_sk,
+            thread_id,
+            B,
+            2,
+            &msg_id,
+            seq,
+            ts,
+            &nonce,
+            body.as_bytes(),
+        );
+        let mut bob_i = block_on(Labyrinth::from_state(
+            &bob_initial_state,
+            B,
+            Box::new(signer(2)),
+            Backends {
+                mailbox: Box::new(net.mailbox(B)),
+                threads: Box::new(net.threads(B)),
+                directory: Box::new(net.directory()),
+                publishers: vec![],
+                clock: Box::new(clock.clone()),
+            },
+        ))
+        .unwrap();
+        let roster_b = block_on(bob_i.resolve_roster(&[A, B])).unwrap();
+        block_on(bob_i.archive_outgoing_committed(
+            thread_id,
+            &roster_b,
+            &msg_id,
+            ts,
+            &nonce,
+            body.as_bytes(),
+            &receipt,
+        ))
+        .unwrap();
+        block_on(bob_i.flush()).unwrap();
+    }
+
+    // Carol writes a later batch. Reading Carol's batch triggers a directory error
+    // in `open_batches` after Bob's 2 new MEKs were already inserted into `self.meks`.
+    clock.advance(10);
+    let ts2 = clock.now_ms();
+    let carol_batch = Batch {
+        type_: nsid::BATCH.into(),
+        thread_id: thread_id.into(),
+        items: vec![SealedMessageDef {
+            message_id: "c1".into(),
+            seq: None,
+            timestamp: ts2,
+            mek_id: Bytes(vec![3; 12]),
+            sender_transport_pubkey: Bytes(tpub(3).to_vec()),
+            signed_enc_message: Bytes(vec![4; 64]),
+            sequencer_receipt: None,
+            redaction: None,
+        }],
+        created_at: "2026-01-01T00:00:00Z".into(),
+    };
+    block_on(net.threads(CAROL).append_batch(&carol_batch)).unwrap();
+
+    let meks_before = alice.cached_meks(thread_id).len();
+    saves.store(0, Ordering::SeqCst);
+    let err = block_on(alice.load_thread(thread_id, TimeRange::ALL)).unwrap_err();
+    assert!(matches!(err, labyrinth::Error::Backend(_)));
+    assert_eq!(alice.cached_meks(thread_id).len(), meks_before + 2);
+    assert_eq!(
+        saves.load(Ordering::SeqCst),
+        2,
+        "each newly retained MEK must be checkpointed before the later failing batch fetch"
+    );
+}
+
+#[test]
+fn mek_checkpoint_rolls_back_on_fail_once_sink_and_retries_cleanly() {
+    let net = MemoryBackend::new();
+    let clock = TestClock::default();
+    let thread_id = "thread-fail-once-sink";
+
+    let events: EventLog = Arc::new(Mutex::new(Vec::new()));
+    let fail_next = Arc::new(AtomicBool::new(false));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let saved: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+    net.register_chat_device(A, tpub(1));
+    let mut alice = block_on(Labyrinth::initialize(
+        A,
+        Box::new(signer(1)),
+        Backends {
+            mailbox: Box::new(net.mailbox(A)),
+            threads: Box::new(RecordingThreadStore {
+                inner: Box::new(net.threads(A)),
+                events: events.clone(),
+            }),
+            directory: Box::new(net.directory()),
+            publishers: vec![],
+            clock: Box::new(clock.clone()),
+        },
+    ))
+    .unwrap()
+    .with_state_sink(Box::new(FailOnceStateSink {
+        fail_next: fail_next.clone(),
+        attempts: attempts.clone(),
+        saved: saved.clone(),
+        events: Some(events.clone()),
+    }));
+    let bob = init(&net, &clock, B, 2);
+    let bob_initial_state = bob.export_state().unwrap();
+
+    net.add_leaf(thread_id, A, tpub(1));
+    net.add_leaf(thread_id, B, tpub(2));
+    send_m_distinct_meks_from_bob(&net, &clock, &bob_initial_state, thread_id, 2);
+
+    // Load 1: first MEK fails checkpoint and is rolled back from `self.meks` before
+    // fetching key 2; second MEK succeeds and is durably persisted.
+    fail_next.store(true, Ordering::SeqCst);
+    attempts.store(0, Ordering::SeqCst);
+    events.lock().unwrap().clear();
+    *saved.lock().unwrap() = None;
+    let first = block_on(alice.load_thread(thread_id, TimeRange::ALL)).unwrap();
+    assert_eq!(first.undecryptable.len(), 1);
+    assert!(matches!(
+        first.undecryptable[0].error,
+        labyrinth::Error::Backend(_)
+    ));
+    assert_eq!(first.messages.len(), 1);
+    assert_eq!(
+        alice.cached_meks(thread_id).len(),
+        1,
+        "failed checkpoint must roll back key 1 from self.meks"
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec!["fetch_mek", "save_state_err", "fetch_mek", "save_state_ok"],
+        "first checkpoint attempt must occur before the second remote MEK fetch"
+    );
+
+    // Load 2 (retry): key 1 was rolled back so it is fetched, opened, and durably saved;
+    // key 2 hits the in-memory cache with zero redundant writes.
+    events.lock().unwrap().clear();
+    let second = block_on(alice.load_thread(thread_id, TimeRange::ALL)).unwrap();
+    assert!(second.undecryptable.is_empty());
+    assert_eq!(second.messages.len(), 2);
+    assert_eq!(alice.cached_meks(thread_id).len(), 2);
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec!["fetch_mek", "save_state_ok"],
+        "retry must fetch and checkpoint only the rolled-back key"
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    let persisted_bytes = saved
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("retry must have written state bytes");
+    let restored = block_on(Labyrinth::from_state(
+        &persisted_bytes,
+        A,
+        Box::new(signer(1)),
+        Backends {
+            mailbox: Box::new(net.mailbox(A)),
+            threads: Box::new(net.threads(A)),
+            directory: Box::new(net.directory()),
+            publishers: vec![],
+            clock: Box::new(clock.clone()),
+        },
+    ))
+    .unwrap();
+    assert_eq!(
+        restored.cached_meks(thread_id).len(),
+        2,
+        "persisted state from retry must contain both opened MEKs"
+    );
+
+    // Load 3: clean third load must perform zero redundant fetches or writes.
+    events.lock().unwrap().clear();
+    let third = block_on(alice.load_thread(thread_id, TimeRange::ALL)).unwrap();
+    assert!(third.undecryptable.is_empty());
+    assert_eq!(third.messages.len(), 2);
+    assert!(events.lock().unwrap().is_empty());
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        3,
+        "clean third load must perform zero redundant state writes"
+    );
+}
+
+#[test]
+fn mek_checkpoint_persists_before_cancelled_load_and_clean_retry_skips_write() {
+    const CAROL: &str = "did:plc:carol";
+    let net = MemoryBackend::new();
+    net.enable_server_order();
+    let clock = TestClock::default();
+    let seq_sk = SigningKey::from_bytes((&[0x88u8; 32]).into()).unwrap();
+    let thread_id = "thread-cancelled-load-checkpoint";
+
+    net.set_sequencer_receipt_key(
+        thread_id,
+        SequencerReceiptKey {
+            did: SEQUENCER.to_owned(),
+            public_key_sec1: seq_sk
+                .verifying_key()
+                .to_sec1_point(true)
+                .as_bytes()
+                .to_vec(),
+        },
+    );
+
+    let stall = Arc::new(AtomicBool::new(false));
+    let fail_next = Arc::new(AtomicBool::new(false));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let saved: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+    net.register_chat_device(A, tpub(1));
+    let mut alice = block_on(Labyrinth::initialize(
+        A,
+        Box::new(signer(1)),
+        Backends {
+            mailbox: Box::new(net.mailbox(A)),
+            threads: Box::new(net.threads(A)),
+            directory: Box::new(PendingLeavesForDidDirectory {
+                inner: Box::new(net.directory()),
+                stall_did: CAROL.to_owned(),
+                stall: stall.clone(),
+            }),
+            publishers: vec![],
+            clock: Box::new(clock.clone()),
+        },
+    ))
+    .unwrap()
+    .with_state_sink(Box::new(FailOnceStateSink {
+        fail_next,
+        attempts: attempts.clone(),
+        saved: saved.clone(),
+        events: None,
+    }));
+    let bob = init(&net, &clock, B, 2);
+    let bob_initial_state = bob.export_state().unwrap();
+    let _carol = init(&net, &clock, CAROL, 3);
+
+    net.add_leaf(thread_id, A, tpub(1));
+    net.add_leaf(thread_id, B, tpub(2));
+    net.add_leaf(thread_id, CAROL, tpub(3));
+
+    // Latch receipt_trust with an initial committed message from Alice so the
+    // cancelled-load pass measures only the deferred MEK checkpoint.
+    clock.advance(10);
+    let ts0 = clock.now_ms();
+    let seq0 = net.append_chat_entry(thread_id);
+    let r0 = make_receipt(
+        &seq_sk, thread_id, A, 1, "a0", seq0, ts0, &[8u8; 32], b"init",
+    );
+    let roster_a = block_on(alice.resolve_roster(&[A, B])).unwrap();
+    block_on(
+        alice.archive_outgoing_committed(thread_id, &roster_a, "a0", ts0, &[8u8; 32], b"init", &r0),
+    )
+    .unwrap();
+    block_on(alice.flush()).unwrap();
+    let _ = block_on(alice.load_thread(thread_id, TimeRange::ALL)).unwrap();
+
+    // Bob writes 2 batches with 2 distinct new MEKs for Alice.
+    for i in 0..2usize {
+        clock.advance(10);
+        let ts = clock.now_ms();
+        let seq = net.append_chat_entry(thread_id);
+        let msg_id = format!("b-cancel-{i}");
+        let body = format!("from-bob-cancel-{i}");
+        let mut nonce = [6u8; 32];
+        nonce[0] = i as u8;
+        let receipt = make_receipt(
+            &seq_sk,
+            thread_id,
+            B,
+            2,
+            &msg_id,
+            seq,
+            ts,
+            &nonce,
+            body.as_bytes(),
+        );
+        let mut bob_i = block_on(Labyrinth::from_state(
+            &bob_initial_state,
+            B,
+            Box::new(signer(2)),
+            Backends {
+                mailbox: Box::new(net.mailbox(B)),
+                threads: Box::new(net.threads(B)),
+                directory: Box::new(net.directory()),
+                publishers: vec![],
+                clock: Box::new(clock.clone()),
+            },
+        ))
+        .unwrap();
+        let roster_b = block_on(bob_i.resolve_roster(&[A, B])).unwrap();
+        block_on(bob_i.archive_outgoing_committed(
+            thread_id,
+            &roster_b,
+            &msg_id,
+            ts,
+            &nonce,
+            body.as_bytes(),
+            &receipt,
+        ))
+        .unwrap();
+        block_on(bob_i.flush()).unwrap();
+    }
+
+    // Carol writes a later batch with only an author-signed redaction (no MEK).
+    // Stalling Carol's `member_device_keys` suspends `open_batches` AFTER Bob's
+    // 2 MEKs have been inserted into `self.meks` and BEFORE the final checkpoint.
+    clock.advance(10);
+    let ts2 = clock.now_ms();
+    let redaction = Redaction::sign(CAROL, thread_id, "c-redacted-1", &signer(3));
+    let carol_batch = Batch {
+        type_: nsid::BATCH.into(),
+        thread_id: thread_id.into(),
+        items: vec![SealedMessageDef {
+            message_id: "c-redacted-1".into(),
+            seq: None,
+            timestamp: ts2,
+            mek_id: Bytes(vec![0; 12]),
+            sender_transport_pubkey: Bytes(tpub(3).to_vec()),
+            signed_enc_message: Bytes(Vec::new()),
+            sequencer_receipt: None,
+            redaction: Some(labyrinth::records::RedactionDef::from_redaction(&redaction)),
+        }],
+        created_at: "2026-01-01T00:00:00Z".into(),
+    };
+    block_on(net.threads(CAROL).append_batch(&carol_batch)).unwrap();
+
+    let meks_before = alice.cached_meks(thread_id).len();
+    attempts.store(0, Ordering::SeqCst);
+    *saved.lock().unwrap() = None;
+    stall.store(true, Ordering::SeqCst);
+
+    // Load 1: poll until stalled on Carol's batch, then drop the future.
+    {
+        let mut fut = std::pin::pin!(alice.load_thread(thread_id, TimeRange::ALL));
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(
+            fut.as_mut().poll(&mut cx).is_pending(),
+            "first load_thread must suspend on Carol's batch after inserting Bob's MEKs"
+        );
+    }
+    assert_eq!(
+        alice.cached_meks(thread_id).len(),
+        meks_before + 2,
+        "Bob's 2 MEKs must already be inserted into self.meks before cancellation"
+    );
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        2,
+        "each retained MEK must already be durably checkpointed before Carol's stalled fetch"
+    );
+    let persisted_bytes = saved
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("Bob's 2 MEKs must already be persisted before cancellation");
+    let restored = block_on(Labyrinth::from_state(
+        &persisted_bytes,
+        A,
+        Box::new(signer(1)),
+        Backends {
+            mailbox: Box::new(net.mailbox(A)),
+            threads: Box::new(net.threads(A)),
+            directory: Box::new(net.directory()),
+            publishers: vec![],
+            clock: Box::new(clock.clone()),
+        },
+    ))
+    .unwrap();
+    assert_eq!(
+        restored.cached_meks(thread_id).len(),
+        meks_before + 2,
+        "persisted state before cancellation must already contain Bob's 2 opened MEKs"
+    );
+
+    // Load 2 (retry): all MEKs are already cached and durable (Carol's batch has no MEKs),
+    // so retry succeeds with zero redundant writes.
+    stall.store(false, Ordering::SeqCst);
+    let second = block_on(alice.load_thread(thread_id, TimeRange::ALL)).unwrap();
+    assert!(second.undecryptable.is_empty());
+    assert_eq!(second.messages.len(), 3);
+    assert_eq!(second.redacted.len(), 1);
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        2,
+        "retry after cancelled load must perform zero redundant writes"
+    );
+
+    // Load 3: clean third load must perform zero redundant writes.
+    let third = block_on(alice.load_thread(thread_id, TimeRange::ALL)).unwrap();
+    assert!(third.undecryptable.is_empty());
+    assert_eq!(third.messages.len(), 3);
+    assert_eq!(third.redacted.len(), 1);
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        2,
+        "clean third load must perform zero redundant state writes"
+    );
 }
