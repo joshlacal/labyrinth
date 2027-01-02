@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod atproto_bytes;
+pub mod atproto_repo;
 pub mod bindings;
 pub mod capability;
 pub mod did_multikey;

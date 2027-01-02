@@ -15,6 +15,7 @@ async-trait = "0.1"
 axum = "0.8"
 base64 = "0.23"
 chrono = { version = "0.4", features = ["serde"] }
+cid = "0.11"
 curve25519-dalek = { version = "5", default-features = false, features = ["alloc", "precomputed-tables", "zeroize"] }
 ed25519-dalek = { version = "3", default-features = false, features = ["alloc", "zeroize"] }
 getrandom = "0.4"
@@ -38,6 +39,7 @@ rand_core = "0.10"
 reqwest = { version = "0.13", features = ["json", "query"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
+serde_ipld_dagcbor = "0.6"
 serde_json = "1"
 sha2 = "0.11"
 subtle = "2.6"
@@ -85,8 +87,8 @@ base64 = { workspace = true }
 serde = { workspace = true }
 serde_bytes = "0.11"
 serde_json = { workspace = true }
-serde_ipld_dagcbor = "0.6"
-cid = "0.11"
+serde_ipld_dagcbor = { workspace = true }
+cid = { workspace = true }
 thiserror = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
